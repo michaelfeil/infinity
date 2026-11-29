@@ -303,6 +303,14 @@ fn pool(
                     *total += value;
                 }
             }
+            // A float-to-int cast maps NaN to 0, which would return a plausible vector.
+            if sum.iter().any(|total| !total.is_finite()) {
+                return Err(ErrorResponse {
+                    error: "Backend returned non-finite token embeddings".into(),
+                    error_type: ErrorType::Backend,
+                    available_tiers: None,
+                });
+            }
             let count = span.len() as f32;
             // torch.round rounds half to even.
             Ok(sum
@@ -464,6 +472,17 @@ pub(crate) async fn embed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_token_rows_fail_instead_of_returning_zeros() {
+        let rows: Vec<SharedF32> = vec![vec![f32::NAN, 1.0].into(), vec![0.5, 1.0].into()];
+        assert!(pool(&rows, &[(0, 2)], 2).is_err());
+        let rows: Vec<SharedF32> = vec![vec![0.5, -0.5].into()];
+        let Ok(pooled) = pool(&rows, &[(0, 1)], 2) else {
+            panic!("finite rows must pool")
+        };
+        assert_eq!(pooled, vec![vec![59, -59]]);
+    }
 
     #[test]
     fn binary_encoding_packs_sign_bits_msb_first() {
