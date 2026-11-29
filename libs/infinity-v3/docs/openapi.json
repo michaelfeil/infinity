@@ -1553,11 +1553,6 @@
           "ids": {
             "$ref": "#/components/schemas/InputIds"
           },
-          "skip_special_tokens": {
-            "type": "boolean",
-            "default": "true",
-            "example": "true"
-          },
           "model": {
             "type": "string",
             "description": "Served model name; required for multi-model deployments.",
@@ -1565,6 +1560,11 @@
           },
           "service_tier": {
             "$ref": "#/components/schemas/ServiceTier"
+          },
+          "skip_special_tokens": {
+            "type": "boolean",
+            "default": "true",
+            "example": "true"
           }
         }
       },
@@ -1583,8 +1583,21 @@
           "inputs"
         ],
         "properties": {
+          "encoding_format": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EncodingFormat"
+              }
+            ],
+            "default": "float"
+          },
           "inputs": {
             "$ref": "#/components/schemas/EmbeddingInput"
+          },
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
           },
           "prompt_name": {
             "type": "string",
@@ -1592,6 +1605,9 @@
             "default": "null",
             "example": "null",
             "nullable": true
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
           },
           "truncate": {
             "type": "boolean",
@@ -1606,22 +1622,6 @@
               }
             ],
             "default": "right"
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
-            "nullable": true
-          },
-          "encoding_format": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/EncodingFormat"
-              }
-            ],
-            "default": "float"
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         }
       },
@@ -1654,8 +1654,21 @@
             "nullable": true,
             "minimum": 0
           },
+          "encoding_format": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/EncodingFormat"
+              }
+            ],
+            "default": "float"
+          },
           "inputs": {
             "$ref": "#/components/schemas/EmbeddingInput"
+          },
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
           },
           "normalize": {
             "type": "boolean",
@@ -1668,6 +1681,9 @@
             "default": "null",
             "example": "null",
             "nullable": true
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
           },
           "truncate": {
             "type": "boolean",
@@ -1682,22 +1698,6 @@
               }
             ],
             "default": "right"
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
-            "nullable": true
-          },
-          "encoding_format": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/EncodingFormat"
-              }
-            ],
-            "default": "float"
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         }
       },
@@ -1723,12 +1723,20 @@
           "inputs": {
             "$ref": "#/components/schemas/EmbeddingInput"
           },
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
+          },
           "prompt_name": {
             "type": "string",
             "description": "The name of the prompt that should be used by for encoding. If not set, no prompt\nwill be applied.\n\nMust be a key in the `sentence-transformers` configuration `prompts` dictionary.\n\nFor example if ``prompt_name`` is \"query\" and the ``prompts`` is {\"query\": \"query: \", ...},\nthen the sentence \"What is the capital of France?\" will be encoded as\n\"query: What is the capital of France?\" because the prompt text will be prepended before\nany text to encode.",
             "default": "null",
             "example": "null",
             "nullable": true
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
           },
           "truncate": {
             "type": "boolean",
@@ -1743,14 +1751,6 @@
               }
             ],
             "default": "right"
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
-            "nullable": true
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         }
       },
@@ -2087,13 +2087,35 @@
               "encoding_format": {
                 "allOf": [
                   {
-                    "$ref": "#/components/schemas/EncodingFormat"
+                    "$ref": "#/components/schemas/OpenAIEncodingFormat"
                   }
                 ],
-                "default": "float"
+                "nullable": true
               },
               "input": {
-                "$ref": "#/components/schemas/EmbeddingInput"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EmbeddingInput"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ],
+                "description": "Embedding input, or documents as ordered chunk lists for contextual models."
+              },
+              "input_type": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/super.contextual.ContextualInputType"
+                  }
+                ],
+                "nullable": true
               },
               "messages": {
                 "type": "array",
@@ -2107,13 +2129,13 @@
                 "example": "null",
                 "nullable": true
               },
+              "service_tier": {
+                "$ref": "#/components/schemas/ServiceTier"
+              },
               "user": {
                 "type": "string",
                 "example": "null",
                 "nullable": true
-              },
-              "service_tier": {
-                "$ref": "#/components/schemas/ServiceTier"
               }
             }
           },
@@ -2133,13 +2155,35 @@
               "encoding_format": {
                 "allOf": [
                   {
-                    "$ref": "#/components/schemas/EncodingFormat"
+                    "$ref": "#/components/schemas/OpenAIEncodingFormat"
                   }
                 ],
-                "default": "float"
+                "nullable": true
               },
               "input": {
-                "$ref": "#/components/schemas/EmbeddingInput"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/EmbeddingInput"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ],
+                "description": "Embedding input, or documents as ordered chunk lists for contextual models."
+              },
+              "input_type": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/super.contextual.ContextualInputType"
+                  }
+                ],
+                "nullable": true
               },
               "messages": {
                 "type": "array",
@@ -2153,13 +2197,13 @@
                 "example": "null",
                 "nullable": true
               },
+              "service_tier": {
+                "$ref": "#/components/schemas/ServiceTier"
+              },
               "user": {
                 "type": "string",
                 "example": "null",
                 "nullable": true
-              },
-              "service_tier": {
-                "$ref": "#/components/schemas/ServiceTier"
               }
             }
           }
@@ -2303,10 +2347,18 @@
           "inputs": {
             "$ref": "#/components/schemas/PredictInput"
           },
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
+          },
           "raw_scores": {
             "type": "boolean",
             "default": "false",
             "example": "false"
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
           },
           "truncate": {
             "type": "boolean",
@@ -2321,14 +2373,6 @@
               }
             ],
             "default": "right"
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
-            "nullable": true
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         }
       },
@@ -2401,6 +2445,11 @@
           "texts"
         ],
         "properties": {
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
+          },
           "query": {
             "type": "string",
             "example": "What is Deep Learning?"
@@ -2414,6 +2463,9 @@
             "type": "boolean",
             "default": "false",
             "example": "false"
+          },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
           },
           "texts": {
             "type": "array",
@@ -2437,14 +2489,6 @@
               }
             ],
             "default": "right"
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
-            "nullable": true
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         }
       },
@@ -2513,6 +2557,11 @@
           "inputs": {
             "$ref": "#/components/schemas/SimilarityInput"
           },
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
+          },
           "parameters": {
             "allOf": [
               {
@@ -2520,11 +2569,6 @@
               }
             ],
             "default": "null",
-            "nullable": true
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
             "nullable": true
           },
           "service_tier": {
@@ -2624,16 +2668,16 @@
           "inputs": {
             "$ref": "#/components/schemas/TokenizeInput"
           },
+          "model": {
+            "type": "string",
+            "description": "Served model name; required for multi-model deployments.",
+            "nullable": true
+          },
           "prompt_name": {
             "type": "string",
             "description": "The name of the prompt that should be used by for encoding. If not set, no prompt\nwill be applied.\n\nMust be a key in the `sentence-transformers` configuration `prompts` dictionary.\n\nFor example if ``prompt_name`` is \"query\" and the ``prompts`` is {\"query\": \"query: \", ...},\nthen the sentence \"What is the capital of France?\" will be encoded as\n\"query: What is the capital of France?\" because the prompt text will be prepended before\nany text to encode.",
             "default": "null",
             "example": "null",
-            "nullable": true
-          },
-          "model": {
-            "type": "string",
-            "description": "Served model name; required for multi-model deployments.",
             "nullable": true
           },
           "service_tier": {
@@ -2987,6 +3031,9 @@
                 ],
                 "nullable": true
               },
+              "service_tier": {
+                "$ref": "#/components/schemas/ServiceTier"
+              },
               "truncate": {
                 "type": "boolean",
                 "nullable": true
@@ -3002,9 +3049,6 @@
               "user": {
                 "type": "string",
                 "nullable": true
-              },
-              "service_tier": {
-                "$ref": "#/components/schemas/ServiceTier"
               }
             }
           },
@@ -3252,11 +3296,11 @@
             "type": "object",
             "additionalProperties": {}
           },
-          "state": {
-            "$ref": "#/components/schemas/SystemOneState"
-          },
           "service_tier": {
             "$ref": "#/components/schemas/ServiceTier"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SystemOneState"
           }
         },
         "additionalProperties": false
@@ -3402,6 +3446,9 @@
             "type": "object",
             "additionalProperties": {}
           },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
+          },
           "state": {},
           "videos": {
             "type": "array",
@@ -3409,9 +3456,6 @@
               "type": "string"
             },
             "description": "Ordered video sources; supported only by the D3 protocol."
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         },
         "additionalProperties": false
@@ -3449,6 +3493,9 @@
             "type": "object",
             "additionalProperties": {}
           },
+          "service_tier": {
+            "$ref": "#/components/schemas/ServiceTier"
+          },
           "state": {},
           "videos": {
             "type": "array",
@@ -3457,9 +3504,6 @@
             },
             "description": "Must be omitted or empty for this protocol.",
             "maxItems": 0
-          },
-          "service_tier": {
-            "$ref": "#/components/schemas/ServiceTier"
           }
         },
         "additionalProperties": false
@@ -3629,6 +3673,24 @@
           "default",
           "flex",
           "priority"
+        ]
+      },
+      "OpenAIEncodingFormat": {
+        "type": "string",
+        "description": "`/v1/embeddings` encodings: the shared formats, plus Perplexity's signed-int8 and sign-bit\nencodings for contextual models, which default to `base64_int8`.",
+        "enum": [
+          "float",
+          "base64",
+          "tensor",
+          "base64_int8",
+          "base64_binary"
+        ]
+      },
+      "ContextualInputType": {
+        "type": "string",
+        "enum": [
+          "query",
+          "document"
         ]
       }
     }

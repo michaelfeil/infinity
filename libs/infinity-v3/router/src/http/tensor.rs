@@ -237,6 +237,7 @@ pub(super) fn document(doc: &mut utoipa::openapi::OpenApi) {
 mod tests {
     use super::super::types::{
         EmbedAllRequest, EmbedAllResponse, EmbedRequest, EmbedResponse, OpenAICompatRequest,
+        OpenAIEncodingFormat,
     };
     use super::*;
     use axum::{
@@ -369,7 +370,7 @@ mod tests {
             [
                 embed.encoding_format,
                 all.encoding_format,
-                openai.encoding_format
+                OpenAIEncodingFormat::dense(openai.encoding_format).unwrap()
             ],
             [EncodingFormat::Tensor; 3]
         );

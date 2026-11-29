@@ -9,11 +9,11 @@ use crate::http::types::{
     ClassifyUsage, DecodeRequest, DecodeResponse, EmbedAllRequest, EmbedAllResponse, EmbedRequest,
     EmbedResponse, EmbedSparseRequest, EmbedSparseResponse, Embedding, EmbeddingInput,
     EncodingFormat, InputBatch, InputIds, OpenAICompatEmbedding, OpenAICompatErrorResponse,
-    OpenAICompatRequest, OpenAICompatResponse, OpenAICompatUsage, PredictInput, PredictRequest,
-    PredictResponse, PredictTokensRequest, Prediction, Rank, RerankRequest, RerankResponse,
-    Sequence, ServiceTier, SimilarityInput, SimilarityParameters, SimilarityRequest,
-    SimilarityResponse, SimpleToken, SparseValue, TokenPredictResponse, TokenizeInput,
-    TokenizeRequest, TokenizeResponse, TruncationDirection,
+    OpenAICompatRequest, OpenAICompatResponse, OpenAICompatUsage, OpenAIEncodingFormat,
+    PredictInput, PredictRequest, PredictResponse, PredictTokensRequest, Prediction, Rank,
+    RerankRequest, RerankResponse, Sequence, ServiceTier, SimilarityInput, SimilarityParameters,
+    SimilarityRequest, SimilarityResponse, SimpleToken, SparseValue, TokenPredictResponse,
+    TokenizeInput, TokenizeRequest, TokenizeResponse, TruncationDirection,
 };
 use crate::model_registry::ModelRegistry;
 use crate::{
@@ -108,6 +108,9 @@ async fn models(Extension(registry): Extension<ModelRegistry>) -> Json<ServedMod
             capabilities: match &model.info.model_type {
                 ModelType::Embedding(model) if model.pooling == "splade" => {
                     vec!["embed_sparse", "tokenize", "decode"]
+                }
+                ModelType::Embedding(model) if model.pooling == "contextual" => {
+                    vec!["embed", "tokenize", "decode"]
                 }
                 ModelType::Embedding(_) => {
                     vec!["embed", "embed_all", "similarity", "tokenize", "decode"]
@@ -1870,11 +1873,36 @@ async fn openai_embed(
     context: Extension<Option<opentelemetry::Context>>,
     RoutedJson { runtime, value }: RoutedJson<OpenAICompatRequest>,
 ) -> Response {
+    if let Some(contextual) = runtime.contextual.clone() {
+        return contextual_embed(contextual, &runtime, context, value).await;
+    }
     openai_embed_inner(
         Extension(runtime.infer.clone()),
         Extension(runtime.info.clone()),
         context,
         Json(value),
+    )
+    .await
+    .into_response()
+}
+
+async fn contextual_embed(
+    contextual: Arc<super::contextual::Contextual>,
+    runtime: &crate::ModelRuntime,
+    Extension(context): Extension<Option<opentelemetry::Context>>,
+    req: OpenAICompatRequest,
+) -> Response {
+    if let Some(context) = context {
+        tracing::Span::current().set_parent(context);
+    }
+    super::contextual::embed(
+        contextual,
+        runtime.infer.clone().with_service_tier(req.service_tier),
+        runtime.info.clone(),
+        req.input,
+        req.input_type,
+        req.encoding_format,
+        req.dimensions,
     )
     .await
     .into_response()
@@ -1887,6 +1915,13 @@ async fn openai_embed_inner(
     Json(req): Json<OpenAICompatRequest>,
 ) -> Result<(HeaderMap, Json<OpenAICompatResponse>), (StatusCode, Json<OpenAICompatErrorResponse>)>
 {
+    let invalid = |error: &str| ErrorResponse {
+        available_tiers: None,
+        error: error.into(),
+        error_type: ErrorType::Validation,
+    };
+    let encoding_format = OpenAIEncodingFormat::dense(req.encoding_format).map_err(invalid)?;
+    let input = req.input.into_embedding().map_err(invalid)?;
     let infer = Extension(infer.0.with_service_tier(req.service_tier));
     let service_tier = infer.service_tier();
     if info.is_multi_vector() {
@@ -1897,11 +1932,11 @@ async fn openai_embed_inner(
             Extension(context),
             Json(EmbedRequest {
                 service_tier: req.service_tier,
-                encoding_format: req.encoding_format,
+                encoding_format,
                 dimensions: req.dimensions,
                 normalize: true,
                 model: req.model,
-                inputs: req.input,
+                inputs: input,
                 truncate: None,
                 truncation_direction: TruncationDirection::Right,
                 prompt_name: None,
@@ -1938,7 +1973,7 @@ async fn openai_embed_inner(
         ));
     }
     let encode_embedding = |array: infinity_v3_backend::SharedF32| {
-        encode_vector(array, req.encoding_format).map_err(ErrorResponse::from)
+        encode_vector(array, encoding_format).map_err(ErrorResponse::from)
     };
 
     let span = tracing::Span::current();
@@ -1950,7 +1985,7 @@ async fn openai_embed_inner(
 
     let truncate = info.auto_truncate;
 
-    let (embeddings, metadata) = match InputBatch::from(req.input) {
+    let (embeddings, metadata) = match InputBatch::from(input) {
         InputBatch::Single(input) => {
             metrics::counter!("infinity_request_count", "model" => info.model_id.clone(), "method" => "single").increment(1);
 
@@ -2396,6 +2431,8 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     Prediction,
     PredictResponse,
     OpenAICompatRequest,
+    OpenAIEncodingFormat,
+    super::contextual::ContextualInputType,
     OpenAICompatEmbedding,
     OpenAICompatUsage,
     OpenAICompatResponse,
@@ -2729,6 +2766,29 @@ async fn default_inference(
         ModelType::Embedding(model) if model.pooling == "splade" => {
             call!(EmbedSparseRequest, embed_sparse_inner)
         }
+        ModelType::Embedding(_) if runtime.contextual.is_some() => {
+            match serde_json::from_value::<OpenAICompatRequest>(value) {
+                Ok(request) => {
+                    openai_embed(
+                        context,
+                        RoutedJson {
+                            runtime,
+                            value: request,
+                        },
+                    )
+                    .await
+                }
+                Err(error) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse {
+                        available_tiers: None,
+                        error: error.to_string(),
+                        error_type: ErrorType::Empty,
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         ModelType::Embedding(_) => call!(EmbedRequest, embed_inner),
     }
 }
@@ -2965,6 +3025,8 @@ mod classify_tests {
             "EmbedAllRequest",
             "EmbedSparseRequest",
             "OpenAICompatRequest",
+            "OpenAIEncodingFormat",
+            "ContextualInputType",
             "PredictRequest",
             "ClassifyRequest",
             "RerankRequest",

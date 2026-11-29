@@ -570,17 +570,62 @@ pub(crate) enum EncodingFormat {
     Tensor,
 }
 
+/// `/v1/embeddings` input: the shared embedding inputs, or Perplexity-style documents given as
+/// ordered chunk lists, which only contextual models accept.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum OpenAIInput {
+    Embedding(EmbeddingInput),
+    Chunks(Vec<Vec<String>>),
+}
+
+impl OpenAIInput {
+    pub(crate) fn into_embedding(self) -> Result<EmbeddingInput, &'static str> {
+        match self {
+            Self::Embedding(input) => Ok(input),
+            Self::Chunks(_) => Err("Chunked documents require a contextual embedding model"),
+        }
+    }
+}
+
+/// `/v1/embeddings` encodings: the shared formats, plus Perplexity's signed-int8 and sign-bit
+/// encodings for contextual models, which default to `base64_int8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenAIEncodingFormat {
+    Float,
+    Base64,
+    Tensor,
+    Base64Int8,
+    Base64Binary,
+}
+
+impl OpenAIEncodingFormat {
+    /// Resolve the format for a non-contextual model, which defaults to `float`.
+    pub(crate) fn dense(format: Option<Self>) -> Result<EncodingFormat, &'static str> {
+        match format.unwrap_or(Self::Float) {
+            Self::Float => Ok(EncodingFormat::Float),
+            Self::Base64 => Ok(EncodingFormat::Base64),
+            Self::Tensor => Ok(EncodingFormat::Tensor),
+            Self::Base64Int8 | Self::Base64Binary => {
+                Err("base64_int8 and base64_binary require a contextual embedding model")
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(try_from = "OpenAICompatRequestBody")]
 pub(crate) struct OpenAICompatRequest {
     pub service_tier: ServiceTier,
-    pub input: EmbeddingInput,
+    pub input: OpenAIInput,
     #[allow(dead_code)]
     pub model: Option<String>,
     #[allow(dead_code)]
     pub user: Option<String>,
-    pub encoding_format: EncodingFormat,
+    pub encoding_format: Option<OpenAIEncodingFormat>,
     pub dimensions: Option<usize>,
+    pub input_type: Option<super::contextual::ContextualInputType>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -589,7 +634,8 @@ struct OpenAICompatRequestBody {
     pub service_tier: ServiceTier,
     /// Provide exactly one of `input` or `messages`.
     #[serde(default, deserialize_with = "present_input")]
-    pub input: Option<EmbeddingInput>,
+    #[schema(value_type = Option<EmbeddingInput>)]
+    pub input: Option<OpenAIInput>,
     #[serde(default, deserialize_with = "present_input")]
     #[schema(min_items = 1)]
     pub messages: Option<Vec<Message>>,
@@ -599,11 +645,16 @@ struct OpenAICompatRequestBody {
     #[allow(dead_code)]
     #[schema(nullable = true, example = "null")]
     pub user: Option<String>,
-    #[schema(default = "float", example = "float")]
+    /// Defaults to `float`, or `base64_int8` for contextual models.
+    #[schema(nullable = true, example = "float")]
     #[serde(default)]
-    pub encoding_format: EncodingFormat,
+    pub encoding_format: Option<OpenAIEncodingFormat>,
     #[schema(default = "null", example = "null", nullable = true)]
     pub dimensions: Option<usize>,
+    /// Required by contextual models: `query` or `document`. Other models ignore it.
+    #[schema(nullable = true, example = "null")]
+    #[serde(default)]
+    pub input_type: Option<super::contextual::ContextualInputType>,
 }
 
 // Explicit null is invalid; absent fields remain None via serde(default).
@@ -621,7 +672,7 @@ impl TryFrom<OpenAICompatRequestBody> for OpenAICompatRequest {
     fn try_from(body: OpenAICompatRequestBody) -> Result<Self, Self::Error> {
         let input = match (body.input, body.messages) {
             (Some(input), None) => input,
-            (None, Some(messages)) => EmbeddingInput::Messages(messages),
+            (None, Some(messages)) => OpenAIInput::Embedding(EmbeddingInput::Messages(messages)),
             _ => return Err("Provide exactly one of `input` or `messages`"),
         };
         Ok(Self {
@@ -631,6 +682,7 @@ impl TryFrom<OpenAICompatRequestBody> for OpenAICompatRequest {
             user: body.user,
             encoding_format: body.encoding_format,
             dimensions: body.dimensions,
+            input_type: body.input_type,
         })
     }
 }
@@ -640,9 +692,21 @@ impl<'s> ToSchema<'s> for OpenAICompatRequest {
         let RefOr::T(Schema::Object(mut completion)) = OpenAICompatRequestBody::schema().1 else {
             unreachable!("request body is an object");
         };
+        let chunks = utoipa::openapi::ArrayBuilder::new().items(
+            utoipa::openapi::ArrayBuilder::new().items(
+                utoipa::openapi::ObjectBuilder::new()
+                    .schema_type(utoipa::openapi::SchemaType::String),
+            ),
+        );
         completion.properties.insert(
             "input".into(),
-            utoipa::openapi::Ref::from_schema_name("EmbeddingInput").into(),
+            utoipa::openapi::OneOfBuilder::new()
+                .item(utoipa::openapi::Ref::from_schema_name("EmbeddingInput"))
+                .item(chunks)
+                .description(Some(
+                    "Embedding input, or documents as ordered chunk lists for contextual models.",
+                ))
+                .into(),
         );
         completion.properties.insert(
             "messages".into(),
@@ -1147,7 +1211,8 @@ mod embedding_input_tests {
         assert_eq!(serde_json::to_value(messages).unwrap(), value);
         let req: OpenAICompatRequest =
             serde_json::from_value(json!({"input": ["hello", "world"]})).unwrap();
-        let InputBatch::Batch(inputs) = InputBatch::from(req.input) else {
+        let InputBatch::Batch(inputs) = InputBatch::from(req.input.into_embedding().unwrap())
+        else {
             panic!("independent texts must stay a batch");
         };
         assert_eq!(inputs.len(), 2);
@@ -1162,7 +1227,8 @@ mod embedding_input_tests {
             InputBatch::Single(EncodingInput::Ids(ids)) if ids == vec![101, 42, 102]));
         let req: OpenAICompatRequest =
             serde_json::from_value(json!({"input": [[101, 42, 102], [101, 43, 102]]})).unwrap();
-        let InputBatch::Batch(inputs) = InputBatch::from(req.input) else {
+        let InputBatch::Batch(inputs) = InputBatch::from(req.input.into_embedding().unwrap())
+        else {
             panic!("token sequences must remain independent inputs");
         };
         assert_eq!(inputs.len(), 2);
@@ -1191,9 +1257,13 @@ mod embedding_input_tests {
             "model": "example", "user": "client"
         }))
         .unwrap();
-        assert!(matches!(req.encoding_format, EncodingFormat::Base64));
+        assert!(matches!(
+            req.encoding_format,
+            Some(OpenAIEncodingFormat::Base64)
+        ));
         assert_eq!(req.dimensions, Some(32));
-        let InputBatch::Single(EncodingInput::Messages(actual)) = InputBatch::from(req.input)
+        let InputBatch::Single(EncodingInput::Messages(actual)) =
+            InputBatch::from(req.input.into_embedding().unwrap())
         else {
             panic!("messages must describe one input");
         };
@@ -1214,7 +1284,33 @@ mod embedding_input_tests {
         }
         // Existing input-based conversations remain supported.
         let req: OpenAICompatRequest = serde_json::from_value(json!({"input": messages})).unwrap();
-        assert!(matches!(req.input, EmbeddingInput::Messages(_)));
+        assert!(matches!(
+            req.input,
+            OpenAIInput::Embedding(EmbeddingInput::Messages(_))
+        ));
+    }
+
+    #[test]
+    fn nested_strings_are_chunked_documents_and_nested_ids_stay_token_batches() {
+        let req: OpenAICompatRequest = serde_json::from_value(json!({
+            "input": [["first chunk", "second chunk"], ["only chunk"]],
+            "input_type": "document", "encoding_format": "base64_int8"
+        }))
+        .unwrap();
+        assert!(matches!(&req.input, OpenAIInput::Chunks(documents) if documents.len() == 2));
+        assert_eq!(
+            req.input_type,
+            Some(super::super::contextual::ContextualInputType::Document)
+        );
+        assert!(req.input.into_embedding().is_err());
+        let req: OpenAICompatRequest =
+            serde_json::from_value(json!({"input": [[101, 42], [7]]})).unwrap();
+        assert!(matches!(
+            req.input,
+            OpenAIInput::Embedding(EmbeddingInput::TokenIdsBatch(_))
+        ));
+        assert!(OpenAIEncodingFormat::dense(Some(OpenAIEncodingFormat::Base64Int8)).is_err());
+        assert_eq!(OpenAIEncodingFormat::dense(None), Ok(EncodingFormat::Float));
     }
 
     #[test]
@@ -1260,10 +1356,9 @@ mod embedding_input_tests {
         let branches = schema["oneOf"].as_array().unwrap();
         assert_eq!(branches.len(), 2);
         assert_eq!(branches[0]["required"], json!(["input"]));
-        assert_eq!(
-            branches[0]["properties"]["input"]["$ref"],
-            "#/components/schemas/EmbeddingInput"
-        );
+        let input = &branches[0]["properties"]["input"]["oneOf"];
+        assert_eq!(input[0]["$ref"], "#/components/schemas/EmbeddingInput");
+        assert_eq!(input[1]["items"]["items"]["type"], "string");
         assert_eq!(branches[0]["properties"], branches[1]["properties"]);
         assert_eq!(branches[1]["required"], json!(["messages"]));
         assert_eq!(

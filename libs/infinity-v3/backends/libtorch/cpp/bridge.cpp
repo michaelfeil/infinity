@@ -243,7 +243,12 @@ struct Engine {
       token_projection = weights.at("linear.weight");
       if (weights.count("linear.bias"))
         token_bias = weights.at("linear.bias");
+    } else if (multi_vector && weights.count("contextual_projection.weight")) {
+      token_projection = weights.at("contextual_projection.weight");
     }
+    const bool contextual = options.boolean("_contextual", false);
+    TORCH_CHECK(!contextual || token_projection.defined(),
+                "Contextual checkpoint is missing contextual_projection.weight");
     model = infinity::create_ultravbert(options, weights, device, dtype);
     if (!model)
       model = infinity::create_encoder(options, weights, device, dtype);
@@ -274,8 +279,9 @@ struct Engine {
     if (multi_vector) {
       TORCH_CHECK(token_projection.defined() || options.boolean("_skip_final_norm", false),
                   "Multi-vector checkpoint is missing its token projection");
+      // Contextual rows stay unnormalized: the router mean-pools chunk spans before quantizing.
       model = std::make_unique<infinity::MultiVectorModel>(
-          std::move(model), token_projection, token_bias, token_norm_eps);
+          std::move(model), token_projection, token_bias, token_norm_eps, !contextual);
     }
     model->ready();
     auto cache_bytes = options.integer("_prefix_cache_max_bytes", 0);
@@ -369,7 +375,9 @@ at::ScalarType weight_dtype(const Engine& model, const char* name) {
                                  ((key.find("subsample_conv_projection.") != std::string::npos &&
                                    key.ends_with(".conv.weight")) ||
                                   key.ends_with(".lconv1d.depthwise_conv1d.weight"));
-  auto target_dtype = key.ends_with(".A_log") || key.ends_with(".dt_bias") || fp32_audio_filter
+  // Perplexity keeps its contextual projection in FP32 (_keep_in_fp32_modules).
+  auto target_dtype = key.ends_with(".A_log") || key.ends_with(".dt_bias") || fp32_audio_filter ||
+                              key.starts_with("contextual_projection.")
                           ? at::kFloat
                           : model.dtype;
   if (key.starts_with("__infinity_decision.")) {
