@@ -272,6 +272,28 @@ option list and the environment names used by your build.
 
 </details>
 
+### MessagePack and zstd requests
+
+Every JSON inference route also accepts named-map MessagePack request bodies with
+`Content-Type: application/msgpack` (or `application/x-msgpack`). Compress a
+request body with zstd and send `Content-Encoding: zstd`; compressed and
+decompressed sizes are both bounded by `--payload-limit`. Other request content
+encodings, including gzip, are rejected with `415 Unsupported Media Type`.
+
+```python
+import msgpack, requests, zstd
+
+body = zstd.compress(msgpack.packb({"inputs": ["hello", "world"]}))
+requests.post(
+    "http://localhost:3000/embed",
+    data=body,
+    headers={
+        "Content-Type": "application/msgpack",
+        "Content-Encoding": "zstd",
+    },
+)
+```
+
 ### Packed embedding output (opt-in)
 
 For buffer-oriented clients, opt in with `"encoding_format": "tensor"` and

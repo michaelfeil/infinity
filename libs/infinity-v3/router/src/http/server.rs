@@ -1,6 +1,6 @@
 // Fork license metadata updated by Infinity Core Contributors; see LICENSE.
 use super::model_routing::{RoutedJson, RoutingRejection};
-use super::response_format::Json;
+use super::response_format::{Json, RequestRejection};
 use super::tensor::{encode_matrix, encode_vector, Tensor};
 use crate::http::ner::apply_aggregation;
 /// HTTP Server logic
@@ -458,7 +458,7 @@ async fn classify_inner(
     infer: Extension<Infer>,
     info: Extension<Info>,
     context: Extension<Option<opentelemetry::Context>>,
-    request: Result<Json<ClassifyRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<Json<ClassifyRequest>, RequestRejection>,
 ) -> Result<(HeaderMap, Json<ClassifyResponse>), (StatusCode, Json<ClassifyErrorResponse>)> {
     let Json(request) = request.map_err(|error| {
         classify_error(error.status(), error.body_text(), "invalid_request_error")
@@ -2523,7 +2523,11 @@ fn cors_layer(cors_allow_origin: Option<Vec<String>>) -> anyhow::Result<CorsLaye
     let allow_origin = allow_origin.unwrap_or(AllowOrigin::any());
     Ok(CorsLayer::new()
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([http::header::CONTENT_TYPE, AUTHORIZATION])
+        .allow_headers([
+            http::header::CONTENT_TYPE,
+            http::header::CONTENT_ENCODING,
+            AUTHORIZATION,
+        ])
         .expose_headers(
             billing
                 .iter()
@@ -2613,10 +2617,15 @@ fn build_router(
         http_input_limit,
         http_output_limit,
     )?;
-    routes = routes.layer(axum::middleware::from_fn_with_state(
-        admission.clone(),
-        super::memory::admit,
-    ));
+    routes = routes
+        .layer(axum::middleware::from_fn_with_state(
+            payload_limit,
+            super::decompression::decompress_zstd,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            admission.clone(),
+            super::memory::admit,
+        ));
 
     if let Some(api_key) = api_key {
         let prefix = format!("Bearer {}", api_key);

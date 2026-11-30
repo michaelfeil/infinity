@@ -25,6 +25,11 @@
               "schema": {
                 "$ref": "#/components/schemas/DecodeRequest"
               }
+            },
+            "application/msgpack": {
+              "schema": {
+                "$ref": "#/components/schemas/DecodeRequest"
+              }
             }
           },
           "required": true
@@ -115,6 +120,11 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbedRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/EmbedRequest"
               }
@@ -250,6 +260,11 @@
               "schema": {
                 "$ref": "#/components/schemas/EmbedAllRequest"
               }
+            },
+            "application/msgpack": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbedAllRequest"
+              }
             }
           },
           "required": true
@@ -378,6 +393,11 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbedSparseRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/EmbedSparseRequest"
               }
@@ -647,6 +667,11 @@
               "schema": {
                 "$ref": "#/components/schemas/PredictRequest"
               }
+            },
+            "application/msgpack": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictRequest"
+              }
             }
           },
           "required": true
@@ -777,6 +802,11 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RerankRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/RerankRequest"
               }
@@ -911,6 +941,11 @@
               "schema": {
                 "$ref": "#/components/schemas/SimilarityRequest"
               }
+            },
+            "application/msgpack": {
+              "schema": {
+                "$ref": "#/components/schemas/SimilarityRequest"
+              }
             }
           },
           "required": true
@@ -1042,6 +1077,11 @@
               "schema": {
                 "$ref": "#/components/schemas/TokenizeRequest"
               }
+            },
+            "application/msgpack": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenizeRequest"
+              }
             }
           },
           "required": true
@@ -1132,6 +1172,11 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAICompatRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/OpenAICompatRequest"
               }
@@ -1262,6 +1307,11 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClassifyRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/ClassifyRequest"
               }
@@ -1397,6 +1447,60 @@
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SystemOneRequestBody"
+              },
+              "examples": {
+                "joint_image": {
+                  "summary": "Perplexity joint v1.2: shared top-level image",
+                  "value": {
+                    "model": "perplexity-ai/pplx-decider-flash-v1.2",
+                    "state": "Inspect this delivery.",
+                    "images": [
+                      "https://bucket.s3.amazonaws.com/photo.jpg"
+                    ],
+                    "questions": {
+                      "damaged": {
+                        "type": "noul",
+                        "instructions": "Is the package damaged?"
+                      }
+                    }
+                  }
+                },
+                "onejev_image": {
+                  "summary": "OneJev: image inside state.messages",
+                  "value": {
+                    "model": "decision-models/baseten-elephant-9b-latest",
+                    "state": {
+                      "messages": [
+                        {
+                          "role": "user",
+                          "content": [
+                            {
+                              "type": "text",
+                              "text": "Inspect this delivery."
+                            },
+                            {
+                              "type": "image_url",
+                              "image_url": {
+                                "url": "https://bucket.s3.amazonaws.com/photo.jpg"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "questions": {
+                      "damaged": {
+                        "type": "noul",
+                        "instructions": "Is the package damaged?"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/SystemOneRequestBody"
               },

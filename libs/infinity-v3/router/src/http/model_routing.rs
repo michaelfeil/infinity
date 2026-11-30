@@ -1,8 +1,11 @@
 //! Parse each request once, then choose its resident model before tokenization.
-use super::{response_format::Json, types::OpenAICompatErrorResponse};
+use super::{
+    response_format::{Json, RequestRejection},
+    types::OpenAICompatErrorResponse,
+};
 use crate::{model_registry::ModelRegistry, ErrorResponse, ErrorType, ModelRuntime};
 use axum::{
-    extract::{rejection::JsonRejection, FromRequest, Request},
+    extract::{FromRequest, Request},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -19,7 +22,7 @@ pub(crate) struct RoutedJson<T> {
 }
 
 pub(crate) enum RoutingRejection {
-    Json(JsonRejection),
+    Request(RequestRejection),
     Model {
         message: String,
         openai: bool,
@@ -29,13 +32,13 @@ pub(crate) enum RoutingRejection {
 impl RoutingRejection {
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::Json(error) => error.status(),
+            Self::Request(error) => error.status(),
             Self::Model { status, .. } => *status,
         }
     }
     pub fn body_text(&self) -> String {
         match self {
-            Self::Json(error) => error.body_text(),
+            Self::Request(error) => error.body_text(),
             Self::Model { message, .. } => message.clone(),
         }
     }
@@ -43,7 +46,7 @@ impl RoutingRejection {
 impl IntoResponse for RoutingRejection {
     fn into_response(self) -> Response {
         match self {
-            Self::Json(error) => error.into_response(),
+            Self::Request(error) => error.into_response(),
             Self::Model {
                 message,
                 openai,
@@ -90,7 +93,7 @@ impl<T: DeserializeOwned + RequestedModel + Send, S: Send + Sync> FromRequest<S>
         let openai = matches!(path.as_str(), "/embeddings" | "/v1/embeddings");
         let Json(value) = Json::<T>::from_request(request, state)
             .await
-            .map_err(RoutingRejection::Json)?;
+            .map_err(RoutingRejection::Request)?;
         let name = value
             .requested_model()
             .map_err(|message| RoutingRejection::Model {
