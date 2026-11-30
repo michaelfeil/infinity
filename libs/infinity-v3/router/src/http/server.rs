@@ -46,6 +46,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     decompression::RequestDecompressionLayer,
+    limit::RequestBodyLimitLayer,
 };
 use tracing::instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -2620,13 +2621,13 @@ fn build_router(
         http_input_limit,
         http_output_limit,
     )?;
-    routes =
-        routes
-            .layer(RequestDecompressionLayer::new())
-            .layer(axum::middleware::from_fn_with_state(
-                admission.clone(),
-                super::memory::admit,
-            ));
+    routes = routes
+        .layer(RequestDecompressionLayer::new())
+        .layer(RequestBodyLimitLayer::new(payload_limit))
+        .layer(axum::middleware::from_fn_with_state(
+            admission.clone(),
+            super::memory::admit,
+        ));
 
     if let Some(api_key) = api_key {
         let prefix = format!("Bearer {}", api_key);
@@ -3615,6 +3616,17 @@ mod decompression_tests {
             )
             .layer(DefaultBodyLimit::max(limit))
             .layer(RequestDecompressionLayer::new())
+            .layer(RequestBodyLimitLayer::new(limit))
+    }
+
+    fn brotli_compress(input: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut output = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut output, 4096, 5, 22);
+            writer.write_all(input).unwrap();
+        }
+        output
     }
 
     fn request(encoding: &str, body: Vec<u8>) -> Request {
@@ -3623,42 +3635,60 @@ mod decompression_tests {
             .uri("/echo")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_ENCODING, encoding)
+            .header(header::CONTENT_LENGTH, body.len())
             .body(Body::from(body))
             .unwrap()
     }
 
     #[tokio::test]
-    async fn decompresses_zstd_requests_including_concatenated_frames() {
+    async fn decompresses_zstd_and_brotli_requests() {
         let payload = serde_json::json!({"inputs": ["hello", "world"]});
         let encoded = serde_json::to_vec(&payload).unwrap();
         let split = encoded.len() / 2;
-        let mut compressed = zstd::stream::encode_all(&encoded[..split], 0).unwrap();
-        compressed.extend(zstd::stream::encode_all(&encoded[split..], 0).unwrap());
+        let mut zstd = zstd::stream::encode_all(&encoded[..split], 0).unwrap();
+        zstd.extend(zstd::stream::encode_all(&encoded[split..], 0).unwrap());
+        for (encoding, compressed) in [("zstd", zstd), ("br", brotli_compress(&encoded))] {
+            let response = app(1024)
+                .oneshot(request(encoding, compressed))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{encoding}");
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                payload,
+                "{encoding}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_compressed_and_decompressed_bodies() {
+        let small = br#"{"a":1}"#;
+        let compressed = zstd::stream::encode_all(small.as_slice(), 0).unwrap();
+        let compressed_limit = small.len() + 1;
+        assert!(compressed.len() > compressed_limit);
+        let response = app(compressed_limit)
+            .oneshot(request("zstd", compressed))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let payload = serde_json::to_vec(&serde_json::json!({"inputs": "x".repeat(2048)})).unwrap();
+        let compressed = zstd::stream::encode_all(payload.as_slice(), 0).unwrap();
         let response = app(1024)
             .oneshot(request("zstd", compressed))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), 1024).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            payload
-        );
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
-    async fn rejects_unsupported_or_oversized_decompressed_bodies() {
+    async fn rejects_unsupported_encodings() {
         let unsupported = app(1024)
             .oneshot(request("gzip", b"ignored".to_vec()))
             .await
             .unwrap();
         assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        let payload = serde_json::to_vec(&serde_json::json!({"inputs": "x".repeat(2048)})).unwrap();
-        let compressed = zstd::stream::encode_all(payload.as_slice(), 0).unwrap();
-        let oversized = app(1024)
-            .oneshot(request("zstd", compressed))
-            .await
-            .unwrap();
-        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
