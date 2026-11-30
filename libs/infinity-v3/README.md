@@ -272,6 +272,23 @@ option list and the environment names used by your build.
 
 </details>
 
+### MessagePack requests
+
+Every JSON inference route also accepts named-map MessagePack request bodies with
+`Content-Type: application/msgpack` (or `application/x-msgpack`). Responses can
+still be requested as JSON or MessagePack with `Accept`.
+
+```python
+import msgpack, requests
+
+body = msgpack.packb({"inputs": ["hello", "world"]})
+requests.post(
+    "http://localhost:3000/embed",
+    data=body,
+    headers={"Content-Type": "application/msgpack"},
+)
+```
+
 ### Packed embedding output (opt-in)
 
 For buffer-oriented clients, opt in with `"encoding_format": "tensor"` and
