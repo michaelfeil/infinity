@@ -22,22 +22,19 @@ pub(crate) async fn decompress_zstd(
     let Some(encoding) = request.headers().get(header::CONTENT_ENCODING) else {
         return next.run(request).await;
     };
-    if encoding
-        .to_str()
-        .is_ok_and(|encoding| encoding.eq_ignore_ascii_case("identity"))
-    {
-        return next.run(request).await;
-    }
-    if !encoding
-        .to_str()
-        .is_ok_and(|encoding| encoding.eq_ignore_ascii_case("zstd"))
-    {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            [(header::ACCEPT_ENCODING, "zstd")],
-            UNSUPPORTED,
-        )
-            .into_response();
+    match encoding.to_str() {
+        Ok(encoding) if encoding.eq_ignore_ascii_case("identity") => {
+            return next.run(request).await;
+        }
+        Ok(encoding) if encoding.eq_ignore_ascii_case("zstd") => {}
+        _ => {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                [(header::ACCEPT_ENCODING, "zstd")],
+                UNSUPPORTED,
+            )
+                .into_response();
+        }
     }
 
     let (mut parts, body) = request.into_parts();
