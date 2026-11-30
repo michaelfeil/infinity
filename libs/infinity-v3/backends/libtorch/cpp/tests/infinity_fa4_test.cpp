@@ -141,8 +141,8 @@ void standard(at::ScalarType dtype, int mode, bool cross, int64_t span = 0) {
     TORCH_CHECK(!output.defined(), "Unavailable FA4 profile intercepted attention");
     return;
   }
-  if (d == 256 && cross && at::cuda::getCurrentDeviceProperties()->major == 10) {
-    TORCH_CHECK(!output.defined(), "Blackwell d256 accepted independent K/V boundaries");
+  if (d == 256 && !profile.local && cross && at::cuda::getCurrentDeviceProperties()->major == 10) {
+    TORCH_CHECK(!output.defined(), "Blackwell non-local d256 accepted independent K/V boundaries");
     return;
   }
   close(output, expected(), "packed attention");

@@ -1314,6 +1314,42 @@ void gemma_block_attention_test(const c10::Device& device, at::ScalarType dtype)
               .item<float>() > 1e-5,
       "Shared-KV block suffix ignored its prefix");
 
+  // Use the d256 GQA2 geometry and 1024-token window used by Gemma's FA4
+  // sliding export. Exercise a shared prefix longer than the window, a
+  // prefix-only alias, and a short independent row in the same batch.
+  if (!cpu) {
+    Fixture wide("gemma4", 256, 2, 1);
+    wide.cfg.values["layer_types.0"] = "sliding_attention";
+    wide.cfg.values["layer_types.1"] = "sliding_attention";
+    wide.cfg.values["sliding_window"] = "1024";
+    wide.cfg.values["max_position_embeddings"] = "2048";
+    wide.cfg.values["_decision.kind"] = "option_tokens";
+    wide.cfg.values["_decision_attention_mode"] = "block_bidirectional";
+    auto wide_weights = load(wide.weights);
+    auto wide_block = create_gemma(wide.cfg, wide_weights, device, dtype);
+    wide_block->ready();
+
+    constexpr int32_t prefix_length = 1050;
+    std::vector<int64_t> prefix(prefix_length);
+    for (int32_t token = 0; token < prefix_length; ++token)
+      prefix[token] = 1 + token % 53;
+    auto wide_ids = prefix;
+    wide_ids.insert(wide_ids.end(), {54, 55, 56});
+    wide_ids.insert(wide_ids.end(), prefix.begin(), prefix.end());
+    wide_ids.insert(wide_ids.end(), {57, 58});
+    wide_ids.insert(wide_ids.end(), prefix.begin(), prefix.end());
+    wide_ids.insert(wide_ids.end(), {59, 60, 61, 62});
+    const std::vector<int32_t> wide_offsets{
+        0, prefix_length + 3, 2 * prefix_length + 5, 3 * prefix_length + 5, 3 * prefix_length + 9};
+    auto wide_input = on_device(input(wide_ids, wide_offsets));
+    wide_input.block_prefix_lengths = {prefix_length, prefix_length, prefix_length, 2};
+    wide_input.block_prefix_sources = {0, 0, 0, 3};
+    auto compact = wide_block->forward(wide_input);
+    wide_input.block_prefix_sources = {0, 1, 2, 3};
+    TORCH_CHECK(at::allclose(compact, wide_block->forward(wide_input), cross_shape, cross_shape),
+                "Gemma d256 compact sliding attention diverged from independent rows");
+  }
+
   // All-sliding block mode must stay exactly causal.
   Fixture sliding("gemma4", 8, 4, 2);
   auto sliding_cfg = sliding.cfg;

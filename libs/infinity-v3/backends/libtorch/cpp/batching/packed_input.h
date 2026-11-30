@@ -178,6 +178,13 @@ struct AudioInput {
   at::Tensor selected_frames{};
 };
 
+// Compact causal attention queries follow projection row order. K/V gathers add
+// only the visible shared history ahead of each non-source suffix.
+struct BlockSlidingWindow {
+  at::Tensor query_cumulative, kv_cumulative, kv_rows;
+  int64_t max_query = 0, max_kv = 0;
+};
+
 // Immutable structural buffers prepared outside CUDA graph capture. A retained
 // graph owns these boundaries independently of the request that supplied them.
 struct BlockLayout {
@@ -191,6 +198,7 @@ struct BlockLayout {
   // representative prefix rows, their independent cumulative boundaries, and a
   // full-prefix-to-unique gather. Other families leave these empty.
   at::Tensor unique_prefix_rows, unique_prefix_cumulative, prefix_unfold;
+  BlockSlidingWindow sliding;
   int64_t max_prefix = 0, max_suffix = 0, max_kv = 0;
   std::vector<int32_t> history_offsets;
   BlockPages pages;
