@@ -115,6 +115,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decodes_concatenated_zstd_frames() {
+        let payload = Payload {
+            value: "split across frames".into(),
+        };
+        let encoded = serde_json::to_vec(&payload).unwrap();
+        let split = encoded.len() / 2;
+        let mut compressed = zstd::stream::encode_all(&encoded[..split], 0).unwrap();
+        compressed.extend(zstd::stream::encode_all(&encoded[split..], 0).unwrap());
+        let response = app(1024)
+            .oneshot(request("application/json", Some("zstd"), compressed))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Payload>(&body).unwrap(), payload);
+    }
+
+    #[tokio::test]
     async fn skips_decompression_for_non_post_requests() {
         let app = Router::new()
             .route("/info", axum::routing::get(|| async { "ok" }))
