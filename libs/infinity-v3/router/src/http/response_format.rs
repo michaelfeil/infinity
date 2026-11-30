@@ -3,10 +3,7 @@
 use axum::body::to_bytes;
 use axum::{
     body::{Body, Bytes},
-    extract::{
-        rejection::{BytesRejection, JsonRejection},
-        FromRequest, Request,
-    },
+    extract::{FromRequest, Request},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -40,43 +37,28 @@ tokio::task_local! { static FORMAT: Format; }
 pub(crate) struct Json<T>(pub T);
 
 #[derive(Debug)]
-pub(crate) enum RequestRejection {
-    Json(JsonRejection),
-    Bytes(BytesRejection),
-    MessagePack(String),
+pub(crate) struct RequestRejection {
+    status: StatusCode,
+    message: String,
 }
 
 impl RequestRejection {
+    fn new(status: StatusCode, message: String) -> Self {
+        Self { status, message }
+    }
+
     pub(crate) fn status(&self) -> StatusCode {
-        match self {
-            Self::Json(error) => error.status(),
-            Self::Bytes(error) => error.status(),
-            Self::MessagePack(_) => StatusCode::UNPROCESSABLE_ENTITY,
-        }
+        self.status
     }
 
     pub(crate) fn body_text(&self) -> String {
-        match self {
-            Self::Json(error) => error.body_text(),
-            Self::Bytes(error) => error.body_text(),
-            Self::MessagePack(error) => {
-                format!("Failed to deserialize the MessagePack body into the target type: {error}")
-            }
-        }
+        self.message.clone()
     }
 }
 
 impl IntoResponse for RequestRejection {
     fn into_response(self) -> Response {
-        match self {
-            Self::Json(error) => error.into_response(),
-            Self::Bytes(error) => error.into_response(),
-            Self::MessagePack(error) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Failed to deserialize the MessagePack body into the target type: {error}"),
-            )
-                .into_response(),
-        }
+        (self.status, self.message).into_response()
     }
 }
 
@@ -102,14 +84,17 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
             return axum::Json::<T>::from_request(request, state)
                 .await
                 .map(|axum::Json(value)| Self(value))
-                .map_err(RequestRejection::Json);
+                .map_err(|error| RequestRejection::new(error.status(), error.body_text()));
         }
         let bytes = Bytes::from_request(request, state)
             .await
-            .map_err(RequestRejection::Bytes)?;
-        rmp_serde::from_slice(&bytes)
-            .map(Self)
-            .map_err(|error| RequestRejection::MessagePack(error.to_string()))
+            .map_err(|error| RequestRejection::new(error.status(), error.body_text()))?;
+        rmp_serde::from_slice(&bytes).map(Self).map_err(|error| {
+            RequestRejection::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Failed to deserialize the MessagePack body into the target type: {error}"),
+            )
+        })
     }
 }
 
@@ -411,14 +396,6 @@ pub(crate) fn document(doc: &mut utoipa::openapi::OpenApi) {
     super::tensor::document(doc);
     for (name, path) in &mut doc.paths.paths {
         for operation in path.operations.values_mut() {
-            if let Some(request) = operation.request_body.as_mut() {
-                if let Some(content) = request.content.get("application/json").cloned() {
-                    request
-                        .content
-                        .entry("application/msgpack".into())
-                        .or_insert(content);
-                }
-            }
             for response in operation.responses.responses.values_mut() {
                 let utoipa::openapi::RefOr::T(response) = response else {
                     continue;
