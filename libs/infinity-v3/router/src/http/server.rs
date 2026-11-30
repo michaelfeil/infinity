@@ -43,7 +43,10 @@ use std::net::SocketAddr;
 use std::sync::{atomic::AtomicUsize, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OwnedSemaphorePermit;
-use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    decompression::RequestDecompressionLayer,
+};
 use tracing::instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use utoipa::OpenApi;
@@ -2617,15 +2620,13 @@ fn build_router(
         http_input_limit,
         http_output_limit,
     )?;
-    routes = routes
-        .layer(axum::middleware::from_fn_with_state(
-            payload_limit,
-            super::decompression::decompress_zstd,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            admission.clone(),
-            super::memory::admit,
-        ));
+    routes =
+        routes
+            .layer(RequestDecompressionLayer::new())
+            .layer(axum::middleware::from_fn_with_state(
+                admission.clone(),
+                super::memory::admit,
+            ));
 
     if let Some(api_key) = api_key {
         let prefix = format!("Bearer {}", api_key);
@@ -3593,5 +3594,71 @@ mod multi_model_test {
         tokio::time::timeout(Duration::from_secs(10), registry.shutdown()).await?;
         assert!(!embedding.infer.is_available());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod decompression_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        extract::Request,
+        http::header,
+    };
+    use tower::ServiceExt;
+
+    fn app(limit: usize) -> Router {
+        Router::new()
+            .route(
+                "/echo",
+                post(|Json(value): Json<serde_json::Value>| async move { Json(value) }),
+            )
+            .layer(DefaultBodyLimit::max(limit))
+            .layer(RequestDecompressionLayer::new())
+    }
+
+    fn request(encoding: &str, body: Vec<u8>) -> Request {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_ENCODING, encoding)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn decompresses_zstd_requests_including_concatenated_frames() {
+        let payload = serde_json::json!({"inputs": ["hello", "world"]});
+        let encoded = serde_json::to_vec(&payload).unwrap();
+        let split = encoded.len() / 2;
+        let mut compressed = zstd::stream::encode_all(&encoded[..split], 0).unwrap();
+        compressed.extend(zstd::stream::encode_all(&encoded[split..], 0).unwrap());
+        let response = app(1024)
+            .oneshot(request("zstd", compressed))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            payload
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_or_oversized_decompressed_bodies() {
+        let unsupported = app(1024)
+            .oneshot(request("gzip", b"ignored".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let payload = serde_json::to_vec(&serde_json::json!({"inputs": "x".repeat(2048)})).unwrap();
+        let compressed = zstd::stream::encode_all(payload.as_slice(), 0).unwrap();
+        let oversized = app(1024)
+            .oneshot(request("zstd", compressed))
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

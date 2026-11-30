@@ -1,4 +1,3 @@
-pub(crate) mod decompression;
 pub(crate) mod memory;
 pub mod ner;
 pub(crate) mod response_format;
