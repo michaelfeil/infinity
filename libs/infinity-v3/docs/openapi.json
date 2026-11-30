@@ -1141,16 +1141,16 @@
         },
         "responses": {
           "200": {
-            "description": "Embeddings",
+            "description": "Embeddings; contextual models return ContextualResponse",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OpenAICompatResponse"
+                  "$ref": "#/components/schemas/OpenAIEmbeddingsResponse"
                 }
               },
               "application/msgpack": {
                 "schema": {
-                  "$ref": "#/components/schemas/OpenAICompatResponseMessagePack"
+                  "$ref": "#/components/schemas/OpenAIEmbeddingsResponseMessagePack"
                 }
               }
             }
@@ -2112,7 +2112,7 @@
               "input_type": {
                 "allOf": [
                   {
-                    "$ref": "#/components/schemas/super.contextual.ContextualInputType"
+                    "$ref": "#/components/schemas/ContextualInputType"
                   }
                 ],
                 "nullable": true
@@ -2180,7 +2180,7 @@
               "input_type": {
                 "allOf": [
                   {
-                    "$ref": "#/components/schemas/super.contextual.ContextualInputType"
+                    "$ref": "#/components/schemas/ContextualInputType"
                   }
                 ],
                 "nullable": true
@@ -3691,6 +3691,125 @@
         "enum": [
           "query",
           "document"
+        ]
+      },
+      "OpenAIEmbeddingsResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/OpenAICompatResponse"
+          },
+          {
+            "$ref": "#/components/schemas/ContextualResponse"
+          }
+        ],
+        "description": "Documentation only: `/v1/embeddings` returns `ContextualResponse` for contextual models."
+      },
+      "OpenAIEmbeddingsResponseMessagePack": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/OpenAICompatResponseMessagePack"
+          },
+          {
+            "$ref": "#/components/schemas/ContextualResponse"
+          }
+        ],
+        "description": "Documentation only: `/v1/embeddings` returns `ContextualResponse` for contextual models."
+      },
+      "ContextualResponse": {
+        "type": "object",
+        "required": [
+          "object",
+          "data",
+          "model",
+          "usage"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ContextualEmbedding"
+            }
+          },
+          "model": {
+            "type": "string",
+            "example": "perplexity-ai/pplx-embed-v2-context-0.6b"
+          },
+          "object": {
+            "type": "string",
+            "example": "list"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/OpenAICompatUsage"
+          }
+        }
+      },
+      "ContextualEmbedding": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "object",
+              "index",
+              "data"
+            ],
+            "properties": {
+              "data": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ContextualChunkEmbedding"
+                }
+              },
+              "index": {
+                "type": "integer",
+                "example": "0",
+                "minimum": 0
+              },
+              "object": {
+                "type": "string",
+                "example": "list"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/ContextualChunkEmbedding"
+          }
+        ],
+        "description": "A chunked document returns one embedding per chunk; a plain string returns one embedding."
+      },
+      "ContextualChunkEmbedding": {
+        "type": "object",
+        "required": [
+          "object",
+          "index",
+          "embedding"
+        ],
+        "properties": {
+          "embedding": {
+            "$ref": "#/components/schemas/ContextualVector"
+          },
+          "index": {
+            "type": "integer",
+            "example": "0",
+            "minimum": 0
+          },
+          "object": {
+            "type": "string",
+            "example": "embedding"
+          }
+        }
+      },
+      "ContextualVector": {
+        "oneOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "format": "float"
+            }
+          },
+          {
+            "type": "string"
+          }
         ]
       }
     }

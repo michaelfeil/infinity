@@ -9,11 +9,11 @@ use crate::http::types::{
     ClassifyUsage, DecodeRequest, DecodeResponse, EmbedAllRequest, EmbedAllResponse, EmbedRequest,
     EmbedResponse, EmbedSparseRequest, EmbedSparseResponse, Embedding, EmbeddingInput,
     EncodingFormat, InputBatch, InputIds, OpenAICompatEmbedding, OpenAICompatErrorResponse,
-    OpenAICompatRequest, OpenAICompatResponse, OpenAICompatUsage, OpenAIEncodingFormat,
-    PredictInput, PredictRequest, PredictResponse, PredictTokensRequest, Prediction, Rank,
-    RerankRequest, RerankResponse, Sequence, ServiceTier, SimilarityInput, SimilarityParameters,
-    SimilarityRequest, SimilarityResponse, SimpleToken, SparseValue, TokenPredictResponse,
-    TokenizeInput, TokenizeRequest, TokenizeResponse, TruncationDirection,
+    OpenAICompatRequest, OpenAICompatResponse, OpenAICompatUsage, OpenAIEmbeddingsResponse,
+    OpenAIEncodingFormat, PredictInput, PredictRequest, PredictResponse, PredictTokensRequest,
+    Prediction, Rank, RerankRequest, RerankResponse, Sequence, ServiceTier, SimilarityInput,
+    SimilarityParameters, SimilarityRequest, SimilarityResponse, SimpleToken, SparseValue,
+    TokenPredictResponse, TokenizeInput, TokenizeRequest, TokenizeResponse, TruncationDirection,
 };
 use crate::model_registry::ModelRegistry;
 use crate::{
@@ -1852,7 +1852,7 @@ tag = "infinity_v3",
 path = "/v1/embeddings",
 request_body = OpenAICompatRequest,
 responses(
-(status = 200, description = "Embeddings", body = OpenAICompatResponse),
+(status = 200, description = "Embeddings; contextual models return ContextualResponse", body = OpenAIEmbeddingsResponse),
 (status = 424, description = "Embedding Error", body = OpenAICompatErrorResponse,
 example = json ! ({"message": "Inference failed", "type": "backend"})),
 (status = 429, description = "Model is overloaded", body = OpenAICompatErrorResponse,
@@ -2433,6 +2433,11 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     OpenAICompatRequest,
     OpenAIEncodingFormat,
     super::contextual::ContextualInputType,
+    OpenAIEmbeddingsResponse,
+    super::contextual::ContextualResponse,
+    super::contextual::ContextualEmbedding,
+    super::contextual::ContextualChunkEmbedding,
+    super::contextual::ContextualVector,
     OpenAICompatEmbedding,
     OpenAICompatUsage,
     OpenAICompatResponse,
@@ -3027,6 +3032,12 @@ mod classify_tests {
             "OpenAICompatRequest",
             "OpenAIEncodingFormat",
             "ContextualInputType",
+            "OpenAIEmbeddingsResponse",
+            "OpenAIEmbeddingsResponseMessagePack",
+            "ContextualResponse",
+            "ContextualEmbedding",
+            "ContextualChunkEmbedding",
+            "ContextualVector",
             "PredictRequest",
             "ClassifyRequest",
             "RerankRequest",
@@ -3198,7 +3209,7 @@ mod classify_tests {
             ["application/msgpack"]["schema"]["$ref"];
         assert_eq!(
             packed,
-            "#/components/schemas/OpenAICompatResponseMessagePack"
+            "#/components/schemas/OpenAIEmbeddingsResponseMessagePack"
         );
         assert_eq!(doc["paths"]["/predict"]["post"]["deprecated"], true);
         assert_eq!(

@@ -11,8 +11,9 @@ use anyhow::Context;
 use axum::http::{HeaderMap, StatusCode};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::future::join_all;
+use infinity_v3_backend::result_memory::{RequestResults, REQUEST_RESULTS};
 use infinity_v3_backend::SharedF32;
-use infinity_v3_core::infer::{AllEmbeddingsInferResponse, Infer};
+use infinity_v3_core::infer::Infer;
 use infinity_v3_core::input::EmbeddingInput;
 use infinity_v3_core::tokenization::EncodingInput;
 use serde::{Deserialize, Serialize};
@@ -365,6 +366,17 @@ pub(crate) async fn embed(
         input_type.ok_or_else(|| invalid("input_type is required: `query` or `document`"))?;
     let format = encoding_format.unwrap_or(OpenAIEncodingFormat::Base64Int8);
     let width = contextual.dimensions(dimensions)?;
+    let documents = match &input {
+        OpenAIInput::Chunks(documents) => documents.len(),
+        OpenAIInput::Embedding(EmbeddingInput::TextBatch(texts)) => texts.len(),
+        OpenAIInput::Embedding(_) => 1,
+    };
+    if documents > info.max_client_batch_size {
+        Err(invalid(format!(
+            "batch size {documents} > maximum allowed batch size {}",
+            info.max_client_batch_size
+        )))?;
+    }
     let compute_chars = match &input {
         OpenAIInput::Chunks(documents) => documents
             .iter()
@@ -378,50 +390,59 @@ pub(crate) async fn embed(
         OpenAIInput::Embedding(_) => 0,
     };
     let tokenization_started = Instant::now();
-    let prepared = contextual.prepare(input, input_type)?;
+    let prepared = tokio::task::spawn_blocking({
+        let contextual = contextual.clone();
+        move || contextual.prepare(input, input_type)
+    })
+    .await
+    .map_err(|error| ErrorResponse {
+        error: error.to_string(),
+        error_type: ErrorType::Tokenizer,
+        available_tiers: None,
+    })??;
     let tokenization = tokenization_started.elapsed();
     if prepared.is_empty() {
         Err(empty("`input` cannot be empty"))?;
-    }
-    if prepared.len() > info.max_client_batch_size {
-        Err(invalid(format!(
-            "batch size {} > maximum allowed batch size {}",
-            prepared.len(),
-            info.max_client_batch_size
-        )))?;
     }
     let batch_counter = (prepared.len() > 1).then(|| Arc::new(AtomicUsize::new(prepared.len())));
     let futures = prepared.iter().map(|item| {
         let infer = infer.clone();
         let batch_counter = batch_counter.clone();
         let ids = item.ids.clone();
+        let spans = &item.spans;
+        let width = contextual.width;
         async move {
             let permit = infer.acquire_permit().await;
-            infer
-                .embed_all(
-                    EncodingInput::Ids(ids),
-                    false,
-                    TruncationDirection::Right,
-                    None,
-                    permit,
-                    batch_counter,
+            // A per-document owner takes the native result lease, so each token matrix is
+            // released once its chunk means exist rather than when the response is sent.
+            let result = REQUEST_RESULTS
+                .scope(
+                    Arc::new(RequestResults::default()),
+                    infer.embed_all(
+                        EncodingInput::Ids(ids),
+                        false,
+                        TruncationDirection::Right,
+                        None,
+                        permit,
+                        batch_counter,
+                    ),
                 )
                 .await
+                .map_err(ErrorResponse::from)?;
+            Ok::<_, ErrorResponse>((pool(&result.results, spans, width)?, result.metadata))
         }
     });
     let results = join_all(futures)
         .await
         .into_iter()
-        .collect::<Result<Vec<AllEmbeddingsInferResponse>, _>>()
-        .map_err(ErrorResponse::from)?;
+        .collect::<Result<Vec<_>, ErrorResponse>>()?;
 
     let (mut queue, mut inference, mut compute_tokens) = (Duration::ZERO, Duration::ZERO, 0);
     let mut data = Vec::with_capacity(results.len());
-    for (index, (item, result)) in prepared.iter().zip(results).enumerate() {
-        queue += result.metadata.queue;
-        inference += result.metadata.inference;
-        compute_tokens += result.metadata.prompt_tokens;
-        let vectors = pool(&result.results, &item.spans, contextual.width)?;
+    for (index, (item, (vectors, metadata))) in prepared.iter().zip(results).enumerate() {
+        queue += metadata.queue;
+        inference += metadata.inference;
+        compute_tokens += metadata.prompt_tokens;
         let mut chunks = vectors
             .iter()
             .enumerate()

@@ -1,3 +1,4 @@
+use super::contextual::{ContextualInputType, ContextualResponse};
 use super::tensor::Tensor;
 use crate::ErrorType;
 use infinity_v3_backend::SharedF32;
@@ -625,7 +626,7 @@ pub(crate) struct OpenAICompatRequest {
     pub user: Option<String>,
     pub encoding_format: Option<OpenAIEncodingFormat>,
     pub dimensions: Option<usize>,
-    pub input_type: Option<super::contextual::ContextualInputType>,
+    pub input_type: Option<ContextualInputType>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -654,7 +655,7 @@ struct OpenAICompatRequestBody {
     /// Required by contextual models: `query` or `document`. Other models ignore it.
     #[schema(nullable = true, example = "null")]
     #[serde(default)]
-    pub input_type: Option<super::contextual::ContextualInputType>,
+    pub input_type: Option<ContextualInputType>,
 }
 
 // Explicit null is invalid; absent fields remain None via serde(default).
@@ -837,6 +838,15 @@ pub(crate) struct OpenAICompatUsage {
     pub prompt_tokens: usize,
     #[schema(example = "512")]
     pub total_tokens: usize,
+}
+
+/// Documentation only: `/v1/embeddings` returns `ContextualResponse` for contextual models.
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+pub(crate) enum OpenAIEmbeddingsResponse {
+    Standard(OpenAICompatResponse),
+    Contextual(ContextualResponse),
 }
 
 #[derive(Serialize, ToSchema)]

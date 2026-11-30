@@ -175,6 +175,7 @@ const TENSOR_SCHEMAS: &[&str] = &[
     "EmbedAllResponse",
     "OpenAICompatEmbedding",
     "OpenAICompatResponse",
+    "OpenAIEmbeddingsResponse",
 ];
 
 pub(super) fn messagepack_schema(schema: &mut RefOr<Schema>) {
