@@ -1,22 +1,13 @@
-//! Bounded request decompression applied before inference admission and parsing.
-use async_compression::tokio::bufread::ZstdDecoder;
+//! Bounded zstd request decompression applied before inference admission and parsing.
 use axum::{
-    body::Body,
+    body::{to_bytes, Body},
     extract::{Request, State},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use futures::StreamExt;
-use std::{
-    io,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio_util::io::StreamReader;
+use std::io::Read;
+use zstd::stream::read::Decoder;
 
 const UNSUPPORTED: &str = "Expected request with `Content-Encoding: zstd`";
 const COMPRESSED_LIMIT: &str = "Compressed request body exceeds the payload limit";
@@ -52,51 +43,33 @@ pub(crate) async fn decompress_zstd(
     let (mut parts, body) = request.into_parts();
     parts.headers.remove(header::CONTENT_ENCODING);
     parts.headers.remove(header::CONTENT_LENGTH);
-    let compressed_limit_exceeded = Arc::new(AtomicBool::new(false));
-    let exceeded = compressed_limit_exceeded.clone();
-    let stream = body.into_data_stream().scan(0usize, move |total, chunk| {
-        let result = match chunk {
-            Ok(bytes) => match total.checked_add(bytes.len()) {
-                Some(next) if next <= limit => {
-                    *total = next;
-                    Ok(bytes)
-                }
-                _ => {
-                    exceeded.store(true, Ordering::Relaxed);
-                    Err(io::Error::other(COMPRESSED_LIMIT))
-                }
-            },
-            Err(error) => Err(io::Error::other(error)),
-        };
-        std::future::ready(Some(result))
-    });
-    let decoder = ZstdDecoder::new(BufReader::new(StreamReader::new(stream)));
-    let mut decompressed = Vec::new();
+    let Ok(compressed) = to_bytes(body, limit).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, COMPRESSED_LIMIT).into_response();
+    };
     let read_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    match decoder
-        .take(read_limit)
-        .read_to_end(&mut decompressed)
-        .await
+    let decompressed = match tokio::task::spawn_blocking(move || {
+        let decoder = Decoder::new(compressed.as_ref())?;
+        let mut output = Vec::new();
+        decoder.take(read_limit).read_to_end(&mut output)?;
+        Ok::<_, std::io::Error>(output)
+    })
+    .await
     {
-        Ok(_) if decompressed.len() > limit => {
-            (StatusCode::PAYLOAD_TOO_LARGE, DECOMPRESSED_LIMIT).into_response()
-        }
-        Ok(_) => {
-            next.run(Request::from_parts(parts, Body::from(decompressed)))
-                .await
-        }
-        Err(_) if compressed_limit_exceeded.load(Ordering::Relaxed) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, COMPRESSED_LIMIT).into_response()
-        }
-        Err(_) => (StatusCode::BAD_REQUEST, INVALID).into_response(),
+        Ok(Ok(output)) => output,
+        _ => return (StatusCode::BAD_REQUEST, INVALID).into_response(),
+    };
+    if decompressed.len() > limit {
+        return (StatusCode::PAYLOAD_TOO_LARGE, DECOMPRESSED_LIMIT).into_response();
     }
+    next.run(Request::from_parts(parts, Body::from(decompressed)))
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::response_format::Json;
-    use axum::{body::to_bytes, routing::post, Router};
+    use axum::{routing::post, Router};
     use serde::{Deserialize, Serialize};
     use tower::ServiceExt;
 

@@ -280,27 +280,6 @@ little-endian float32 bytes, avoiding base64 and per-element numeric encoding.
 See the [tensor quickstart and Python/Node.js examples](docs/embedding-tensors.md).
 The default numeric-array output remains available for existing clients.
 
-### zstd request bodies
-
-Compress any inference request body with zstd and send `Content-Encoding: zstd`.
-Compressed and decompressed sizes are both bounded by `--payload-limit`. Other
-request content encodings, including gzip, are rejected with
-`415 Unsupported Media Type`.
-
-```python
-import json, requests, zstd
-
-body = zstd.compress(json.dumps({"inputs": ["hello", "world"]}).encode())
-requests.post(
-    "http://localhost:3000/embed",
-    data=body,
-    headers={
-        "Content-Type": "application/json",
-        "Content-Encoding": "zstd",
-    },
-)
-```
-
 ### Supported Tasks and Models by Infinity V3
 
 Click on the sections below to find tasks and **example models**. Support depends
