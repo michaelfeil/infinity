@@ -1,6 +1,6 @@
 // Fork license metadata updated by Infinity Core Contributors; see LICENSE.
 use super::model_routing::{RoutedJson, RoutingRejection};
-use super::response_format::Json;
+use super::response_format::{Json, RequestRejection};
 use super::tensor::{encode_matrix, encode_vector, Tensor};
 use crate::http::ner::apply_aggregation;
 /// HTTP Server logic
@@ -458,7 +458,7 @@ async fn classify_inner(
     infer: Extension<Infer>,
     info: Extension<Info>,
     context: Extension<Option<opentelemetry::Context>>,
-    request: Result<Json<ClassifyRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<Json<ClassifyRequest>, RequestRejection>,
 ) -> Result<(HeaderMap, Json<ClassifyResponse>), (StatusCode, Json<ClassifyErrorResponse>)> {
     let Json(request) = request.map_err(|error| {
         classify_error(error.status(), error.body_text(), "invalid_request_error")

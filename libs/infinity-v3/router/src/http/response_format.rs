@@ -2,8 +2,8 @@
 #[cfg(test)]
 use axum::body::to_bytes;
 use axum::{
-    body::Body,
-    extract::{rejection::JsonRejection, FromRequest, Request},
+    body::{Body, Bytes},
+    extract::{FromRequest, Request},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -31,19 +31,70 @@ impl Format {
 
 tokio::task_local! { static FORMAT: Format; }
 
-/// JSON request extractor with directly serialized JSON or named-map MessagePack responses.
-/// Request parsing and rejection types remain Axum's, and OpenAPI retains the original T.
+/// JSON or MessagePack request extractor with directly serialized responses.
+/// Request parsing and rejection types remain Axum's for JSON, and OpenAPI retains the original T.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Json<T>(pub T);
 
+#[derive(Debug)]
+pub(crate) struct RequestRejection {
+    status: StatusCode,
+    message: String,
+}
+
+impl RequestRejection {
+    fn new(status: StatusCode, message: String) -> Self {
+        Self { status, message }
+    }
+
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub(crate) fn body_text(&self) -> String {
+        self.message.clone()
+    }
+}
+
+impl IntoResponse for RequestRejection {
+    fn into_response(self) -> Response {
+        (self.status, self.message).into_response()
+    }
+}
+
+fn is_message_pack(request: &Request) -> bool {
+    request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| {
+            let media_type = media_type.trim();
+            media_type.eq_ignore_ascii_case("application/msgpack")
+                || media_type.eq_ignore_ascii_case("application/x-msgpack")
+        })
+}
+
 #[axum::async_trait]
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
-    type Rejection = JsonRejection;
+    type Rejection = RequestRejection;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        axum::Json::<T>::from_request(request, state)
+        if !is_message_pack(&request) {
+            return axum::Json::<T>::from_request(request, state)
+                .await
+                .map(|axum::Json(value)| Self(value))
+                .map_err(|error| RequestRejection::new(error.status(), error.body_text()));
+        }
+        let bytes = Bytes::from_request(request, state)
             .await
-            .map(|axum::Json(value)| Self(value))
+            .map_err(|error| RequestRejection::new(error.status(), error.body_text()))?;
+        rmp_serde::from_slice(&bytes).map(Self).map_err(|error| {
+            RequestRejection::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Failed to deserialize the MessagePack body into the target type: {error}"),
+            )
+        })
     }
 }
 
@@ -582,6 +633,35 @@ mod tests {
             serde_json::from_slice::<Payload>(&to_bytes(json.into_body(), 1024).await.unwrap())
                 .unwrap(),
             decoded
+        );
+    }
+
+    #[tokio::test]
+    async fn message_pack_requests_are_accepted() {
+        let payload = Payload {
+            integer: 7,
+            score: 0.25,
+        };
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header(header::CONTENT_TYPE, "application/x-msgpack")
+            .body(Body::from(rmp_serde::to_vec_named(&payload).unwrap()))
+            .unwrap();
+        let response = app().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Payload>(&body).unwrap(), payload);
+
+        let invalid = Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header(header::CONTENT_TYPE, "application/msgpack")
+            .body(Body::from("not messagepack"))
+            .unwrap();
+        assert_eq!(
+            app().oneshot(invalid).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
         );
     }
 
