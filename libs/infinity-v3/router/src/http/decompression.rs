@@ -2,7 +2,7 @@
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -19,6 +19,9 @@ pub(crate) async fn decompress_zstd(
     request: Request,
     next: Next,
 ) -> Response {
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
     let Some(encoding) = request.headers().get(header::CONTENT_ENCODING) else {
         return next.run(request).await;
     };
@@ -109,6 +112,22 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert_eq!(serde_json::from_slice::<Payload>(&body).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn skips_decompression_for_non_post_requests() {
+        let app = Router::new()
+            .route("/info", axum::routing::get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(8, decompress_zstd));
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/info")
+            .header(header::CONTENT_ENCODING, "zstd")
+            .body(Body::from("not zstd"))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), "ok");
     }
 
     #[tokio::test]
