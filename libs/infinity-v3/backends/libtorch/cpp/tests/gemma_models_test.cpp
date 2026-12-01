@@ -1,5 +1,7 @@
 #include "prefix_cache_test.h"
+#include "helpers/attention.h"
 #include "helpers/fp8_linear.h"
+#include "kernels/wide_gqa.h"
 #include "helpers/mxfp8_linear.h"
 #include "helpers/nvfp4_linear.h"
 // Packed sequence isolation and geometry tests for native Gemma implementations.
@@ -2218,6 +2220,52 @@ void gemma4_block_prefix_compaction_test() {
   std::cout << "gemma4: internal text-only block prefix compaction passed\n";
 }
 
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+static void wide_gqa_bundle_parity(const c10::Device& device) {
+  const auto data = at::TensorOptions().device(device).dtype(at::kBFloat16);
+  const auto lengths = at::TensorOptions().device(device).dtype(at::kInt);
+  const auto cu_q = at::tensor({0, 41, 77}, lengths);
+  const auto cu_k = at::tensor({0, 83, 192}, lengths);
+  // Unequal Q and K lengths exercise the independently packed query boundaries.
+  for (int64_t group_heads : {2, 4}) {
+    auto q = at::randn({77, group_heads * 8, 512}, data) * .15;
+    auto k = at::randn({192, group_heads, 512}, data) * .15;
+    if (!wide_gqa_available(q, k))
+      return;
+    auto v = at::randn_like(k);
+    for (const auto& values : {k, v}) {
+      const auto expected = packed_aten_attention(q, k, values, cu_q, cu_k, 41, 109, 1., false);
+      const auto actual = wide_gqa(q, k, values, cu_q, cu_k, 1.);
+      TORCH_CHECK(at::allclose(actual, expected, .005, .01),
+                  "SM100 GQA512 disagreed with unmasked packed attention");
+      if (wide_gqa_fp8_enabled(device)) {
+        const auto inverse = 256.f;
+        auto fp8_q = wide_gqa_quantize(q, inverse);
+        auto fp8_k = wide_gqa_quantize(k, inverse);
+        auto fp8_v = wide_gqa_quantize(values, inverse);
+        auto dequantize = [&](const at::Tensor& tensor) {
+          return tensor.view(at::kFloat8_e4m3fn).to(at::kBFloat16) / inverse;
+        };
+        auto fp8_expected = packed_aten_attention(dequantize(fp8_q),
+                                                  dequantize(fp8_k),
+                                                  dequantize(fp8_v),
+                                                  cu_q,
+                                                  cu_k,
+                                                  41,
+                                                  109,
+                                                  1.,
+                                                  false);
+        auto descales = at::full({3}, 1. / inverse, data.dtype(at::kFloat));
+        auto fp8_actual = wide_gqa(fp8_q, fp8_k, fp8_v, cu_q, cu_k, 1., descales);
+        TORCH_CHECK(at::allclose(fp8_actual, fp8_expected, .008, .02),
+                    "SM100 FP8 GQA512 disagreed with dequantized packed attention");
+      }
+    }
+  }
+  std::cout << "Gemma SM100 wide GQA bundle parity passed" << std::endl;
+}
+#endif
+
 int main(int argc, char** argv) {
   embedding_layer_key_aliases();
   gemma4_image_ple_test();
@@ -2229,6 +2277,7 @@ int main(int argc, char** argv) {
   gemma_block_attention_test(c10::Device("cpu"), at::kFloat);
 #ifdef INFINITY_TORCH_CUDA_KERNELS
   if (argc > 1) {
+    wide_gqa_bundle_parity(c10::Device(argv[1]));
     gemma_block_attention_test(c10::Device(argv[1]), at::kBFloat16);
     gemma_low_precision_pointwise(c10::Device(argv[1]));
     gemma4_qkv_norm_rotary_test(c10::Device(argv[1]));

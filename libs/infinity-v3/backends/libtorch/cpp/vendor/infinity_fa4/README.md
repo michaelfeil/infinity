@@ -33,3 +33,34 @@ for Qwen3.5 decisions across packed lengths. SM8x/SM120 use a 64x64 tile to fit
 their shared-memory limits. SM100 uses its dedicated head256 ABI for self-attention;
 independent K/V boundaries retain the existing provider. Older bundles fall back
 through the existing capability mask.
+
+## Optional SM100 wide global attention
+
+The GQA512 bundle adds noncausal 512-wide attention for the 16/2 and 32/4
+query/KV-head profiles on SM100. The source is pinned to SGLang
+`842b4738315fed2246b04a6fbe92fd6bb311ac25`. Use the FA4 build requirements
+in a CUDA LibTorch/PyTorch 2.14.1 environment, then run:
+
+```sh
+git clone https://github.com/sgl-project/sglang.git
+git -C sglang checkout 842b4738315fed2246b04a6fbe92fd6bb311ac25
+python build_gqa512.py /path/to/gqa512 --sglang-source sglang \
+  --runtime-dir /path/to/cutlass-runtime --ffi-root /path/to/tvm_ffi --compile-only
+```
+
+This produces the native library, its runtime dependencies, licenses, and a
+manifest covering the source and libraries. Pass `-DINFINITY_GQA512_ROOT=/path/to/gqa512`
+to the native CMake build to verify and install the bundle alongside LibTorch.
+For an already built server, `INFINITY_GQA512_LIB` can point to the library
+directly. Keep its two runtime libraries in the same directory.
+
+Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` to enable the wide route for
+text-only BF16 Gemma 4 OneJev global attention. The route uses the SM100
+bundle for supported shapes and bounded grouped GEMMs otherwise. BF16 is
+the bundle default. `INFINITY_TORCH_WIDE_GQA512_FP8=1` opts eligible layers
+into E4M3 Q/K/V with per-layer RMSNorm and RoPE bounds. Validate scores on
+the target checkpoint before enabling FP8. With BEIv3, use the `BEI_`
+prefix for all three settings.
+
+The initial wide GQA exports and FP8 kernel adaptations are from
+[Baseten BEIv3 #43](https://github.com/basetenlabs/BEIv3/pull/43).

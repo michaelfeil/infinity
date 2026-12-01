@@ -3,6 +3,7 @@
 
 #include "helpers/vision_batch.h"
 #include "helpers/attention.h"
+#include "env_config.h"
 // Native adaptations of backends/candle/src/models/{gemma3,gemma4,embedding_gemma2}.rs.
 // Upstream Apache-2.0 notices remain in LICENSE and NOTICE.
 #include "models/gemma_models.h"
@@ -21,6 +22,7 @@
 #include "kernels/moe_kernels.h"
 #include "kernels/fast_kernels.h"
 #include "kernels/torch_flash_fma.h"
+#include "kernels/wide_gqa.h"
 #include <ATen/ops/im2col.h>
 #include <ATen/ops/index_select.h>
 #include <ATen/ops/_flash_attention_forward.h>
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <string_view>
 #include <array>
 #include <limits>
@@ -119,6 +122,8 @@ class Gemma final : public Model {
     /// reuse. k_equals_v ties projections before key normalization/rotary transforms.
     bool sliding, shared, store, k_equals_v;
     at::Tensor cos, sin;
+    std::array<float, 3> wide_inverse_scales{};
+    at::Tensor wide_descales;
   };
 
   std::vector<Layer> stack;
@@ -972,6 +977,88 @@ class Gemma final : public Model {
     return at::cat({a * cos - b * sin, b * cos + a * sin}, -1).to(x.scalar_type());
   }
 
+  static bool wide_block_gemm_enabled() {
+    static const bool enabled = [] {
+      const auto* setting = std::getenv(INFINITY_ENV("TORCH_WIDE_GEMM_ATTENTION"));
+      if (!setting)
+        return false;
+      const std::string value(setting);
+      TORCH_CHECK(value == "0" || value == "1", "TORCH_WIDE_GEMM_ATTENTION must be 0 or 1");
+      return value == "1";
+    }();
+    return enabled;
+  }
+
+  /// Group queries by their K/V head and attend to each compact prefix and
+  /// suffix. Chunk logits so very long traces do not reserve quadratic memory.
+  at::Tensor wide_block_gemm(const at::Tensor& q,
+                             const at::Tensor& k,
+                             const at::Tensor& v,
+                             const BlockLayout& layout,
+                             double scale,
+                             bool last_only = false) const {
+    const auto kv_heads = k.size(1), group = q.size(1) / kv_heads, width = q.size(2);
+    auto output = last_only ? at::empty({int64_t(layout.wide_full_spans.size()), q.size(1), width},
+                                        q.options())
+                            : at::empty_like(q);
+    auto attend = [&](int64_t q_start,
+                      int64_t q_len,
+                      int64_t out_start,
+                      const BlockFullSpan& span,
+                      int64_t suffix_len) {
+      const auto span_length = span.prefix_length + suffix_len;
+      const auto padded = (span_length + 63) / 64 * 64;
+      auto pack = [&](const at::Tensor& source) {
+        auto tile = at::empty({kv_heads, padded, width}, source.options());
+        tile.narrow(1, 0, span.prefix_length)
+            .copy_(source.narrow(0, span.prefix_start, span.prefix_length).transpose(0, 1));
+        if (suffix_len)
+          tile.narrow(1, span.prefix_length, suffix_len)
+              .copy_(source.narrow(0, span.suffix_start, suffix_len).transpose(0, 1));
+        if (span_length < padded)
+          tile.narrow(1, span_length, padded - span_length).zero_();
+        return tile;
+      };
+      const auto keys = pack(k).transpose(1, 2), values = pack(v);
+      constexpr int64_t logits_bytes = 256LL << 20;
+      const auto chunk = std::max<int64_t>(1, logits_bytes / (q.size(1) * padded * sizeof(float)));
+      for (int64_t start = 0; start < q_len; start += chunk) {
+        const auto rows = std::min(chunk, q_len - start);
+        auto queries = q.narrow(0, q_start + start, rows)
+                           .reshape({rows, kv_heads, group, width})
+                           .permute({1, 2, 0, 3})
+                           .reshape({kv_heads, group * rows, width});
+        auto logits = at::bmm(queries, keys, at::kFloat);
+        if (scale != 1.)
+          logits.mul_(scale);
+        if (span_length < padded)
+          logits.narrow(2, span_length, padded - span_length)
+              .fill_(-std::numeric_limits<float>::infinity());
+        auto probabilities = at::softmax(logits, -1);
+        auto coarse = probabilities.to(q.scalar_type());
+        auto residual = (probabilities - coarse).to(q.scalar_type());
+        auto attended = at::bmm(coarse, values, at::kFloat);
+        attended.add_(at::bmm(residual, values, at::kFloat));
+        output.narrow(0, out_start + start, rows)
+            .copy_(attended.reshape({kv_heads, group, rows, width})
+                       .permute({2, 0, 1, 3})
+                       .reshape({rows, q.size(1), width}));
+      }
+    };
+    for (size_t row = 0; row < layout.wide_full_spans.size(); ++row) {
+      const auto& span = layout.wide_full_spans[row];
+      if (last_only) {
+        attend(span.suffix_start + span.suffix_length - 1, 1, row, span, span.suffix_length);
+        continue;
+      }
+      if (span.owns_prefix)
+        attend(span.prefix_start, span.prefix_length, span.prefix_start, span, 0);
+      if (span.suffix_length)
+        attend(span.suffix_start, span.suffix_length, span.suffix_start, span, span.suffix_length);
+    }
+    return output;
+  }
+
   /// Full-attention block mask: prefix queries attend only their row's prefix; suffix queries
   /// attend the row's prefix and suffix; both are noncausal. CPU evaluates rows directly; CUDA
   /// uses two packed varlen noncausal calls over request-local row gathers.
@@ -979,10 +1066,15 @@ class Gemma final : public Model {
                                   const at::Tensor& k,
                                   const at::Tensor& v,
                                   const PackedInput& input,
+                                  const Layer& layer,
                                   double scale,
                                   bool compact = false) const {
     TORCH_CHECK(input.block_layout, "Missing Gemma block layout");
     const auto& layout = *input.block_layout;
+    const bool wide = q.size(2) == 512 && !layout.wide_full_spans.empty();
+    const bool use_gqa = wide && wide_gqa_available(q, k);
+    if (wide && !use_gqa)
+      return wide_block_gemm(q, k, v, layout, scale);
     if (!device.is_cuda()) {
       std::vector<at::Tensor> outputs;
       outputs.reserve(input.batch);
@@ -1022,34 +1114,37 @@ class Gemma final : public Model {
     const auto& suffix_rows = compact ? layout.compact_suffix_rows : layout.suffix_rows;
     const auto& suffix_kv_rows = compact ? layout.compact_suffix_kv_rows : layout.suffix_kv_rows;
     const auto& cumulative = shared ? layout.unique_prefix_cumulative : layout.prefix_cumulative;
-    auto prefix = packed_cuda_attention(q.index_select(0, prefix_rows),
-                                        k.index_select(0, prefix_rows),
-                                        v.index_select(0, prefix_rows),
-                                        cumulative,
-                                        cumulative,
-                                        layout.max_prefix,
-                                        layout.max_prefix,
-                                        scale,
-                                        false,
-                                        -1,
-                                        -1,
-                                        true);
+    const auto descales = use_gqa ? layer.wide_descales : at::Tensor{};
+    const bool fp8 = descales.defined();
+    const auto q_rows = fp8 ? wide_gqa_quantize(q, layer.wide_inverse_scales[0]) : q;
+    const auto k_rows = fp8 ? wide_gqa_quantize(k, layer.wide_inverse_scales[1]) : k;
+    const auto v_rows = fp8 ? wide_gqa_quantize(v, layer.wide_inverse_scales[2]) : v;
+    auto attend = [&](const at::Tensor& query_rows,
+                      const at::Tensor& key_rows,
+                      const at::Tensor& cu_q,
+                      const at::Tensor& cu_k,
+                      int64_t max_q,
+                      int64_t max_k) {
+      auto queries = q_rows.index_select(0, query_rows);
+      auto keys = k_rows.index_select(0, key_rows);
+      auto values = v_rows.index_select(0, key_rows);
+      if (use_gqa)
+        return wide_gqa(queries, keys, values, cu_q, cu_k, scale, descales);
+      return packed_cuda_attention(
+          queries, keys, values, cu_q, cu_k, max_q, max_k, scale, false, -1, -1, true);
+    };
+    auto prefix = attend(
+        prefix_rows, prefix_rows, cumulative, cumulative, layout.max_prefix, layout.max_prefix);
     output.index_copy_(0,
                        compact ? prefix_rows : layout.prefix_rows,
                        shared && !compact ? prefix.index_select(0, layout.prefix_unfold) : prefix);
     if (suffix_rows.numel() > 0) {
-      auto suffix = packed_cuda_attention(q.index_select(0, suffix_rows),
-                                          k.index_select(0, suffix_kv_rows),
-                                          v.index_select(0, suffix_kv_rows),
-                                          layout.suffix_cumulative,
-                                          layout.kv_cumulative,
-                                          layout.max_suffix,
-                                          layout.max_kv,
-                                          scale,
-                                          false,
-                                          -1,
-                                          -1,
-                                          true);
+      auto suffix = attend(suffix_rows,
+                           suffix_kv_rows,
+                           layout.suffix_cumulative,
+                           layout.kv_cumulative,
+                           layout.max_suffix,
+                           layout.max_kv);
       output.index_copy_(0, suffix_rows, suffix);
     }
     return output;
@@ -1075,7 +1170,7 @@ class Gemma final : public Model {
                   "Block-bidirectional Gemma cannot reuse prefix state");
       // Only full-attention layers take the block mask; sliding layers stay causal.
       if (!layer.sliding)
-        return block_full_attention(q, k, v, input, scale);
+        return block_full_attention(q, k, v, input, layer, scale);
     }
     if (input.capture_prefix && !layer.shared)
       prefix_capture_attention(input, cache_layer, k, v);
@@ -1465,6 +1560,19 @@ class Gemma final : public Model {
       layout.compact_prefix_rows = remap(layout.unique_prefix_rows);
       layout.compact_suffix_rows = remap(layout.suffix_rows);
       layout.compact_suffix_kv_rows = remap(layout.suffix_kv_rows);
+      if (!layout.wide_full_spans.empty()) {
+        layout.wide_full_spans.clear();
+        for (int64_t row = 0; row < input.batch; ++row) {
+          const auto start = input.offsets[row], end = input.offsets[row + 1];
+          const auto prefix = input.block_prefix_lengths[row];
+          const auto suffix = end - start - prefix;
+          layout.wide_full_spans.push_back({scatter[start],
+                                            prefix,
+                                            suffix ? scatter[start + prefix] : 0,
+                                            suffix,
+                                            input.block_prefix_sources[row] == row});
+        }
+      }
     }
     if (prepare_sliding) {
       compact_starts.push_back(fold.size());
@@ -1504,12 +1612,22 @@ class Gemma final : public Model {
                     input.block_prefix_sources.size() == size_t(input.batch),
                 "Invalid OneJev block prefix sources");
     auto layout = std::make_shared<BlockLayout>();
+    const bool prepare_wide = device.is_cuda() && dtype == at::kBFloat16 && input.images.empty() &&
+                              input.audios.empty() && !input.multimodal_positions.defined() &&
+                              wide_block_gemm_enabled() &&
+                              std::any_of(stack.begin(), stack.end(), [](const Layer& layer) {
+                                return !layer.sliding && layer.dim == 512;
+                              });
+    if (prepare_wide)
+      layout->wide_full_spans.reserve(input.batch);
     std::vector<int32_t> prefixes{0}, suffixes{0}, kv{0};
     std::vector<int64_t> prefix_rows, suffix_rows, suffix_kv_rows;
     for (int64_t row = 0; row < input.batch; ++row) {
       const auto start = input.offsets[row], length = input.offsets[row + 1] - start;
       const auto prefix = input.block_prefix_lengths[row];
       TORCH_CHECK(prefix > 0 && prefix <= length, "Invalid OneJev prefix boundary");
+      if (prepare_wide)
+        layout->wide_full_spans.push_back({start, prefix, start + prefix, length - prefix, true});
       if (!input.block_prefix_sources.empty()) {
         const auto source = input.block_prefix_sources[row];
         TORCH_CHECK(source >= 0 && source <= row && input.block_prefix_sources[source] == source &&
@@ -2126,6 +2244,24 @@ public:
         layer.cos = angles.cos().to(dtype);
         layer.sin = angles.sin().to(dtype);
       }
+      if (block_bidirectional && !layer.sliding && !layer.shared && layer.dim == 512 &&
+          device.is_cuda() && dtype == at::kBFloat16 &&
+          ((heads == 16 && layer.kv == 2) || (heads == 32 && layer.kv == 4)) &&
+          wide_block_gemm_enabled() && wide_gqa_fp8_enabled(device)) {
+        // RMS normalization bounds a component by sqrt(d). RoPE combines two
+        // components, so sqrt(2d) bounds a rotated Q/K component before E4M3.
+        const auto rotated_bound = std::sqrt(2.f * layer.dim);
+        const auto scale_bound = [&](const char* name) {
+          return std::max(1e-6f,
+                          weight(norm_scales, prefix + attention + name).abs().max().item<float>());
+        };
+        const auto q_descale = scale_bound("q_norm.weight") * rotated_bound / 448.f;
+        const auto k_descale = scale_bound("k_norm.weight") * rotated_bound / 448.f;
+        const auto v_descale = std::sqrt(float(layer.dim)) / 448.f;
+        layer.wide_inverse_scales = {1.f / q_descale, 1.f / k_descale, 1.f / v_descale};
+        layer.wide_descales = at::tensor({q_descale, k_descale, v_descale},
+                                         at::TensorOptions().dtype(at::kFloat).device(device));
+      }
       stack.push_back(std::move(layer));
     }
   }
@@ -2480,15 +2616,34 @@ public:
       if (compact_readout) {
         const auto& layout = *input.block_layout;
         const auto rows = input.scatter_unfold.index_select(0, output_rows);
-        const auto cumulative = at::arange(input.batch + 1, layout.suffix_cumulative.options());
-        output = packed_cuda_attention(q.index_select(0, rows),
-                                       k.index_select(0, layout.compact_suffix_kv_rows),
-                                       v.index_select(0, layout.compact_suffix_kv_rows),
-                                       cumulative,
-                                       layout.kv_cumulative,
-                                       1,
-                                       layout.max_kv,
-                                       1.0);
+        if (!layout.wide_full_spans.empty() && wide_gqa_available(q, k)) {
+          const auto offsets = at::arange(input.batch + 1, layout.suffix_cumulative.options());
+          const bool fp8 = layer.wide_descales.defined();
+          auto queries = q.index_select(0, rows);
+          if (fp8)
+            queries = wide_gqa_quantize(queries, layer.wide_inverse_scales[0]);
+          auto keys = fp8 ? wide_gqa_quantize(k, layer.wide_inverse_scales[1]) : k;
+          auto values = fp8 ? wide_gqa_quantize(v, layer.wide_inverse_scales[2]) : v;
+          output = wide_gqa(queries,
+                            keys.index_select(0, layout.compact_suffix_kv_rows),
+                            values.index_select(0, layout.compact_suffix_kv_rows),
+                            offsets,
+                            layout.kv_cumulative,
+                            1.0,
+                            layer.wide_descales);
+        } else if (q.size(2) == 512 && !layout.wide_full_spans.empty()) {
+          output = wide_block_gemm(q, k, v, layout, 1.0, true);
+        } else {
+          const auto cumulative = at::arange(input.batch + 1, layout.suffix_cumulative.options());
+          output = packed_cuda_attention(q.index_select(0, rows),
+                                         k.index_select(0, layout.compact_suffix_kv_rows),
+                                         v.index_select(0, layout.compact_suffix_kv_rows),
+                                         cumulative,
+                                         layout.kv_cumulative,
+                                         1,
+                                         layout.max_kv,
+                                         1.0);
+        }
         states = states.index_select(0, rows);
         if (ple.defined())
           ple = ple.index_select(0, rows);
@@ -2518,7 +2673,7 @@ public:
                                          0,
                                          true);
       } else if (compact_full) {
-        output = block_full_attention(q, k, v, input, 1.0, true);
+        output = block_full_attention(q, k, v, input, layer, 1.0, true);
       } else {
         output = radix_fold(
             attention(
