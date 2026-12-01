@@ -7,6 +7,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -14,8 +15,6 @@ from time import monotonic, sleep
 import urllib.error
 import urllib.request
 
-
-BINARY = os.environ.get("INFINITY_PYTHON_PROCESS_TEST_BINARY")
 
 PLUGIN = """
 import json
@@ -180,7 +179,6 @@ def _warmed(checkpoint):
     }
 
 
-@unittest.skipUnless(BINARY, "set INFINITY_PYTHON_PROCESS_TEST_BINARY")
 class ProcessRouterTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -269,3 +267,8 @@ class ProcessRouterTests(unittest.TestCase):
             assert "plugin selected a local device outside" in (
                 self.checkpoint / "router.log"
             ).read_text()
+
+
+if __name__ == "__main__":
+    BINARY = sys.argv.pop(1)
+    unittest.main(verbosity=2)
