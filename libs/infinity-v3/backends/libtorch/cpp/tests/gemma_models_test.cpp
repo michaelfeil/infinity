@@ -1377,6 +1377,20 @@ void gemma_block_attention_test(const c10::Device& device, at::ScalarType dtype)
     wide_input.block_prefix_sources = {0, 1, 2, 3, 4};
     TORCH_CHECK(at::allclose(paged, wide_block->forward(wide_input), cross_shape, wide_tolerance),
                 "Gemma paged sliding attention diverged from independent rows");
+
+    Fixture global("gemma4", 512, 2, 1);
+    global.cfg.values["max_position_embeddings"] = "2048";
+    global.cfg.values["_decision.kind"] = "option_tokens";
+    global.cfg.values["_decision_attention_mode"] = "block_bidirectional";
+    auto global_weights = load(global.weights);
+    auto global_block = create_gemma(global.cfg, global_weights, device, dtype);
+    global_block->ready();
+    const auto global_independent = global_block->forward(wide_input);
+    wide_input.block_prefix_sources = {0, 1, 0, 1, 0};
+    TORCH_CHECK(
+        at::allclose(
+            global_block->forward(wide_input), global_independent, cross_shape, cross_shape),
+        "Gemma d512 full attention changed in compact row order");
   }
 
   // All-sliding block mode must stay exactly causal.

@@ -200,6 +200,8 @@ struct BlockLayout {
   // representative prefix rows, their independent cumulative boundaries, and a
   // full-prefix-to-unique gather. Other families leave these empty.
   at::Tensor unique_prefix_rows, unique_prefix_cumulative, prefix_unfold;
+  // Full-attention gathers remapped to compact projection rows on Gemma CUDA.
+  at::Tensor compact_prefix_rows, compact_suffix_rows, compact_suffix_kv_rows;
   BlockSlidingWindow sliding;
   int64_t max_prefix = 0, max_suffix = 0, max_kv = 0;
   std::vector<int32_t> history_offsets;
