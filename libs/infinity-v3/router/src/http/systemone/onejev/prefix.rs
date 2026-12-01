@@ -18,12 +18,20 @@ pub(super) fn supported(tokenizer: &Tokenizer) -> bool {
         && tokenizer.get_added_vocabulary().get_added_tokens_decoder().values().all(|token| {
             !token.content.contains('\n') && !token.lstrip && !token.rstrip && !token.single_word
         })
-        && serde_json::to_value(tokenizer.get_pre_tokenizer()).is_ok_and(|value| value == serde_json::json!({
-            "type": "Sequence", "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}, "behavior": "Isolated", "invert": false},
-                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
-            ]
-        }))
+        && serde_json::to_value(tokenizer.get_pre_tokenizer()).is_ok_and(|value| {
+            // ByteLevel only trims offsets as a post-processor, checked above.
+            let Some(serde_json::Value::Bool(trim_offsets)) =
+                value.pointer("/pretokenizers/1/trim_offsets")
+            else {
+                return false;
+            };
+            value == serde_json::json!({
+                "type": "Sequence", "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}, "behavior": "Isolated", "invert": false},
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": trim_offsets, "use_regex": false}
+                ]
+            })
+        })
 }
 
 pub(super) struct PromptTokenizer<'a> {
@@ -141,38 +149,42 @@ pub(super) mod tests {
 
     #[test]
     fn shared_prefix_matches_full_encoding_with_unicode_images_and_changed_templates() {
-        let tokenizer = tokenizer();
-        assert!(supported(&tokenizer));
-        let mut cached = PromptTokenizer::new(&tokenizer, true);
-        for state in [
-            "cafe\u{301} 東京 👩🏽‍💻\r\n\n  ",
-            "<|vision_start|><|image_pad|><|vision_end|>",
-            "",
-            "Question: duplicated suffix",
-        ] {
-            for template_prefix in ["<|im_start|>user\n", "Changed template: "] {
-                for suffix in [
-                    "Question: yes?",
-                    "Rate the state: 0–5?",
-                    "Question: <|im_end|> trailing",
-                ] {
-                    let prefix = format!("{template_prefix}<state>\n{state}\n</state>\n\n");
-                    let prompt = format!("{prefix}{suffix}<|im_end|>\n");
-                    let expected = tokenizer.encode(prompt.as_str(), false).unwrap();
-                    let (ids, boundary) = cached.encode(&prompt, Some(prefix.len())).unwrap();
-                    assert_eq!(ids, expected.get_ids());
-                    assert_eq!(
-                        boundary,
-                        expected
-                            .get_offsets()
-                            .iter()
-                            .take_while(|(_, end)| *end <= prefix.len())
-                            .count()
-                    );
-                    assert!(
-                        cached.prefix.is_some(),
-                        "exercise reuse after the first question"
-                    );
+        let mut config = serde_json::to_value(tokenizer()).unwrap();
+        for trim_offsets in [false, true] {
+            config["pre_tokenizer"]["pretokenizers"][1]["trim_offsets"] = json!(trim_offsets);
+            let tokenizer = Tokenizer::from_bytes(serde_json::to_vec(&config).unwrap()).unwrap();
+            assert!(supported(&tokenizer));
+            let mut cached = PromptTokenizer::new(&tokenizer, supported(&tokenizer));
+            for state in [
+                "cafe\u{301} 東京 👩🏽‍💻\r\n\n  ",
+                "<|vision_start|><|image_pad|><|vision_end|>",
+                "",
+                "Question: duplicated suffix",
+            ] {
+                for template_prefix in ["<|im_start|>user\n", "Changed template: "] {
+                    for suffix in [
+                        "Question: yes?",
+                        "Rate the state: 0–5?",
+                        "Question: <|im_end|> trailing",
+                    ] {
+                        let prefix = format!("{template_prefix}<state>\n{state}\n</state>\n\n");
+                        let prompt = format!("{prefix}{suffix}<|im_end|>\n");
+                        let expected = tokenizer.encode(prompt.as_str(), false).unwrap();
+                        let (ids, boundary) = cached.encode(&prompt, Some(prefix.len())).unwrap();
+                        assert_eq!(ids, expected.get_ids());
+                        assert_eq!(
+                            boundary,
+                            expected
+                                .get_offsets()
+                                .iter()
+                                .take_while(|(_, end)| *end <= prefix.len())
+                                .count()
+                        );
+                        assert!(
+                            cached.prefix.is_some(),
+                            "exercise reuse after the first question"
+                        );
+                    }
                 }
             }
         }
