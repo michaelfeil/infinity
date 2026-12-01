@@ -41,9 +41,12 @@ infinity_v3 --model-id /path/to/model \
 
 `none` preserves the model dtype. `fp8` selects rowwise FP8; `mxfp8` and `nvfp4`
 select the corresponding block-scaled MLP format on eligible Blackwell BF16
-models. In all-linear scope, attention projections still use FP8. Unsupported
-format/model combinations fail during initialization rather than selecting a
-different format. Quantization can change outputs; check accuracy on your task.
+models. In all-linear scope, dense Llama and Qwen3 use packed rowwise FP8
+attention projections. Gemma 4 uses packed FP8 attention with FP8 or dense NVFP4
+and packed MXFP8 attention with MXFP8. With MLP-only scope, these models pack
+attention projections in the model dtype. Unsupported format/model combinations
+fail during initialization. Quantization can change outputs; check accuracy on
+your task.
 
 Use `--dynamic-quantization-scope mlp` to restrict quantization to MLP projections.
 The default `auto` uses all-linear scope for eligible dense decoders and MLP-only
