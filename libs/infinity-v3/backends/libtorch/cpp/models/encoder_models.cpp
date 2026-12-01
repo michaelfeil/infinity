@@ -830,10 +830,10 @@ struct Encoder final : Model {
                   input.max_sequence > o.integer("max_trained_positions", 2048);
     at::Tensor cos_global, sin_global, cos_local, sin_local;
 #ifdef INFINITY_TORCH_CUDA_KERNELS
-    const bool indexed_modern =
-        family == Family::Modern && h.is_cuda() && input.positions.device() == h.device() &&
-        input.positions.scalar_type() == at::kLong && input.positions.is_contiguous() &&
-        input.positions.dim() == 1 && input.positions.numel() == h.size(0);
+    const bool indexed_modern = family == Family::Modern && h.is_cuda() &&
+                                input.positions.device() == h.device() &&
+                                input.positions.is_contiguous() && input.positions.dim() == 1 &&
+                                input.positions.numel() == h.size(0);
 #else
     constexpr bool indexed_modern = false;
 #endif

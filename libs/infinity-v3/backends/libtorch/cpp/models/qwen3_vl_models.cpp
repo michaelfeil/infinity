@@ -481,8 +481,9 @@ at::Tensor Qwen3VL::forward(const PackedInput& input) const {
   for (const auto& image : input.images) {
     auto count = image.grid_thw[0] * image.grid_thw[1] * image.grid_thw[2] / (merge * merge);
     TORCH_CHECK(count == image.token_count, "Qwen3-VL merged visual token count mismatch");
-    indices.push_back(
-        at::arange(image.token_start, image.token_start + image.token_count, input.ids.options()));
+    indices.push_back(at::arange(image.token_start,
+                                 image.token_start + image.token_count,
+                                 input.ids.options().dtype(at::kLong)));
   }
   if (!indices.empty())
     std::tie(features, deep) = vision(input.images);
@@ -491,7 +492,7 @@ at::Tensor Qwen3VL::forward(const PackedInput& input) const {
     // deepstack stages still consolidate residuals for the real text suffix.
     auto width = cfg.integer("text_config.hidden_size");
     auto empty = at::empty({0, width}, input.ids.options().dtype(dtype));
-    indices.push_back(at::empty({0}, input.ids.options()));
+    indices.push_back(at::empty({0}, input.ids.options().dtype(at::kLong)));
     features = empty;
     for (int64_t i = 0;
          cfg.values.count("vision_config.deepstack_visual_indexes." + std::to_string(i));

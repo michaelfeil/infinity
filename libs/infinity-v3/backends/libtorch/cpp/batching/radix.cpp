@@ -75,30 +75,31 @@ at::Tensor radix_fold(const at::Tensor& x, const PackedInput& p) {
 void validate_radix(const PackedInput& p, bool causal) {
   if (!radix_enabled(p))
     return;
-  auto host_vector = [](const at::Tensor& t, int64_t count, const char* name) {
-    TORCH_CHECK(t.defined() && t.device().is_cpu() && t.scalar_type() == at::kLong &&
-                    t.is_contiguous() && t.dim() == 1 && t.numel() == count,
-                "Invalid host radix ",
-                name);
-  };
+  auto host_vector =
+      [](const at::Tensor& t, int64_t count, at::ScalarType dtype, const char* name) {
+        TORCH_CHECK(t.defined() && t.device().is_cpu() && t.scalar_type() == dtype &&
+                        t.is_contiguous() && t.dim() == 1 && t.numel() == count,
+                    "Invalid host radix ",
+                    name);
+      };
   TORCH_CHECK(p.ids.defined() && p.compact_ids.defined(),
               "Radix requires complete compact metadata");
   const auto n = p.ids.numel(), m = p.compact_ids.numel();
   TORCH_CHECK(n > 0 && m > 0 && m <= n && p.batch > 0 && p.offsets && p.offsets[0] == 0 &&
                   p.offsets[p.batch] == n,
               "Invalid radix token or sequence count");
-  host_vector(p.ids, n, "full IDs");
-  host_vector(p.positions, n, "full positions");
-  host_vector(p.types, n, "full types");
-  host_vector(p.compact_ids, m, "compact IDs");
-  host_vector(p.compact_positions, m, "compact positions");
-  host_vector(p.compact_types, m, "compact types");
-  host_vector(p.scatter_unfold, n, "scatter");
-  host_vector(p.fold_gather, m, "gather");
-  const auto ids = p.ids.data_ptr<int64_t>(), pos = p.positions.data_ptr<int64_t>(),
-             types = p.types.data_ptr<int64_t>();
-  const auto ci = p.compact_ids.data_ptr<int64_t>(), cp = p.compact_positions.data_ptr<int64_t>(),
-             ct = p.compact_types.data_ptr<int64_t>();
+  const auto dtype = p.ids.scalar_type();
+  TORCH_CHECK(dtype == at::kInt || dtype == at::kLong, "Invalid radix token dtype");
+  host_vector(p.ids, n, dtype, "full IDs");
+  host_vector(p.positions, n, dtype, "full positions");
+  host_vector(p.types, n, dtype, "full types");
+  host_vector(p.compact_ids, m, dtype, "compact IDs");
+  host_vector(p.compact_positions, m, dtype, "compact positions");
+  host_vector(p.compact_types, m, dtype, "compact types");
+  host_vector(p.scatter_unfold, n, at::kLong, "scatter");
+  host_vector(p.fold_gather, m, at::kLong, "gather");
+  const HostTokenView ids(p.ids), pos(p.positions), types(p.types);
+  const HostTokenView ci(p.compact_ids), cp(p.compact_positions), ct(p.compact_types);
   const auto scatter = p.scatter_unfold.data_ptr<int64_t>(),
              gather = p.fold_gather.data_ptr<int64_t>();
   for (int64_t j = 0; j < m; ++j) {

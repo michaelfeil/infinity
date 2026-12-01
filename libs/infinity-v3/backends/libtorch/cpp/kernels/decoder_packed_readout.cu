@@ -6,9 +6,9 @@
 #include <cstdint>
 
 namespace infinity {
-template <class Word>
+template <class Word, class Token>
 __global__ void select_last_real_row(const Word* hidden,
-                                     const int64_t* ids,
+                                     const Token* ids,
                                      const int32_t* cu,
                                      Word* out,
                                      int64_t total,
@@ -49,7 +49,8 @@ at::Tensor decoder_packed_classifier_rows(const at::Tensor& hidden,
                    hidden.scalar_type() == at::kFloat) &&
                   hidden.dim() == 2 && hidden.is_contiguous() && hidden.size(1) > 0,
               "Packed score readout requires contiguous CUDA BF16, FP16 or FP32 hidden rows");
-  TORCH_CHECK(ids.device() == hidden.device() && ids.dim() == 1 && ids.scalar_type() == at::kLong &&
+  TORCH_CHECK(ids.device() == hidden.device() && ids.dim() == 1 &&
+                  (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) &&
                   ids.is_contiguous() && ids.numel() == hidden.size(0),
               "Invalid packed score IDs");
   TORCH_CHECK(cu.device() == hidden.device() && cu.dim() == 1 && cu.scalar_type() == at::kInt &&
@@ -57,26 +58,32 @@ at::Tensor decoder_packed_classifier_rows(const at::Tensor& hidden,
               "Invalid packed score cumulative offsets");
   c10::cuda::CUDAGuard guard(hidden.device());
   auto out = at::empty({batch, hidden.size(1)}, hidden.options());
-  if (hidden.scalar_type() == at::kFloat)
-    select_last_real_row<<<batch, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
-        static_cast<const uint32_t*>(hidden.const_data_ptr()),
-        ids.const_data_ptr<int64_t>(),
-        cu.const_data_ptr<int32_t>(),
-        static_cast<uint32_t*>(out.mutable_data_ptr()),
-        hidden.size(0),
-        hidden.size(1),
-        pad,
-        has_pad);
+  auto launch = [&]<typename Token>() {
+    if (hidden.scalar_type() == at::kFloat)
+      select_last_real_row<<<batch, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+          static_cast<const uint32_t*>(hidden.const_data_ptr()),
+          ids.const_data_ptr<Token>(),
+          cu.const_data_ptr<int32_t>(),
+          static_cast<uint32_t*>(out.mutable_data_ptr()),
+          hidden.size(0),
+          hidden.size(1),
+          pad,
+          has_pad);
+    else
+      select_last_real_row<<<batch, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+          static_cast<const uint16_t*>(hidden.const_data_ptr()),
+          ids.const_data_ptr<Token>(),
+          cu.const_data_ptr<int32_t>(),
+          static_cast<uint16_t*>(out.mutable_data_ptr()),
+          hidden.size(0),
+          hidden.size(1),
+          pad,
+          has_pad);
+  };
+  if (ids.scalar_type() == at::kInt)
+    launch.template operator()<int32_t>();
   else
-    select_last_real_row<<<batch, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
-        static_cast<const uint16_t*>(hidden.const_data_ptr()),
-        ids.const_data_ptr<int64_t>(),
-        cu.const_data_ptr<int32_t>(),
-        static_cast<uint16_t*>(out.mutable_data_ptr()),
-        hidden.size(0),
-        hidden.size(1),
-        pad,
-        has_pad);
+    launch.template operator()<int64_t>();
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }

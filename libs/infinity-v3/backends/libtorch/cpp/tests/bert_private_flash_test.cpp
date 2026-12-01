@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
                                 t.dim(),
                                 1));
   check(infinity_torch_ready(engine));
-  std::vector<int64_t> ids, types, positions;
+  std::vector<int32_t> ids, types, positions;
   std::vector<int32_t> cu{0, 5, 134, 143};
   for (int row = 0; row < 3; ++row)
     for (int i = 0; i < cu[row + 1] - cu[row]; ++i) {
@@ -281,8 +281,8 @@ int main(int argc, char** argv) {
   // Independent FP32 CPU reference uses explicit attention probabilities at each
   // exact sequence length; no native model/helper or packed attention is reused.
   auto reference = [&]() {
-    auto vector = [&](const std::vector<int64_t>& v) {
-      return at::from_blob(const_cast<int64_t*>(v.data()), {int64_t(v.size())}, at::kLong).clone();
+    auto vector = [&](const std::vector<int32_t>& v) {
+      return at::from_blob(const_cast<int32_t*>(v.data()), {int64_t(v.size())}, at::kInt).clone();
     };
     auto w = [&](const std::string& n) { return weights.at(n).to(at::kFloat); };
     auto norm = [&](const at::Tensor& x, const std::string& n) {

@@ -1219,7 +1219,7 @@ class Gemma final : public Model {
       };
       std::optional<at::Tensor> mask;
       if (layer.sliding) {
-        auto ix = at::arange(len, input.ids.options());
+        auto ix = at::arange(len, input.ids.options().dtype(at::kLong));
         auto delta = ix.unsqueeze(0) - ix.unsqueeze(1);
         mask = delta >= -left;
         if (!causal || input.images.empty())
@@ -1360,7 +1360,8 @@ class Gemma final : public Model {
         suffix_rows.push_back(token);
     }
     prefix_rows.insert(prefix_rows.end(), suffix_rows.begin(), suffix_rows.end());
-    auto pages = prepare_block_pages(prefixes, suffixes, sources, input.ids.options(), prefix_rows);
+    auto pages = prepare_block_pages(
+        prefixes, suffixes, sources, input.ids.options().dtype(at::kLong), prefix_rows);
     if (pages.gather.defined() && pages.gather.numel() < sliding.kv_rows.numel()) {
       sliding.paged_kv_cumulative = at::tensor(kv, input.cumulative.options());
       sliding.pages = std::move(pages);

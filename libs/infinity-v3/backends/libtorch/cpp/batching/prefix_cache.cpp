@@ -787,23 +787,23 @@ uint64_t PrefixCache::bytes() const {
 
 /// Borrowed host token views used to construct and compare exact prefix identities.
 struct HostPrefixTokens {
-  const int64_t *ids, *positions, *types, *rotary;
+  HostTokenView ids, positions, types;
+  const int64_t* rotary;
   int64_t total;
 
-  explicit HostPrefixTokens(const PackedInput& input, int64_t expected) : total(input.ids.numel()) {
+  explicit HostPrefixTokens(const PackedInput& input, int64_t expected)
+      : ids(input.ids), positions(input.positions), types(input.types), total(input.ids.numel()) {
     TORCH_CHECK(total == expected, "Host prefix IDs must match packed token count");
     const auto& axes = input.multimodal_positions;
     for (const auto& values : {input.ids, input.positions, input.types})
-      TORCH_CHECK(values.device().is_cpu() && values.scalar_type() == at::kLong &&
+      TORCH_CHECK(values.device().is_cpu() &&
+                      (values.scalar_type() == at::kInt || values.scalar_type() == at::kLong) &&
                       values.is_contiguous() && values.dim() == 1 && values.numel() == total,
                   "Invalid host prefix identity metadata");
     if (axes.defined())
       TORCH_CHECK(axes.device().is_cpu() && axes.scalar_type() == at::kLong &&
                       axes.is_contiguous() && axes.sizes() == at::IntArrayRef({3, total}),
                   "Invalid host prefix rotary axes");
-    ids = input.ids.const_data_ptr<int64_t>();
-    positions = input.positions.const_data_ptr<int64_t>();
-    types = input.types.const_data_ptr<int64_t>();
     rotary = axes.defined() ? axes.const_data_ptr<int64_t>() : nullptr;
   }
 

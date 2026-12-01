@@ -16,6 +16,22 @@
 #include "vendor/candle_kernels/kernels/gemma_rms_norm.cu"
 
 namespace infinity {
+
+namespace {
+struct RotaryPositions {
+  const void* data;
+  bool narrow;
+
+  static RotaryPositions from(const at::Tensor& positions) {
+    return {positions.const_data_ptr(), positions.scalar_type() == at::kInt};
+  }
+
+  __device__ int64_t operator[](int64_t row) const {
+    return narrow ? static_cast<const int32_t*>(data)[row] : static_cast<const int64_t*>(data)[row];
+  }
+};
+} // namespace
+
 namespace {
 /// Aligned four-value BF16 pack used by the native convolution path.
 struct alignas(8) ConvValues {
@@ -137,7 +153,7 @@ template <typename T>
 __global__ void staged_rotary(const T* x,
                               const T* cos,
                               const T* sin,
-                              const int64_t* positions,
+                              RotaryPositions positions,
                               T* out,
                               int64_t pairs,
                               int64_t heads,
@@ -177,7 +193,8 @@ at::Tensor gemma_rotary_cuda(const at::Tensor& x,
               "Invalid rotary dimensions");
   TORCH_CHECK(cos.device() == x.device() && sin.device() == x.device() &&
                   positions.device() == x.device() && cos.scalar_type() == x.scalar_type() &&
-                  sin.scalar_type() == x.scalar_type() && positions.scalar_type() == at::kLong &&
+                  sin.scalar_type() == x.scalar_type() &&
+                  (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
                   cos.is_contiguous() && sin.is_contiguous() && positions.is_contiguous() &&
                   positions.numel() == x.size(0),
               "Invalid rotary tables/positions");
@@ -190,7 +207,7 @@ at::Tensor gemma_rotary_cuda(const at::Tensor& x,
           reinterpret_cast<const scalar_t*>(x.const_data_ptr()),
           reinterpret_cast<const scalar_t*>(cos.const_data_ptr()),
           reinterpret_cast<const scalar_t*>(sin.const_data_ptr()),
-          positions.const_data_ptr<int64_t>(),
+          RotaryPositions::from(positions),
           reinterpret_cast<scalar_t*>(out.mutable_data_ptr()),
           pairs,
           x.size(1),
@@ -848,7 +865,7 @@ __global__ void gemma3_qk_norm_rotary(const __nv_bfloat16* q,
                                       const float* ks,
                                       const __nv_bfloat16* cosine,
                                       const __nv_bfloat16* sine,
-                                      const int64_t* positions,
+                                      RotaryPositions positions,
                                       __nv_bfloat16* qo,
                                       __nv_bfloat16* ko,
                                       unsigned width,
@@ -931,8 +948,8 @@ std::pair<at::Tensor, at::Tensor> gemma3_qk_norm_rotary_cuda(const at::Tensor& q
                   cosine.scalar_type() == q.scalar_type() &&
                   sine.scalar_type() == q.scalar_type() && cosine.is_contiguous() &&
                   sine.is_contiguous() && positions.device() == q.device() &&
-                  positions.scalar_type() == at::kLong && positions.is_contiguous() &&
-                  positions.numel() == q.size(0),
+                  (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
+                  positions.is_contiguous() && positions.numel() == q.size(0),
               "Invalid Gemma3 rotary tables/positions");
   c10::cuda::CUDAGuard guard(q.device());
   auto qo = at::empty(q.sizes(), q.options()), ko = at::empty(k.sizes(), k.options());
@@ -949,7 +966,7 @@ std::pair<at::Tensor, at::Tensor> gemma3_qk_norm_rotary_cuda(const at::Tensor& q
       ks.const_data_ptr<float>(),
       reinterpret_cast<const __nv_bfloat16*>(cosine.const_data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(sine.const_data_ptr()),
-      positions.const_data_ptr<int64_t>(),
+      RotaryPositions::from(positions),
       reinterpret_cast<__nv_bfloat16*>(qo.mutable_data_ptr()),
       reinterpret_cast<__nv_bfloat16*>(ko.mutable_data_ptr()),
       width,
@@ -1060,7 +1077,7 @@ __device__ __forceinline__ void gemma4_warp_norm_rotary_row(const __nv_bfloat16*
                                                             float eps,
                                                             const __nv_bfloat16* cosine,
                                                             const __nv_bfloat16* sine,
-                                                            const int64_t* positions,
+                                                            RotaryPositions positions,
                                                             int64_t table_rows) {
   // Eligibility guarantees the natural packed head stride (width); token_stride may retain
   // projection row padding.
@@ -1107,7 +1124,7 @@ __global__ void gemma4_qkv_warp_norm_rotary(const __nv_bfloat16* q,
                                             const float* vs,
                                             const __nv_bfloat16* cosine,
                                             const __nv_bfloat16* sine,
-                                            const int64_t* positions,
+                                            RotaryPositions positions,
                                             __nv_bfloat16* qo,
                                             __nv_bfloat16* ko,
                                             __nv_bfloat16* vo,
@@ -1210,7 +1227,7 @@ std::array<at::Tensor, 3> gemma4_norm_rotary_launch(const at::Tensor& q,
       has_kv ? v_scale.const_data_ptr<float>() : nullptr,
       reinterpret_cast<const __nv_bfloat16*>(cosine.const_data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(sine.const_data_ptr()),
-      positions.const_data_ptr<int64_t>(),
+      RotaryPositions::from(positions),
       reinterpret_cast<__nv_bfloat16*>(qo.mutable_data_ptr()),
       has_kv ? reinterpret_cast<__nv_bfloat16*>(ko.mutable_data_ptr()) : nullptr,
       has_kv ? reinterpret_cast<__nv_bfloat16*>(vo.mutable_data_ptr()) : nullptr,
@@ -1265,8 +1282,8 @@ bool gemma4_transform_supported(const at::Tensor& q,
          sine.device() == q.device() && cosine.scalar_type() == q.scalar_type() &&
          sine.scalar_type() == q.scalar_type() && cosine.is_contiguous() && sine.is_contiguous() &&
          positions.dim() == 1 && positions.device() == q.device() &&
-         positions.scalar_type() == at::kLong && positions.is_contiguous() &&
-         positions.numel() == q.size(0) && cosine.size(0) > 0;
+         (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
+         positions.is_contiguous() && positions.numel() == q.size(0) && cosine.size(0) > 0;
 }
 
 // Reproduce the established Gemma4 reference norm. Widths above 8192 use the

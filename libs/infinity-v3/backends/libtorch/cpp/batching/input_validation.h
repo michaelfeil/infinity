@@ -83,9 +83,9 @@ inline void input_bytes(int64_t elements, size_t element_size, const char* name)
 
 // Validate descriptors without constructing tensors or reading media payloads.
 // This is structural admission; a request memory budget is a separate layer.
-inline int64_t validate_input_descriptors(const int64_t* ids,
-                                          const int64_t* types,
-                                          const int64_t* positions,
+inline int64_t validate_input_descriptors(const int32_t* ids,
+                                          const int32_t* types,
+                                          const int32_t* positions,
                                           const int32_t* cumulative,
                                           int64_t batch,
                                           int64_t max_sequence,
@@ -106,7 +106,7 @@ inline int64_t validate_input_descriptors(const int64_t* ids,
   }
   const int64_t tokens = cumulative[batch];
   TORCH_CHECK(max_sequence <= tokens, "Native maximum sequence exceeds packed token count");
-  input_bytes(tokens, sizeof(int64_t), "token buffer");
+  input_bytes(tokens, sizeof(int32_t), "token buffer");
   TORCH_CHECK(ids && types && positions, "Missing native token buffer");
   if (media_positions)
     input_bytes(input_product(3, tokens, "media positions"), sizeof(int64_t), "media positions");
@@ -187,7 +187,7 @@ inline size_t validate_input_upload_budget(int64_t tokens,
   TORCH_CHECK(limit > 0, "Native input upload budget must be positive");
   InputUploadBudget budget{limit};
   auto add = [&](size_t count, size_t width) { budget.add(count, width); };
-  add(tokens, 3 * sizeof(int64_t));
+  add(tokens, 3 * sizeof(int32_t));
   add(batch + 1, sizeof(int32_t));
   if (media_positions)
     add(tokens, 3 * sizeof(int64_t));
@@ -227,7 +227,7 @@ inline size_t validate_input_upload_budget(int64_t tokens,
     TORCH_CHECK(radix->compact_tokens > 0 && radix->compact_tokens <= tokens && radix->ids &&
                     radix->types && radix->positions && radix->scatter && radix->fold,
                 "Invalid native radix buffers");
-    add(radix->compact_tokens, 4 * sizeof(int64_t));
+    add(radix->compact_tokens, 3 * sizeof(int32_t) + sizeof(int64_t));
     add(tokens, sizeof(int64_t));
     // validate_radix owns two compact parent/context arrays on the host.
     add(radix->compact_tokens, 2 * sizeof(int64_t));

@@ -227,9 +227,9 @@ extern "C" {
     ) -> i32;
     fn infinity_torch_decide_radix(
         handle: *mut c_void,
-        ids: *const i64,
-        types: *const i64,
-        positions: *const i64,
+        ids: *const i32,
+        types: *const i32,
+        positions: *const i32,
         cumulative: *const i32,
         batch: i64,
         max_sequence: i64,
@@ -246,9 +246,9 @@ extern "C" {
     ) -> i32;
     fn infinity_torch_forward_radix(
         handle: *mut c_void,
-        ids: *const i64,
-        types: *const i64,
-        positions: *const i64,
+        ids: *const i32,
+        types: *const i32,
+        positions: *const i32,
         cumulative: *const i32,
         batch: i64,
         max_sequence: i64,
@@ -268,9 +268,9 @@ extern "C" {
     ) -> i32;
     fn infinity_torch_forward_submit(
         handle: *mut c_void,
-        ids: *const i64,
-        types: *const i64,
-        positions: *const i64,
+        ids: *const i32,
+        types: *const i32,
+        positions: *const i32,
         cumulative: *const i32,
         batch: i64,
         max_sequence: i64,
@@ -1523,6 +1523,14 @@ impl Drop for NativeOutput {
     }
 }
 
+fn token_i32(values: &[u32]) -> Result<&[i32], BackendError> {
+    if values.iter().any(|&value| value > i32::MAX as u32) {
+        return Err(inference("Native token data exceeds signed int32"));
+    }
+    // SAFETY: i32 and u32 have identical layout and the borrow stays tied to values.
+    Ok(unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len()) })
+}
+
 fn pack_output(
     output: &[f32],
     pooled: Vec<i64>,
@@ -1723,9 +1731,9 @@ impl LibtorchBackend {
             }
         }
         // Preserve the packed layout: allocations scale with actual tokens, never B * max_length.
-        let ids = collect_fallible(batch.input_ids.iter().map(|&id| id as i64))?;
-        let types = collect_fallible(batch.token_type_ids.iter().map(|&id| id as i64))?;
-        let positions = collect_fallible(batch.position_ids.iter().map(|&id| id as i64))?;
+        let ids = token_i32(&batch.input_ids)?;
+        let types = token_i32(&batch.token_type_ids)?;
+        let positions = token_i32(&batch.position_ids)?;
         let cumulative = collect_results(
             ends.iter()
                 .map(|&end| i32::try_from(end).map_err(inference)),
@@ -1736,13 +1744,17 @@ impl LibtorchBackend {
         let relative_positions = self.config.model_type == "deberta-v2"
             && self.config.relative_attention
             && self.config.position_biased_input == Some(false);
-        if ids.iter().any(|&id| id >= self.config.vocab_size)
+        if ids
+            .iter()
+            .any(|&id| i64::from(id) >= self.config.vocab_size)
             || (self.config.type_vocab_size > 0
-                && types.iter().any(|&id| id >= self.config.type_vocab_size))
+                && types
+                    .iter()
+                    .any(|&id| i64::from(id) >= self.config.type_vocab_size))
             || (!relative_positions
                 && positions
                     .iter()
-                    .any(|&id| id >= self.config.max_position_embeddings))
+                    .any(|&id| i64::from(id) >= self.config.max_position_embeddings))
         {
             return Err(inference(
                 "Token/type/position ID exceeds configured limits",
@@ -2100,6 +2112,13 @@ mod pytorch_checkpoint;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_token_data_rejects_values_outside_signed_int32() {
+        assert_eq!(token_i32(&[0, i32::MAX as u32]).unwrap(), &[0, i32::MAX]);
+        assert!(token_i32(&[i32::MAX as u32 + 1]).is_err());
+    }
+
     fn limits() -> text_embeddings_backend_core::ServingLimits {
         text_embeddings_backend_core::ServingLimits::new(16_384, 8_192, None).unwrap()
     }
@@ -2234,9 +2253,9 @@ mod tests {
         let status = unsafe {
             infinity_torch_forward_radix(
                 model.handle.as_ptr(),
-                [1i64, 2].as_ptr(),
-                [0i64, 0].as_ptr(),
-                [0i64, 1].as_ptr(),
+                [1i32, 2].as_ptr(),
+                [0i32, 0].as_ptr(),
+                [0i32, 1].as_ptr(),
                 [0i32, 2].as_ptr(),
                 1,
                 2,

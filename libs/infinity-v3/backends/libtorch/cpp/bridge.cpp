@@ -464,9 +464,9 @@ bool share_image_uploads(const Engine& model) {
 }
 
 size_t validate_request_input(Engine& model,
-                              const int64_t* ids,
-                              const int64_t* types,
-                              const int64_t* positions,
+                              const int32_t* ids,
+                              const int32_t* types,
+                              const int32_t* positions,
                               const int32_t* cumulative,
                               int64_t batch,
                               int64_t max_sequence,
@@ -506,9 +506,9 @@ size_t validate_request_input(Engine& model,
 }
 
 void validate_forward_descriptors(Engine& model,
-                                  const int64_t* ids,
-                                  const int64_t* types,
-                                  const int64_t* positions,
+                                  const int32_t* ids,
+                                  const int32_t* types,
+                                  const int32_t* positions,
                                   const int32_t* cumulative,
                                   int64_t batch,
                                   int64_t max_sequence,
@@ -583,9 +583,9 @@ struct SynchronousStreamGuard {
 /// Validate host descriptors and construct packed token/media tensors for one submission. Host
 /// identity/offset views remain borrowed; deferred token uploads use completion-owned pins.
 infinity::PackedInput packed_input(Engine& model,
-                                   const int64_t* ids,
-                                   const int64_t* types,
-                                   const int64_t* positions,
+                                   const int32_t* ids,
+                                   const int32_t* types,
+                                   const int32_t* positions,
                                    const int32_t* cumulative,
                                    int64_t batch,
                                    int64_t max_sequence,
@@ -614,31 +614,32 @@ infinity::PackedInput packed_input(Engine& model,
               "This native model does not yet support images");
   TORCH_CHECK(!audio_count || model.model->supports_audio(),
               "This native model does not yet support audio");
-  auto options = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+  auto options = at::TensorOptions().dtype(at::kInt).device(at::kCPU);
   auto upload = [&](const at::Tensor& host) {
     return completion ? completion->upload(host) : host.to(model.device);
   };
-  auto input = [&](const int64_t* data) {
+  auto input = [&](const int32_t* data) {
     TORCH_CHECK(data, "Missing native token buffer");
-    return upload(at::from_blob(const_cast<int64_t*>(data), {tokens}, options));
+    return upload(at::from_blob(const_cast<int32_t*>(data), {tokens}, options));
   };
   auto cu =
       upload(at::from_blob(const_cast<int32_t*>(cumulative), {batch + 1}, options.dtype(at::kInt)));
   infinity::PackedInput packed{
       input(ids), input(types), input(positions), cu, cumulative, batch, max_sequence};
-  packed.host_ids = at::from_blob(const_cast<int64_t*>(ids), {tokens}, options);
-  packed.host_types = at::from_blob(const_cast<int64_t*>(types), {tokens}, options);
-  packed.host_positions = at::from_blob(const_cast<int64_t*>(positions), {tokens}, options);
+  packed.host_ids = at::from_blob(const_cast<int32_t*>(ids), {tokens}, options);
+  packed.host_types = at::from_blob(const_cast<int32_t*>(types), {tokens}, options);
+  packed.host_positions = at::from_blob(const_cast<int32_t*>(positions), {tokens}, options);
   TORCH_CHECK(!image_count || model.model->supports_images(),
               "This native model does not yet support images");
   TORCH_CHECK(!audio_count || model.model->supports_audio(),
               "This native model does not yet support audio");
   if (media_positions)
     packed.multimodal_positions =
-        at::from_blob(const_cast<int64_t*>(media_positions), {3, tokens}, options).to(model.device);
+        at::from_blob(const_cast<int64_t*>(media_positions), {3, tokens}, options.dtype(at::kLong))
+            .to(model.device);
   if (media_positions)
     packed.host_multimodal_positions =
-        at::from_blob(const_cast<int64_t*>(media_positions), {3, tokens}, options);
+        at::from_blob(const_cast<int64_t*>(media_positions), {3, tokens}, options.dtype(at::kLong));
   infinity::RequestImageUploads shared_images;
   for (size_t i = 0; i < image_count; ++i) {
     const auto& item = images[i];
@@ -674,9 +675,9 @@ infinity::PackedInput packed_input(Engine& model,
 /// Validate compact maps and causal/media equivalence before attaching uploaded radix metadata.
 void attach_radix(Engine& model,
                   infinity::PackedInput& packed,
-                  const int64_t* ids,
-                  const int64_t* types,
-                  const int64_t* positions,
+                  const int32_t* ids,
+                  const int32_t* types,
+                  const int32_t* positions,
                   const int32_t* cumulative,
                   int64_t batch,
                   int64_t max_sequence,
@@ -694,8 +695,8 @@ void attach_radix(Engine& model,
                     radix->scatter && radix->fold,
                 "Invalid native radix buffers");
     const auto options = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
-    auto host = [&](const int64_t* data, int64_t rows) {
-      return at::from_blob(const_cast<int64_t*>(data), {rows}, options);
+    auto host = [&](const int32_t* data, int64_t rows) {
+      return at::from_blob(const_cast<int32_t*>(data), {rows}, options.dtype(at::kInt));
     };
     infinity::PackedInput metadata{
         host(ids, total),
@@ -708,8 +709,8 @@ void attach_radix(Engine& model,
     metadata.compact_ids = host(radix->ids, compact);
     metadata.compact_types = host(radix->types, compact);
     metadata.compact_positions = host(radix->positions, compact);
-    metadata.scatter_unfold = host(radix->scatter, total);
-    metadata.fold_gather = host(radix->fold, compact);
+    metadata.scatter_unfold = at::from_blob(const_cast<int64_t*>(radix->scatter), {total}, options);
+    metadata.fold_gather = at::from_blob(const_cast<int64_t*>(radix->fold), {compact}, options);
     packed.host_scatter_unfold = metadata.scatter_unfold;
     // Validate complete causal contexts on host before capture or map upload.
     infinity::validate_radix(metadata, true);
@@ -1121,9 +1122,9 @@ int32_t infinity_torch_decision_counts(void* handle,
 }
 
 int32_t infinity_torch_decide(void* handle,
-                              const int64_t* ids,
-                              const int64_t* types,
-                              const int64_t* positions,
+                              const int32_t* ids,
+                              const int32_t* types,
+                              const int32_t* positions,
                               const int32_t* cumulative,
                               int64_t batch,
                               int64_t max_sequence,
@@ -1156,9 +1157,9 @@ int32_t infinity_torch_decide(void* handle,
 }
 
 int32_t infinity_torch_decide_radix(void* handle,
-                                    const int64_t* ids,
-                                    const int64_t* types,
-                                    const int64_t* positions,
+                                    const int32_t* ids,
+                                    const int32_t* types,
+                                    const int32_t* positions,
                                     const int32_t* cumulative,
                                     int64_t batch,
                                     int64_t max_sequence,
@@ -1280,8 +1281,8 @@ int32_t infinity_torch_decide_radix(void* handle,
                          : engine.model->forward_pooled(packed, true);
     const bool pooled_decision = hidden.defined();
     if (!pooled_decision)
-      hidden = cached ? engine.prefix->run(
-                            *engine.model, packed, 0, use_graph ? engine.graphs.get() : nullptr)
+      hidden = cached      ? engine.prefix->run(
+                                 *engine.model, packed, 0, use_graph ? engine.graphs.get() : nullptr)
                : use_graph ? engine.graphs->forward(*engine.model, packed)
                            : engine.model->forward(packed);
     auto results =
@@ -1307,9 +1308,9 @@ int32_t infinity_torch_decide_radix(void* handle,
 }
 
 static int32_t forward_radix(void* handle,
-                             const int64_t* ids,
-                             const int64_t* types,
-                             const int64_t* positions,
+                             const int32_t* ids,
+                             const int32_t* types,
+                             const int32_t* positions,
                              const int32_t* cumulative,
                              int64_t batch,
                              int64_t max_sequence,
@@ -1329,9 +1330,9 @@ static int32_t forward_radix(void* handle,
                              infinity::OutputLease* completion);
 
 int32_t infinity_torch_forward(void* handle,
-                               const int64_t* ids,
-                               const int64_t* types,
-                               const int64_t* positions,
+                               const int32_t* ids,
+                               const int32_t* types,
+                               const int32_t* positions,
                                const int32_t* cumulative,
                                int64_t batch,
                                int64_t max_sequence,
@@ -1370,9 +1371,9 @@ int32_t infinity_torch_forward(void* handle,
 }
 
 static int32_t forward_radix(void* handle,
-                             const int64_t* ids,
-                             const int64_t* types,
-                             const int64_t* positions,
+                             const int32_t* ids,
+                             const int32_t* types,
+                             const int32_t* positions,
                              const int32_t* cumulative,
                              int64_t batch,
                              int64_t max_sequence,
@@ -1567,9 +1568,9 @@ static int32_t forward_radix(void* handle,
 }
 
 int32_t infinity_torch_forward_radix(void* handle,
-                                     const int64_t* ids,
-                                     const int64_t* types,
-                                     const int64_t* positions,
+                                     const int32_t* ids,
+                                     const int32_t* types,
+                                     const int32_t* positions,
                                      const int32_t* cumulative,
                                      int64_t batch,
                                      int64_t max_sequence,
@@ -1610,9 +1611,9 @@ int32_t infinity_torch_forward_radix(void* handle,
 }
 
 void* infinity_torch_forward_submit(void* handle,
-                                    const int64_t* ids,
-                                    const int64_t* types,
-                                    const int64_t* positions,
+                                    const int32_t* ids,
+                                    const int32_t* types,
+                                    const int32_t* positions,
                                     const int32_t* cumulative,
                                     int64_t batch,
                                     int64_t max_sequence,

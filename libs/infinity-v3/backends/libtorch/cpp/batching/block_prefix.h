@@ -10,12 +10,13 @@
 namespace infinity {
 // Compare the exact borrowed host inputs before selecting a request-local
 // representative. Image marker IDs alone do not identify visual content.
+template <typename Token>
 inline bool same_block_prefix(int64_t left,
                               int64_t right,
                               int64_t length,
-                              const int64_t* ids,
-                              const int64_t* types,
-                              const int64_t* positions,
+                              const Token* ids,
+                              const Token* types,
+                              const Token* positions,
                               const int64_t* axes,
                               int64_t tokens,
                               const int32_t* offsets,

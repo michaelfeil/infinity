@@ -219,10 +219,10 @@ __global__ __launch_bounds__(256) void add_norm_register_kernel(const T* x,
   }
 }
 
-template <class T, int Columns>
-__global__ __launch_bounds__(256) void gather_norm_kernel(const int64_t* ids,
-                                                          const int64_t* types,
-                                                          const int64_t* positions,
+template <class T, int Columns, typename Token>
+__global__ __launch_bounds__(256) void gather_norm_kernel(const Token* ids,
+                                                          const Token* types,
+                                                          const Token* positions,
                                                           const T* words,
                                                           const T* type_table,
                                                           const T* position_table,
@@ -739,7 +739,8 @@ __global__ void encoder_rotary_pairs_kernel(Pair* q,
                                             Index tokens,
                                             Index dim,
                                             Index half,
-                                            const int64_t* positions,
+                                            const void* positions,
+                                            bool narrow_positions,
                                             Index table_rows) {
   const Index index = Index(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= tokens * (qheads + kheads) * half)
@@ -752,7 +753,8 @@ __global__ void encoder_rotary_pairs_kernel(Pair* q,
   const auto offset = token * (isq ? qstride : kstride) + head * dim + lane;
   Index frequency = token;
   if constexpr (Indexed) {
-    const int64_t position = positions[token];
+    const int64_t position = narrow_positions ? static_cast<const int32_t*>(positions)[token]
+                                              : static_cast<const int64_t*>(positions)[token];
     CUDA_KERNEL_ASSERT(position >= 0 && uint64_t(position) < uint64_t(table_rows));
     frequency = Index(position);
   }
@@ -774,7 +776,8 @@ __global__ void encoder_rotary_inplace_kernel(T* q,
                                               Index tokens,
                                               Index dim,
                                               Index half,
-                                              const int64_t* positions,
+                                              const void* positions,
+                                              bool narrow_positions,
                                               Index table_rows) {
   const Index index = Index(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= tokens * (qheads + kheads) * half)
@@ -787,7 +790,8 @@ __global__ void encoder_rotary_inplace_kernel(T* q,
   const auto offset = token * (isq ? qstride : kstride) + head * dim + lane;
   Index frequency = token;
   if constexpr (Indexed) {
-    const int64_t position = positions[token];
+    const int64_t position = narrow_positions ? static_cast<const int32_t*>(positions)[token]
+                                              : static_cast<const int64_t*>(positions)[token];
     CUDA_KERNEL_ASSERT(position >= 0 && uint64_t(position) < uint64_t(table_rows));
     frequency = Index(position);
   }
@@ -927,8 +931,9 @@ at::Tensor fused_embedding_layer_norm(const at::Tensor& ids,
   for (const auto* index : {&ids, &types, &positions})
     TORCH_CHECK(index->device() == words.device() && index->dim() == 1 &&
                     index->numel() == ids.numel() && index->is_contiguous() &&
-                    index->scalar_type() == at::kLong,
-                "Embedding indices require matching contiguous device INT64 vectors");
+                    index->scalar_type() == ids.scalar_type() &&
+                    (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong),
+                "Embedding indices require matching contiguous device integer vectors");
   for (const auto* affine : {&weight, &bias})
     TORCH_CHECK(affine->device() == words.device() &&
                     affine->scalar_type() == words.scalar_type() && affine->dim() == 1 &&
@@ -939,12 +944,12 @@ at::Tensor fused_embedding_layer_norm(const at::Tensor& ids,
   // IDs are range-validated by the existing Engine host input contract, before capture.
   c10::cuda::CUDAGuard guard(words.device());
   auto out = at::empty({ids.numel(), 768}, words.options());
-  if (ids.numel())
-    gather_norm_kernel<__half, 3>
+  auto launch = [&]<typename Token>() {
+    gather_norm_kernel<__half, 3, Token>
         <<<ids.numel(), 256, 0, at::cuda::getCurrentCUDAStream(words.device().index())>>>(
-            ids.const_data_ptr<int64_t>(),
-            types.const_data_ptr<int64_t>(),
-            positions.const_data_ptr<int64_t>(),
+            ids.const_data_ptr<Token>(),
+            types.const_data_ptr<Token>(),
+            positions.const_data_ptr<Token>(),
             reinterpret_cast<const __half*>(words.const_data_ptr()),
             reinterpret_cast<const __half*>(type_table.const_data_ptr()),
             reinterpret_cast<const __half*>(position_table.const_data_ptr()),
@@ -953,6 +958,13 @@ at::Tensor fused_embedding_layer_norm(const at::Tensor& ids,
             reinterpret_cast<__half*>(out.mutable_data_ptr()),
             768,
             epsilon);
+  };
+  if (ids.numel()) {
+    if (ids.scalar_type() == at::kInt)
+      launch.template operator()<int32_t>();
+    else
+      launch.template operator()<int64_t>();
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -1243,7 +1255,8 @@ static void encoder_rotary_dispatch(const at::Tensor& q,
     TORCH_CHECK(t.device() == q.device() && t.scalar_type() == q.scalar_type() && t.is_contiguous(),
                 "Encoder rotary frequencies must match Q/K");
   if (indexed)
-    TORCH_CHECK(positions.device() == q.device() && positions.scalar_type() == at::kLong &&
+    TORCH_CHECK(positions.device() == q.device() &&
+                    (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
                     positions.is_contiguous() && positions.dim() == 1 &&
                     positions.numel() == q.size(0),
                 "Invalid encoder rotary position indices");
@@ -1275,7 +1288,8 @@ static void encoder_rotary_dispatch(const at::Tensor& q,
       I(q.size(0)),                                                                                \
       I(q.size(2) / 2),                                                                            \
       I(cosine.size(-1) / 2),                                                                      \
-      indexed ? positions.const_data_ptr<int64_t>() : nullptr,                                     \
+      indexed ? positions.const_data_ptr() : nullptr,                                              \
+      indexed && positions.scalar_type() == at::kInt,                                              \
       I(cosine.size(0)))
 #define INFINITY_ENCODER_PAIRS_WIDTH(T)                                                            \
   if (indexed) {                                                                                   \
@@ -1315,7 +1329,8 @@ static void encoder_rotary_dispatch(const at::Tensor& q,
       I(q.size(0)),                                                                                \
       I(q.size(2)),                                                                                \
       I(cosine.size(-1)),                                                                          \
-      indexed ? positions.const_data_ptr<int64_t>() : nullptr,                                     \
+      indexed ? positions.const_data_ptr() : nullptr,                                              \
+      indexed && positions.scalar_type() == at::kInt,                                              \
       I(cosine.size(0)))
 #define INFINITY_ENCODER_ROPE_WIDTH(T)                                                             \
   if (indexed) {                                                                                   \

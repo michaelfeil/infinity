@@ -1287,11 +1287,14 @@ public:
       auto ends = input.cumulative.narrow(0, 1, input.batch).to(at::kLong) - 1;
       at::Tensor selected = family == "ultrabert" ? starts : ends;
       if (family != "ultrabert" && options.values.count("pad_token_id")) {
-        auto rows = at::repeat_interleave(
-            at::arange(input.batch, input.ids.options()), ends - starts + 1, 0, input.ids.numel());
-        auto positions = at::arange(input.ids.numel(), input.ids.options());
+        auto rows =
+            at::repeat_interleave(at::arange(input.batch, input.ids.options().dtype(at::kLong)),
+                                  ends - starts + 1,
+                                  0,
+                                  input.ids.numel());
+        auto positions = at::arange(input.ids.numel(), input.ids.options().dtype(at::kLong));
         auto candidates = at::where(input.ids == options.integer("pad_token_id"), -1, positions);
-        selected = at::full({input.batch}, -1, input.ids.options());
+        selected = at::full({input.batch}, -1, input.ids.options().dtype(at::kLong));
         selected.scatter_reduce_(0, rows, candidates, "amax", true);
         selected = at::where(selected < 0, starts, selected);
       }

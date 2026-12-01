@@ -58,9 +58,10 @@ template <int V> struct alignas(V * 2) NormValues {
 struct NormRotary {
   const __nv_bfloat16* cos;
   const __nv_bfloat16* sin;
-  const int64_t* positions;
+  const void* positions;
   int rotary;
   int table_rows;
+  bool narrow = false;
 };
 
 template <int V, bool Residual = false, bool Quantize = false, bool Rotary = false>
@@ -142,7 +143,8 @@ __global__ void norm_tree(const __nv_bfloat16* x,
   int half = rope.rotary / 2;
   int64_t position = 0;
   if constexpr (Rotary) {
-    position = rope.positions[row / heads];
+    position = (rope.narrow ? static_cast<const int32_t*>(rope.positions)[row / heads]
+                            : static_cast<const int64_t*>(rope.positions)[row / heads]);
     CUDA_KERNEL_ASSERT(position >= 0 && position < rope.table_rows);
   }
   for (int d = tid; d < width; d += threads) {
@@ -312,10 +314,10 @@ at::Tensor qwen35_reference_norm_rope_cuda(const at::Tensor& x,
   TORCH_CHECK(cos.is_cuda() && sin.is_cuda() && positions.is_cuda() && cos.device() == x.device() &&
                   sin.device() == x.device() && positions.device() == x.device() &&
                   cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16 &&
-                  positions.scalar_type() == at::kLong && cos.dim() == 2 && cos.size(1) == half &&
-                  cos.sizes() == sin.sizes() && cos.is_contiguous() && sin.is_contiguous() &&
-                  positions.is_contiguous() && positions.dim() == 1 &&
-                  positions.numel() == tokens && cos.size(0) > 0,
+                  (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
+                  cos.dim() == 2 && cos.size(1) == half && cos.sizes() == sin.sizes() &&
+                  cos.is_contiguous() && sin.is_contiguous() && positions.is_contiguous() &&
+                  positions.dim() == 1 && positions.numel() == tokens && cos.size(0) > 0,
               "Invalid Qwen3.5 norm+rope tables/positions");
   int threads = 1;
   while (threads < width && threads < 1024)
@@ -342,9 +344,10 @@ at::Tensor qwen35_reference_norm_rope_cuda(const at::Tensor& x,
         nullptr,
         NormRotary{reinterpret_cast<const __nv_bfloat16*>(cos.const_data_ptr()),
                    reinterpret_cast<const __nv_bfloat16*>(sin.const_data_ptr()),
-                   positions.const_data_ptr<int64_t>(),
+                   positions.const_data_ptr(),
                    int(rotary),
-                   int(cos.size(0))});
+                   int(cos.size(0)),
+                   positions.scalar_type() == at::kInt});
   };
   if (vector)
     launch.template operator()<4>();

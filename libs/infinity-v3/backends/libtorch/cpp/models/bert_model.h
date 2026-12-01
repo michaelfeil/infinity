@@ -627,7 +627,7 @@ struct Bert : infinity::Model {
     const auto mask_token = options.integer("_colbert_mask_token", -1);
     if (options.boolean("_multi_vector", false) && query_marker >= 0 && mask_token >= 0 &&
         input.host_ids.defined()) {
-      const auto* host = input.host_ids.const_data_ptr<int64_t>();
+      const ::infinity::HostTokenView host(input.host_ids);
       for (int64_t row = 0; row < input.batch; ++row) {
         const auto begin = input.offsets[row], end = input.offsets[row + 1];
         const bool query = end - begin > 1 && host[begin + 1] == query_marker;

@@ -25,8 +25,9 @@ at::Tensor distil_embedding_norm(const at::Tensor& words,
                   positions.size(1) == 768,
               "position geometry");
   TORCH_CHECK(ids.device() == words.device() && pos.device() == words.device() &&
-                  ids.scalar_type() == at::kLong && pos.scalar_type() == at::kLong &&
-                  ids.is_contiguous() && pos.is_contiguous() && ids.numel() == pos.numel(),
+                  (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) &&
+                  pos.scalar_type() == ids.scalar_type() && ids.is_contiguous() &&
+                  pos.is_contiguous() && ids.numel() == pos.numel(),
               "indices");
   TORCH_CHECK(gamma.device() == words.device() && beta.device() == words.device() &&
                   gamma.is_contiguous() && beta.is_contiguous() && gamma.numel() == 768 &&
@@ -52,28 +53,35 @@ at::Tensor distil_embedding_norm(const at::Tensor& words,
   p.inverse_cols = 1.f / 768;
   p.rowscale_const = 1;
   p.round_residual = false;
-  auto kernel = layer_norm::distil_embedding_norm_kernel<Traits, false, false, false, true>;
-  static thread_local int cache[16] = {};
-  const int dev = words.device().index();
-  int blocks = 0;
-  if (dev < 16)
-    blocks = cache[dev];
-  if (!blocks) {
-    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks, kernel, Traits::THREADS_PER_CTA, Traits::SMEM_BYTES_FWD));
+  auto launch = [&]<typename Token>() {
+    auto kernel =
+        layer_norm::distil_embedding_norm_kernel<Traits, false, false, false, true, Token>;
+    static thread_local int cache[16] = {};
+    const int dev = words.device().index();
+    int blocks = 0;
     if (dev < 16)
-      cache[dev] = blocks;
-  }
-  p.ctas_per_col = blocks * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  kernel<<<p.ctas_per_col,
-           Traits::THREADS_PER_CTA,
-           Traits::SMEM_BYTES_FWD,
-           at::cuda::getCurrentCUDAStream(dev)>>>(p,
-                                                  ids.const_data_ptr<int64_t>(),
-                                                  pos.const_data_ptr<int64_t>(),
-                                                  words.size(0),
-                                                  positions.size(0));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+      blocks = cache[dev];
+    if (!blocks) {
+      C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+          &blocks, kernel, Traits::THREADS_PER_CTA, Traits::SMEM_BYTES_FWD));
+      if (dev < 16)
+        cache[dev] = blocks;
+    }
+    p.ctas_per_col = blocks * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    kernel<<<p.ctas_per_col,
+             Traits::THREADS_PER_CTA,
+             Traits::SMEM_BYTES_FWD,
+             at::cuda::getCurrentCUDAStream(dev)>>>(p,
+                                                    ids.const_data_ptr<Token>(),
+                                                    pos.const_data_ptr<Token>(),
+                                                    words.size(0),
+                                                    positions.size(0));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  if (ids.scalar_type() == at::kInt)
+    launch.template operator()<int32_t>();
+  else
+    launch.template operator()<int64_t>();
   return out;
 }
 }

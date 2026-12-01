@@ -3,18 +3,18 @@ use text_embeddings_backend_core::{BackendError, Batch};
 
 #[repr(C)]
 pub(crate) struct NativeRadix {
-    ids: *const i64,
-    types: *const i64,
-    positions: *const i64,
+    ids: *const i32,
+    types: *const i32,
+    positions: *const i32,
     scatter: *const i64,
     fold: *const i64,
     compact_tokens: i64,
 }
 
 pub(crate) struct OwnedRadix {
-    ids: Vec<i64>,
-    types: Vec<i64>,
-    positions: Vec<i64>,
+    ids: Vec<i32>,
+    types: Vec<i32>,
+    positions: Vec<i32>,
     scatter: Vec<i64>,
     fold: Vec<i64>,
 }
@@ -63,6 +63,9 @@ impl OwnedRadix {
             scatter: reserved_vec(n)?,
             fold: reserved_vec(compact_rows)?,
         };
+        let compact_ids = super::token_i32(ids)?;
+        let compact_positions = super::token_i32(positions)?;
+        let full_types = super::token_i32(&batch.token_type_ids)?;
         for (old, &is_used) in used.iter().enumerate() {
             if !is_used {
                 continue;
@@ -72,11 +75,9 @@ impl OwnedRadix {
                 return Err(inference("Radix fold is not a scatter representative"));
             }
             remap[old] = i64::try_from(result.ids.len()).map_err(inference)?;
-            result.ids.push(i64::from(ids[old]));
-            result.positions.push(i64::from(positions[old]));
-            result
-                .types
-                .push(i64::from(batch.token_type_ids[representative]));
+            result.ids.push(compact_ids[old]);
+            result.positions.push(compact_positions[old]);
+            result.types.push(full_types[representative]);
             result
                 .fold
                 .push(i64::try_from(representative).map_err(inference)?);
@@ -84,9 +85,9 @@ impl OwnedRadix {
         for (full, &old) in scatter.iter().enumerate() {
             let compact = remap[old as usize];
             let index = compact as usize;
-            if result.ids[index] != i64::from(batch.input_ids[full])
-                || result.positions[index] != i64::from(batch.position_ids[full])
-                || result.types[index] != i64::from(batch.token_type_ids[full])
+            if result.ids[index] as u32 != batch.input_ids[full]
+                || result.positions[index] as u32 != batch.position_ids[full]
+                || result.types[index] as u32 != batch.token_type_ids[full]
             {
                 return Err(inference(
                     "Radix aliases disagree on token, position or type",

@@ -423,7 +423,7 @@ public:
       auto nh = image.grid_thw[1] / merge, nw = image.grid_thw[2] / merge;
       TORCH_CHECK(image.token_count == nh * nw && image.token_start >= image.sequence_start,
                   "Invalid Pixtral image token count");
-      auto id = at::arange(nh * nw, input.ids.options());
+      auto id = at::arange(nh * nw, input.ids.options().dtype(at::kLong));
       id = image.token_start + at::floor_divide(id, nw) * (nw + 1) + id.remainder(nw);
       TORCH_CHECK(image.sequence_start >= 0 && image.sequence_start < input.ids.numel(),
                   "Invalid Pixtral sequence start");

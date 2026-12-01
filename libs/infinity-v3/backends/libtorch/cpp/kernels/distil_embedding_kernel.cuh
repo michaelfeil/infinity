@@ -52,11 +52,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 namespace layer_norm {
 
-template <typename Ktraits, bool Is_dropout, bool Has_colscale, bool Has_subset, bool Is_even_cols>
+template <typename Ktraits,
+          bool Is_dropout,
+          bool Has_colscale,
+          bool Has_subset,
+          bool Is_even_cols,
+          typename Token>
 __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void distil_embedding_norm_kernel(
     FwdParams params,
-    const int64_t* ids,
-    const int64_t* positions,
+    const Token* ids,
+    const Token* positions,
     int64_t word_rows,
     int64_t position_rows) {
 
@@ -175,12 +180,12 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA) void distil_embedding_nor
         Mvec dmask;
         if (load_x0) {
           x0.load_from(params.x0,
-                       ids[row] * params.cols / Ktraits::ELTS_PER_LDG + idx_x -
+                       int64_t(ids[row]) * params.cols / Ktraits::ELTS_PER_LDG + idx_x -
                            row * params.cols / Ktraits::ELTS_PER_LDG);
         }
         if (has_residual) {
           residual.load_from(params.residual,
-                             positions[row] * params.cols / Ktraits::ELTS_PER_LDG + idx_x -
+                             int64_t(positions[row]) * params.cols / Ktraits::ELTS_PER_LDG + idx_x -
                                  row * params.cols / Ktraits::ELTS_PER_LDG);
         }
 #pragma unroll
