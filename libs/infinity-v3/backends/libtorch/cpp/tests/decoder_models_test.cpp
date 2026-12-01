@@ -1740,7 +1740,7 @@ void linear_workspace_test(const c10::Device& device) {
 
     ~Restore() {
       context.setFloat32MatmulPrecision(precision == at::Float32MatmulPrecision::HIGHEST ? "highest"
-                                        : precision == at::Float32MatmulPrecision::HIGH ? "high"
+                                        : precision == at::Float32MatmulPrecision::HIGH  ? "high"
                                                                                         : "medium");
       context.setBlasPreferredBackend(backend);
       at::cuda::setChosenWorkspaceSize(blas);

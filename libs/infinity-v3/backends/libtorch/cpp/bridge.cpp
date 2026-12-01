@@ -1281,8 +1281,8 @@ int32_t infinity_torch_decide_radix(void* handle,
                          : engine.model->forward_pooled(packed, true);
     const bool pooled_decision = hidden.defined();
     if (!pooled_decision)
-      hidden = cached      ? engine.prefix->run(
-                                 *engine.model, packed, 0, use_graph ? engine.graphs.get() : nullptr)
+      hidden = cached ? engine.prefix->run(
+                            *engine.model, packed, 0, use_graph ? engine.graphs.get() : nullptr)
                : use_graph ? engine.graphs->forward(*engine.model, packed)
                            : engine.model->forward(packed);
     auto results =
