@@ -1809,6 +1809,21 @@ void gemma4_vision_clipping_test() {
                   " clamp was not applied");
     }
   }
+  // With one shared input clamp and independent output bounds, packed
+  // projection must preserve each checkpoint's output clip. Change one wide
+  // input bound to force separate projections without altering the fixture.
+  auto shared_cfg = f.cfg;
+  shared_cfg.values["vision_config.use_clipped_linears"] = "true";
+  auto shared_weights = clone_weights(f.weights);
+  add_vision_bounds(shared_weights, bases[0], -1e30, 1e30, -.1, .1);
+  add_vision_bounds(shared_weights, bases[1], -1e30, 1e30, -.2, .2);
+  add_vision_bounds(shared_weights, bases[2], -1e30, 1e30, -.3, .3);
+  auto separate_weights = clone_weights(shared_weights);
+  separate_weights[bases[0] + ".input_min"] = at::scalar_tensor(-1e20);
+  const auto shared = prepare_vision_features(shared_cfg, shared_weights, pixels, at::kFloat);
+  const auto separate = prepare_vision_features(shared_cfg, separate_weights, pixels, at::kFloat);
+  TORCH_CHECK(at::allclose(shared, separate, 1e-6, 1e-6),
+              "Packed Gemma4 vision QKV changed projection-specific output clips");
   // Bounds present on an unclipped checkpoint must remain inert.
   auto inert_cfg = f.cfg;
   auto inert_weights = clone_weights(f.weights);

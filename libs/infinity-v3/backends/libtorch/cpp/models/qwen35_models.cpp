@@ -499,7 +499,14 @@ class Qwen35 final : public Model {
       return {project(p + "in_proj_qkv").contiguous(),
               project(p + "in_proj_z").contiguous(),
               at::cat({project(p + "in_proj_a"), project(p + "in_proj_b")}, -1).contiguous()};
-    return {project(p + "q_proj"), project(p + "k_proj"), project(p + "v_proj")};
+    const auto packed = p + "qkv_proj";
+    if (!fp8_projections.count(packed) && !weights.count(prefix + packed + ".weight"))
+      return {project(p + "q_proj"), project(p + "k_proj"), project(p + "v_proj")};
+    auto projected = project(packed);
+    const auto query = 2 * heads * dim, kv = kv_heads * dim;
+    return {projected.narrow(1, 0, query),
+            projected.narrow(1, query, kv),
+            projected.narrow(1, query + kv, kv)};
   }
 
   /// Bound temporary expanded K/V without recomputing the representative prefix.
@@ -1312,6 +1319,20 @@ public:
       // exclusively through mlps; keep all attention/embedding/vision/head keys.
       for (const auto& name : consumed)
         weights.erase(prefix + name);
+      const bool pack_qkv = kind != "linear_attention" && cfg.boolean("_qwen35_packed_qkv", true);
+      if (pack_qkv) {
+        const auto attention = p + "self_attn.";
+        const auto& q = w(attention + "q_proj.weight");
+        const auto& k = w(attention + "k_proj.weight");
+        const auto& v = w(attention + "v_proj.weight");
+        TORCH_CHECK(q.sizes() == at::IntArrayRef({2 * heads * dim, hidden}) &&
+                        k.sizes() == at::IntArrayRef({kv_heads * dim, hidden}) &&
+                        v.sizes() == at::IntArrayRef({kv_heads * dim, hidden}),
+                    "Invalid Qwen3.5 full-attention projection geometry");
+        weights.insert_or_assign(prefix + attention + "qkv_proj.weight", at::cat({q, k, v}, 0));
+        for (const auto* name : {"q_proj.weight", "k_proj.weight", "v_proj.weight"})
+          weights.erase(prefix + attention + name);
+      }
       if (quantized && scope == QuantizationScope::All) {
         // Keep the small DeltaNet decay/update gates, convolution and recurrent
         // state in their original precision, along with vision and output heads.
@@ -1319,10 +1340,11 @@ public:
             kind == "linear_attention" ? std::vector<std::string>{"linear_attn.in_proj_qkv",
                                                                   "linear_attn.in_proj_z",
                                                                   "linear_attn.out_proj"}
-                                       : std::vector<std::string>{"self_attn.q_proj",
-                                                                  "self_attn.k_proj",
-                                                                  "self_attn.v_proj",
-                                                                  "self_attn.o_proj"};
+            : pack_qkv ? std::vector<std::string>{"self_attn.qkv_proj", "self_attn.o_proj"}
+                       : std::vector<std::string>{"self_attn.q_proj",
+                                                  "self_attn.k_proj",
+                                                  "self_attn.v_proj",
+                                                  "self_attn.o_proj"};
         for (const auto& projection : projections) {
           const auto name = p + projection;
           fp8_projections.emplace(name, std::make_unique<Fp8Linear>(w(name + ".weight")));

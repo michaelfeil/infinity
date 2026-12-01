@@ -79,9 +79,8 @@ struct Attention {
   at::Tensor operator()(const at::Tensor& query, const at::Tensor& memory) const {
     auto n = query.size(0), m = memory.size(0), width = query.size(1), dim = width / heads;
     at::Tensor q, k, v;
-    // Laya's published TransformerEncoderLayer projects Q/K/V together. Exact
-    // tensor identity guarantees self-attention; Clef's separate projections
-    // retain their existing contract, including cross-attention memories.
+    // Self-attention can project all three tensors together. Cross-attention
+    // has separate query rows and can share a projection for memory K and V.
     if (fuse_self_qkv && query.unsafeGetTensorImpl() == memory.unsafeGetTensorImpl()) {
       auto projected = at::linear(query, qkv, bias).view({n, 3, heads, dim});
       q = projected.select(1, 0);
@@ -90,10 +89,11 @@ struct Attention {
     } else {
       q = at::linear(query, qkv.narrow(0, 0, width), bias.narrow(0, 0, width))
               .view({n, heads, dim});
-      k = at::linear(memory, qkv.narrow(0, width, width), bias.narrow(0, width, width))
-              .view({m, heads, dim});
-      v = at::linear(memory, qkv.narrow(0, 2 * width, width), bias.narrow(0, 2 * width, width))
-              .view({m, heads, dim});
+      auto kv =
+          at::linear(memory, qkv.narrow(0, width, 2 * width), bias.narrow(0, width, 2 * width))
+              .view({m, 2, heads, dim});
+      k = kv.select(1, 0);
+      v = kv.select(1, 1);
     }
     at::Tensor attended;
     if (query.is_cuda()) {
@@ -600,7 +600,8 @@ struct FieldDecoder {
 
   FieldDecoder(const Weights& w, const std::string& p, int64_t width, int64_t heads, int64_t ff)
       : n1(w, p + ".norm1", width), n2(w, p + ".norm2", width), n3(w, p + ".norm3", width),
-        self(w, p + ".self_attn", width, heads), cross(w, p + ".multihead_attn", width, heads),
+        self(w, p + ".self_attn", width, heads, true),
+        cross(w, p + ".multihead_attn", width, heads),
         ffn(make_mlp(Linear(w, p + ".linear1", width, ff),
                      Linear(w, p + ".linear2", ff, width),
                      MlpActivation::Gelu)) {}
