@@ -1462,6 +1462,29 @@ void gemma_block_attention_test(const c10::Device& device, at::ScalarType dtype)
         at::allclose(
             global_block->forward(wide_input), global_independent, cross_shape, cross_shape),
         "Gemma d512 full attention changed in compact row order");
+    const std::vector<int32_t> question_offsets = {0, 4, 9, 12, 15};
+    auto questions =
+        on_device(input({2, 3, 4, 17, 2, 3, 4, 19, 20, 8, 9, 21, 8, 9, 22}, question_offsets));
+    questions.block_prefix_lengths = {3, 3, 2, 2};
+    questions.block_prefix_sources = {0, 0, 2, 2};
+    auto expected_end = global_block->forward(questions).index_select(
+        0, pooled_token_rows(questions, true));
+    TORCH_CHECK(at::allclose(global_block->forward_pooled(questions, true),
+                            expected_end,
+                            cross_shape,
+                            wide_tolerance),
+                "Gemma last-layer question readout changed the full-block result");
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+    CudaGraphCache readout_graphs(2, 8192, 1);
+    for (int replay = 0; replay < 2; ++replay)
+      TORCH_CHECK(at::allclose(readout_graphs.forward(*global_block, questions, 3),
+                              expected_end,
+                              cross_shape,
+                              wide_tolerance),
+                  "Gemma last-layer question readout diverged under CUDA graph replay");
+    TORCH_CHECK(readout_graphs.stats().captures == 1,
+                "Gemma last-layer question readout did not capture its graph");
+#endif
   }
 
   // All-sliding block mode must stay exactly causal.

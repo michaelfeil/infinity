@@ -2144,7 +2144,7 @@ public:
     // Publisher sequence heads require their original full-token BF16 geometry.
     if (!device.is_cuda() || publisher_sequence)
       return Model::forward_pooled(input, last);
-    return forward_impl(input, causal, pooled_token_rows(input, last));
+    return forward_impl(input, causal, pooled_token_rows(input, last), last);
   }
 
   at::Tensor predict(const PackedInput& input, bool tokens) const override {
@@ -2194,7 +2194,8 @@ public:
   /// retain the caller's full logical order.
   at::Tensor forward_impl(const PackedInput& source,
                           bool is_causal,
-                          const at::Tensor& output_rows = {}) const {
+                          const at::Tensor& output_rows = {},
+                          bool output_last = false) const {
     PackedInput prepared;
     const PackedInput* input_ptr = &source;
     bool internal_compaction = false;
@@ -2306,6 +2307,7 @@ public:
     // Request-local gathers reuse identical shared RoPE tables across layers.
     std::array<std::pair<at::Tensor, at::Tensor>, 2> legacy_rotary;
     bool pooled_rows_selected = false;
+    const PackedInput pooled_input{};
     for (int64_t i = 0; i < layers; ++i) {
       const auto& layer = stack[i];
       const bool compact_sliding =
@@ -2469,8 +2471,29 @@ public:
         }
       }
 
+      // At the last layer, a pooled question needs only its last query. Its
+      // K/V still covers the full prefix and that question's entire suffix.
+      const bool compact_readout = compact_full && layer.dim > 256 && output_last &&
+                                   output_rows.defined() && i + 1 == layers &&
+                                   input.block_layout->suffix_cumulative.numel() == input.batch + 1;
       at::Tensor output;
-      if (compact_sliding) {
+      if (compact_readout) {
+        const auto& layout = *input.block_layout;
+        const auto rows = input.scatter_unfold.index_select(0, output_rows);
+        const auto cumulative = at::arange(input.batch + 1, layout.suffix_cumulative.options());
+        output = packed_cuda_attention(q.index_select(0, rows),
+                                       k.index_select(0, layout.compact_suffix_kv_rows),
+                                       v.index_select(0, layout.compact_suffix_kv_rows),
+                                       cumulative,
+                                       layout.kv_cumulative,
+                                       1,
+                                       layout.max_kv,
+                                       1.0);
+        states = states.index_select(0, rows);
+        if (ple.defined())
+          ple = ple.index_select(0, rows);
+        pooled_rows_selected = true;
+      } else if (compact_sliding) {
         const auto& window = input.block_layout->sliding;
         output = block_paged_sliding_attention(q,
                                                k,
@@ -2502,7 +2525,7 @@ public:
                 q, k, v, input, layer, is_causal, layer.shared ? producers[layer.sliding] : i),
             input);
       }
-      output = output.reshape({tokens, heads * layer.dim});
+      output = output.reshape({output.size(0), heads * layer.dim});
 
       if (output_rows.defined() && i + 1 == layers && !radix_enabled(input)) {
         output = output.index_select(0, output_rows);
@@ -2511,10 +2534,11 @@ public:
           ple = ple.index_select(0, output_rows);
         pooled_rows_selected = true;
       }
+      const auto& row_input = compact_readout ? pooled_input : input;
       output = layer.o_proj ? attention_projection(output, p + "self_attn.o_proj", *layer.o_proj)
-                            : (radix_enabled(input)
-                                   ? linear_radix_projection(output, p + "self_attn.o_proj", input)
-                                   : prefix_projection(output, p + "self_attn.o_proj", input));
+                            : (radix_enabled(row_input)
+                                   ? linear_radix_projection(output, p + "self_attn.o_proj", row_input)
+                                   : prefix_projection(output, p + "self_attn.o_proj", row_input));
       bool fused_residual_prenorm = false;
 #ifdef INFINITY_TORCH_CUDA_KERNELS
       if (fused_legacy_residual) {
@@ -2564,7 +2588,7 @@ public:
             return result;
         }
         if (projection.role() == MlpProjectionRole::Input || input.prefix)
-          return prefix_linear(rows, projection.weight(), projection.gemm_bias(), input);
+          return prefix_linear(rows, projection.weight(), projection.gemm_bias(), row_input);
         return at::linear(rows, projection.weight(), projection.gemm_bias());
       };
       auto mlp = layer.dense_mlp.forward(normalized, mlp_context);
@@ -2573,7 +2597,7 @@ public:
         mlp = moe(states,
                   mlp,
                   p,
-                  input,
+                  row_input,
                   routed_pre_ff,
                   router_pre_ff
 #ifdef INFINITY_TORCH_MOE_FP8
@@ -2625,8 +2649,8 @@ public:
     // rows only after both transforms so raw token outputs use the advertised embedding width.
     auto output = norm(states, "norm");
     output = embedding2 ? linear(output, "embedding_projection") : output;
-    // Compact execution preserves the full compact last layer before unfolding. Logical pooled
-    // rows are selected only after every compact row has completed the layer.
+    if (internal_compaction && pooled_rows_selected)
+      return output;
     output = prefix_restore(input, radix_unfold(output, input));
     if (output_rows.defined() && !pooled_rows_selected)
       output = output.index_select(0, output_rows);
