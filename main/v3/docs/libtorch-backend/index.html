@@ -1427,9 +1427,12 @@ require the NVIDIA image.</p>
 </span></code></pre></div>
 <p><code>none</code> preserves the model dtype. <code>fp8</code> selects rowwise FP8; <code>mxfp8</code> and <code>nvfp4</code>
 select the corresponding block-scaled MLP format on eligible Blackwell BF16
-models. In all-linear scope, attention projections still use FP8. Unsupported
-format/model combinations fail during initialization rather than selecting a
-different format. Quantization can change outputs; check accuracy on your task.</p>
+models. In all-linear scope, dense Llama and Qwen3 use packed rowwise FP8
+attention projections. Gemma 4 uses packed FP8 attention with FP8 or dense NVFP4
+and packed MXFP8 attention with MXFP8. With MLP-only scope, these models pack
+attention projections in the model dtype. Unsupported format/model combinations
+fail during initialization. Quantization can change outputs; check accuracy on
+your task.</p>
 <p>Use <code>--dynamic-quantization-scope mlp</code> to restrict quantization to MLP projections.
 The default <code>auto</code> uses all-linear scope for eligible dense decoders and MLP-only
 scope otherwise. See <a href="../libtorch-model-coverage/">model coverage</a> and
