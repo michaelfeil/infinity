@@ -106,12 +106,6 @@ void dynamic_fp8_test(Options cfg, Weights weights, const c10::Device& device) {
       auto reference = build(cfg);
       auto actual = quantized->forward(input);
       close(reference->forward(input), actual, .08);
-      auto alternate_cfg = enabled;
-      // Model-dtype attention packs by default. Quantized attention is opt-in.
-      alternate_cfg.values["_qwen35_packed_qkv"] = std::string(scope) == "mlp" ? "false" : "true";
-      auto alternate = build(alternate_cfg);
-      close(alternate->forward(input), actual, .005);
-
       // Alter one suffix; its causal prefix and the other sequence must survive.
       auto changed = input;
       changed.ids = input.ids.clone();
@@ -140,8 +134,6 @@ void dynamic_fp8_test(Options cfg, Weights weights, const c10::Device& device) {
       packed.block_prefix_lengths = {2, 2};
       packed.block_prefix_sources = {0, 0};
       auto shared = block->forward(packed);
-      alternate_cfg.values["_decision_attention_mode"] = "block_bidirectional";
-      close(build(alternate_cfg)->forward(packed), shared, .005);
       packed.block_prefix_sources = {0, 1};
       auto independent = block->forward(packed);
       close(shared, independent, .02);

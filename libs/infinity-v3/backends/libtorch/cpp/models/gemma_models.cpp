@@ -1816,11 +1816,10 @@ public:
     const auto attention_format =
         quantize_attention ? quantized_attention_format : Quantization::None;
     const auto pack_option =
-        std::string(embedding2 ? "_embedding_gemma2_packed_" : "_gemma4_packed_") +
-        quantization_name(attention_format) + "_qkv";
+        std::string("_gemma4_packed_") + quantization_name(attention_format) + "_qkv";
     const bool pack_qkv = !legacy && device.is_cuda() &&
                           (dtype == at::kBFloat16 || dtype == at::kHalf) &&
-                          cfg.boolean(pack_option, true);
+                          (embedding2 || cfg.boolean(pack_option, true));
     if (quantization != Quantization::None) {
       TORCH_CHECK(device.is_cuda() && (dtype == at::kHalf || dtype == at::kBFloat16),
                   quantization_name(quantization),

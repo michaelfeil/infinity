@@ -499,14 +499,14 @@ class Qwen35 final : public Model {
       return {project(p + "in_proj_qkv").contiguous(),
               project(p + "in_proj_z").contiguous(),
               at::cat({project(p + "in_proj_a"), project(p + "in_proj_b")}, -1).contiguous()};
-    const auto packed = p + "qkv_proj";
-    if (!fp8_projections.count(packed) && !weights.count(prefix + packed + ".weight"))
-      return {project(p + "q_proj"), project(p + "k_proj"), project(p + "v_proj")};
-    auto projected = project(packed);
-    const auto query = 2 * heads * dim, kv = kv_heads * dim;
-    return {projected.narrow(1, 0, query),
-            projected.narrow(1, query, kv),
-            projected.narrow(1, query + kv, kv)};
+    if (auto packed = weights.find(prefix + p + "qkv_proj.weight"); packed != weights.end()) {
+      auto projected = prefix_linear(x, packed->second, {}, input);
+      const auto query = 2 * heads * dim, kv = kv_heads * dim;
+      return {projected.narrow(1, 0, query),
+              projected.narrow(1, query, kv),
+              projected.narrow(1, query + kv, kv)};
+    }
+    return {project(p + "q_proj"), project(p + "k_proj"), project(p + "v_proj")};
   }
 
   /// Bound temporary expanded K/V without recomputing the representative prefix.
@@ -1189,9 +1189,6 @@ public:
     delta_prefill = device.is_cuda() && quantization == Quantization::None;
     const bool quantized = quantization != Quantization::None;
     const bool quantize_attention = quantized && scope == QuantizationScope::All;
-    // The wider FP8 GEMM can change accumulation order at large token counts.
-    // Keep the established attention arithmetic by default in all-linear scope.
-    const bool pack_attention = cfg.boolean("_qwen35_packed_qkv", !quantize_attention);
     TORCH_CHECK(scope != QuantizationScope::All || quantized,
                 "All-linear quantization requires a quantization format");
     if (quantized) {
@@ -1323,8 +1320,9 @@ public:
       // exclusively through mlps; keep all attention/embedding/vision/head keys.
       for (const auto& name : consumed)
         weights.erase(prefix + name);
-      const bool pack_qkv = kind != "linear_attention" && pack_attention;
-      if (pack_qkv) {
+      // The wider FP8 GEMM can change rounding at large token counts.
+      // Keep the separate Q/K/V GEMMs when attention is quantized.
+      if (kind != "linear_attention" && !quantize_attention) {
         const auto attention = p + "self_attn.";
         const auto& q = w(attention + "q_proj.weight");
         const auto& k = w(attention + "k_proj.weight");
@@ -1344,11 +1342,10 @@ public:
             kind == "linear_attention" ? std::vector<std::string>{"linear_attn.in_proj_qkv",
                                                                   "linear_attn.in_proj_z",
                                                                   "linear_attn.out_proj"}
-            : pack_qkv ? std::vector<std::string>{"self_attn.qkv_proj", "self_attn.o_proj"}
-                       : std::vector<std::string>{"self_attn.q_proj",
-                                                  "self_attn.k_proj",
-                                                  "self_attn.v_proj",
-                                                  "self_attn.o_proj"};
+                                       : std::vector<std::string>{"self_attn.q_proj",
+                                                                  "self_attn.k_proj",
+                                                                  "self_attn.v_proj",
+                                                                  "self_attn.o_proj"};
         for (const auto& projection : projections) {
           const auto name = p + projection;
           fp8_projections.emplace(name, std::make_unique<Fp8Linear>(w(name + ".weight")));
