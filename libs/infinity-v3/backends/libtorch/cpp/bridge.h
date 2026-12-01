@@ -223,6 +223,27 @@ void* infinity_torch_forward_submit(void* handle,
                                     const InfinityTorchAudio* audios,
                                     size_t audio_count,
                                     const InfinityTorchRadix* radix);
+
+/// Deferred forward that widens packed token arrays directly into pinned inputs.
+void* infinity_torch_forward_submit_u32(void* handle,
+                                        const uint32_t* ids,
+                                        const uint32_t* types,
+                                        const uint32_t* positions,
+                                        const int32_t* cumulative,
+                                        int64_t batch,
+                                        int64_t max_sequence,
+                                        int32_t pool,
+                                        const int64_t* pooled,
+                                        size_t pooled_count,
+                                        const int64_t* raw,
+                                        size_t raw_count,
+                                        size_t capacity,
+                                        const int64_t* media_positions,
+                                        const InfinityTorchImage* images,
+                                        size_t image_count,
+                                        const InfinityTorchAudio* audios,
+                                        size_t audio_count,
+                                        const InfinityTorchRadix* radix);
 // Owned output lease: wait and construct host results before destroy.
 const float* infinity_torch_output_wait(void*);
 /// Release an owned output lease after consuming its results;

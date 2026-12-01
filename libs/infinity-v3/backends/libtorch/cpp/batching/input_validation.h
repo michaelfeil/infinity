@@ -83,9 +83,9 @@ inline void input_bytes(int64_t elements, size_t element_size, const char* name)
 
 // Validate descriptors without constructing tensors or reading media payloads.
 // This is structural admission; a request memory budget is a separate layer.
-inline int64_t validate_input_descriptors(const int64_t* ids,
-                                          const int64_t* types,
-                                          const int64_t* positions,
+inline int64_t validate_input_descriptors(const void* ids,
+                                          const void* types,
+                                          const void* positions,
                                           const int32_t* cumulative,
                                           int64_t batch,
                                           int64_t max_sequence,

@@ -266,11 +266,11 @@ extern "C" {
         audio_count: usize,
         radix: *const NativeRadix,
     ) -> i32;
-    fn infinity_torch_forward_submit(
+    fn infinity_torch_forward_submit_u32(
         handle: *mut c_void,
-        ids: *const i64,
-        types: *const i64,
-        positions: *const i64,
+        ids: *const u32,
+        types: *const u32,
+        positions: *const u32,
         cumulative: *const i32,
         batch: i64,
         max_sequence: i64,
@@ -1722,10 +1722,15 @@ impl LibtorchBackend {
                 }
             }
         }
-        // Preserve the packed layout: allocations scale with actual tokens, never B * max_length.
-        let ids = collect_fallible(batch.input_ids.iter().map(|&id| id as i64))?;
-        let types = collect_fallible(batch.token_type_ids.iter().map(|&id| id as i64))?;
-        let positions = collect_fallible(batch.position_ids.iter().map(|&id| id as i64))?;
+        // Synchronous entry points still take I64 token buffers.
+        let widen_tokens = || -> Result<_, BackendError> {
+            let widen = |values: &[u32]| collect_fallible(values.iter().copied().map(i64::from));
+            Ok((
+                widen(&batch.input_ids)?,
+                widen(&batch.token_type_ids)?,
+                widen(&batch.position_ids)?,
+            ))
+        };
         let cumulative = collect_results(
             ends.iter()
                 .map(|&end| i32::try_from(end).map_err(inference)),
@@ -1736,13 +1741,20 @@ impl LibtorchBackend {
         let relative_positions = self.config.model_type == "deberta-v2"
             && self.config.relative_attention
             && self.config.position_biased_input == Some(false);
-        if ids.iter().any(|&id| id >= self.config.vocab_size)
+        if batch
+            .input_ids
+            .iter()
+            .any(|&id| i64::from(id) >= self.config.vocab_size)
             || (self.config.type_vocab_size > 0
-                && types.iter().any(|&id| id >= self.config.type_vocab_size))
-            || (!relative_positions
-                && positions
+                && batch
+                    .token_type_ids
                     .iter()
-                    .any(|&id| id >= self.config.max_position_embeddings))
+                    .any(|&id| i64::from(id) >= self.config.type_vocab_size))
+            || (!relative_positions
+                && batch
+                    .position_ids
+                    .iter()
+                    .any(|&id| i64::from(id) >= self.config.max_position_embeddings))
         {
             return Err(inference(
                 "Token/type/position ID exceeds configured limits",
@@ -1754,6 +1766,7 @@ impl LibtorchBackend {
                     "Decision metadata count does not match a typed decision model/batch",
                 ));
             }
+            let (ids, types, positions) = widen_tokens()?;
             let owned = collect_results(requests.iter().map(OwnedDecision::new))?;
             let native = collect_fallible(owned.iter().map(OwnedDecision::native))?;
             let mut counts = filled_vec(b, 0i64)?;
@@ -1892,11 +1905,11 @@ impl LibtorchBackend {
             // SAFETY: all descriptors remain live during submission. Native code
             // copies staged inputs and owns every buffer needed after return.
             let handle = NonNull::new(unsafe {
-                infinity_torch_forward_submit(
+                infinity_torch_forward_submit_u32(
                     self.handle.as_ptr(),
-                    ids.as_ptr(),
-                    types.as_ptr(),
-                    positions.as_ptr(),
+                    batch.input_ids.as_ptr(),
+                    batch.token_type_ids.as_ptr(),
+                    batch.position_ids.as_ptr(),
                     cumulative.as_ptr(),
                     b as i64,
                     seq as i64,
@@ -1936,6 +1949,7 @@ impl LibtorchBackend {
                 Ok((result, vec![]))
             })));
         }
+        let (ids, types, positions) = widen_tokens()?;
         let mut output = filled_vec(size, 0f32)?;
         // SAFETY: validated dimensions and indices bound every native read/write. All buffers stay
         // live until this synchronous call returns; exceptions cannot cross the C ABI.

@@ -47,6 +47,7 @@
 #include <ATen/ops/_cudnn_attention_forward.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include "helpers/vendor_error.h"
@@ -463,10 +464,15 @@ bool share_image_uploads(const Engine& model) {
          model.options.string("_decision_attention_mode") == "block_bidirectional";
 }
 
+struct TokenInputs {
+  const void* ids;
+  const void* types;
+  const void* positions;
+  bool narrow = false;
+};
+
 size_t validate_request_input(Engine& model,
-                              const int64_t* ids,
-                              const int64_t* types,
-                              const int64_t* positions,
+                              TokenInputs inputs,
                               const int32_t* cumulative,
                               int64_t batch,
                               int64_t max_sequence,
@@ -478,9 +484,9 @@ size_t validate_request_input(Engine& model,
                               const InfinityTorchRadix* radix) {
   const auto family = model.options.string("model_type");
   const bool gemma = family == "gemma4" || family == "gemma4_text" || family == "embedding_gemma2";
-  const auto tokens = infinity::validate_input_descriptors(ids,
-                                                           types,
-                                                           positions,
+  const auto tokens = infinity::validate_input_descriptors(inputs.ids,
+                                                           inputs.types,
+                                                           inputs.positions,
                                                            cumulative,
                                                            batch,
                                                            max_sequence,
@@ -506,9 +512,7 @@ size_t validate_request_input(Engine& model,
 }
 
 void validate_forward_descriptors(Engine& model,
-                                  const int64_t* ids,
-                                  const int64_t* types,
-                                  const int64_t* positions,
+                                  TokenInputs inputs,
                                   const int32_t* cumulative,
                                   int64_t batch,
                                   int64_t max_sequence,
@@ -526,9 +530,7 @@ void validate_forward_descriptors(Engine& model,
                                   const InfinityTorchRadix* radix,
                                   bool deferred = false) {
   validate_request_input(model,
-                         ids,
-                         types,
-                         positions,
+                         inputs,
                          cumulative,
                          batch,
                          max_sequence,
@@ -580,12 +582,10 @@ struct SynchronousStreamGuard {
   }
 };
 
-/// Validate host descriptors and construct packed token/media tensors for one submission. Host
-/// identity/offset views remain borrowed; deferred token uploads use completion-owned pins.
+/// Validate host descriptors and construct packed token/media tensors for one submission.
+/// Deferred token uploads use completion-owned pins.
 infinity::PackedInput packed_input(Engine& model,
-                                   const int64_t* ids,
-                                   const int64_t* types,
-                                   const int64_t* positions,
+                                   TokenInputs inputs,
                                    const int32_t* cumulative,
                                    int64_t batch,
                                    int64_t max_sequence,
@@ -598,9 +598,9 @@ infinity::PackedInput packed_input(Engine& model,
   const auto family = model.options.string("model_type");
   const bool gemma_image =
       family == "gemma4" || family == "gemma4_text" || family == "embedding_gemma2";
-  const auto tokens = infinity::validate_input_descriptors(ids,
-                                                           types,
-                                                           positions,
+  const auto tokens = infinity::validate_input_descriptors(inputs.ids,
+                                                           inputs.types,
+                                                           inputs.positions,
                                                            cumulative,
                                                            batch,
                                                            max_sequence,
@@ -618,17 +618,29 @@ infinity::PackedInput packed_input(Engine& model,
   auto upload = [&](const at::Tensor& host) {
     return completion ? completion->upload(host) : host.to(model.device);
   };
-  auto input = [&](const int64_t* data) {
-    TORCH_CHECK(data, "Missing native token buffer");
-    return upload(at::from_blob(const_cast<int64_t*>(data), {tokens}, options));
+  TORCH_INTERNAL_ASSERT(!inputs.narrow || completion);
+  auto input = [&](const void* data, at::Tensor& host) {
+    if (inputs.narrow) {
+      host = completion->stage_input(tokens, options);
+      std::copy_n(static_cast<const uint32_t*>(data), tokens, host.data_ptr<int64_t>());
+      return completion->upload_staged(host);
+    }
+    host = at::from_blob(const_cast<void*>(data), {tokens}, options);
+    return upload(host);
   };
   auto cu =
       upload(at::from_blob(const_cast<int32_t*>(cumulative), {batch + 1}, options.dtype(at::kInt)));
-  infinity::PackedInput packed{
-      input(ids), input(types), input(positions), cu, cumulative, batch, max_sequence};
-  packed.host_ids = at::from_blob(const_cast<int64_t*>(ids), {tokens}, options);
-  packed.host_types = at::from_blob(const_cast<int64_t*>(types), {tokens}, options);
-  packed.host_positions = at::from_blob(const_cast<int64_t*>(positions), {tokens}, options);
+  at::Tensor host_ids, host_types, host_positions;
+  infinity::PackedInput packed{input(inputs.ids, host_ids),
+                               input(inputs.types, host_types),
+                               input(inputs.positions, host_positions),
+                               cu,
+                               cumulative,
+                               batch,
+                               max_sequence};
+  packed.host_ids = std::move(host_ids);
+  packed.host_types = std::move(host_types);
+  packed.host_positions = std::move(host_positions);
   TORCH_CHECK(!image_count || model.model->supports_images(),
               "This native model does not yet support images");
   TORCH_CHECK(!audio_count || model.model->supports_audio(),
@@ -674,9 +686,6 @@ infinity::PackedInput packed_input(Engine& model,
 /// Validate compact maps and causal/media equivalence before attaching uploaded radix metadata.
 void attach_radix(Engine& model,
                   infinity::PackedInput& packed,
-                  const int64_t* ids,
-                  const int64_t* types,
-                  const int64_t* positions,
                   const int32_t* cumulative,
                   int64_t batch,
                   int64_t max_sequence,
@@ -697,10 +706,11 @@ void attach_radix(Engine& model,
     auto host = [&](const int64_t* data, int64_t rows) {
       return at::from_blob(const_cast<int64_t*>(data), {rows}, options);
     };
+    const auto* ids = packed.host_ids.const_data_ptr<int64_t>();
     infinity::PackedInput metadata{
-        host(ids, total),
-        host(types, total),
-        host(positions, total),
+        packed.host_ids,
+        packed.host_types,
+        packed.host_positions,
         at::from_blob(const_cast<int32_t*>(cumulative), {batch + 1}, options.dtype(at::kInt)),
         cumulative,
         batch,
@@ -1176,9 +1186,7 @@ int32_t infinity_torch_decide_radix(void* handle,
     EngineCall access(handle, true);
     auto& engine = *static_cast<Engine*>(handle);
     const auto input_bytes = validate_request_input(engine,
-                                                    ids,
-                                                    types,
-                                                    positions,
+                                                    {ids, types, positions},
                                                     cumulative,
                                                     batch,
                                                     max_sequence,
@@ -1205,9 +1213,7 @@ int32_t infinity_torch_decide_radix(void* handle,
     TORCH_CHECK((logits || !expected) && actions, "Missing decision output buffer");
     SynchronousStreamGuard stream_guard(engine);
     auto packed = packed_input(engine,
-                               ids,
-                               types,
-                               positions,
+                               {ids, types, positions},
                                cumulative,
                                batch,
                                max_sequence,
@@ -1218,9 +1224,6 @@ int32_t infinity_torch_decide_radix(void* handle,
                                audio_count);
     attach_radix(engine,
                  packed,
-                 ids,
-                 types,
-                 positions,
                  cumulative,
                  batch,
                  max_sequence,
@@ -1307,9 +1310,7 @@ int32_t infinity_torch_decide_radix(void* handle,
 }
 
 static int32_t forward_radix(void* handle,
-                             const int64_t* ids,
-                             const int64_t* types,
-                             const int64_t* positions,
+                             TokenInputs inputs,
                              const int32_t* cumulative,
                              int64_t batch,
                              int64_t max_sequence,
@@ -1370,9 +1371,7 @@ int32_t infinity_torch_forward(void* handle,
 }
 
 static int32_t forward_radix(void* handle,
-                             const int64_t* ids,
-                             const int64_t* types,
-                             const int64_t* positions,
+                             TokenInputs inputs,
                              const int32_t* cumulative,
                              int64_t batch,
                              int64_t max_sequence,
@@ -1394,9 +1393,7 @@ static int32_t forward_radix(void* handle,
     EngineCall access(handle, true);
     auto& model = *static_cast<Engine*>(handle);
     validate_forward_descriptors(model,
-                                 ids,
-                                 types,
-                                 positions,
+                                 inputs,
                                  cumulative,
                                  batch,
                                  max_sequence,
@@ -1418,9 +1415,7 @@ static int32_t forward_radix(void* handle,
     TORCH_CHECK(completion || output || (!pooled_count && !raw_count),
                 "Missing native output buffer");
     auto packed = packed_input(model,
-                               ids,
-                               types,
-                               positions,
+                               inputs,
                                cumulative,
                                batch,
                                max_sequence,
@@ -1435,9 +1430,6 @@ static int32_t forward_radix(void* handle,
     };
     attach_radix(model,
                  packed,
-                 ids,
-                 types,
-                 positions,
                  cumulative,
                  batch,
                  max_sequence,
@@ -1587,9 +1579,7 @@ int32_t infinity_torch_forward_radix(void* handle,
                                      size_t audio_count,
                                      const InfinityTorchRadix* radix) {
   return forward_radix(handle,
-                       ids,
-                       types,
-                       positions,
+                       {ids, types, positions},
                        cumulative,
                        batch,
                        max_sequence,
@@ -1609,25 +1599,23 @@ int32_t infinity_torch_forward_radix(void* handle,
                        nullptr);
 }
 
-void* infinity_torch_forward_submit(void* handle,
-                                    const int64_t* ids,
-                                    const int64_t* types,
-                                    const int64_t* positions,
-                                    const int32_t* cumulative,
-                                    int64_t batch,
-                                    int64_t max_sequence,
-                                    int32_t pool,
-                                    const int64_t* pooled,
-                                    size_t pooled_count,
-                                    const int64_t* raw,
-                                    size_t raw_count,
-                                    size_t capacity,
-                                    const int64_t* media_positions,
-                                    const InfinityTorchImage* images,
-                                    size_t image_count,
-                                    const InfinityTorchAudio* audios,
-                                    size_t audio_count,
-                                    const InfinityTorchRadix* radix) {
+static void* submit_forward(void* handle,
+                            TokenInputs inputs,
+                            const int32_t* cumulative,
+                            int64_t batch,
+                            int64_t max_sequence,
+                            int32_t pool,
+                            const int64_t* pooled,
+                            size_t pooled_count,
+                            const int64_t* raw,
+                            size_t raw_count,
+                            size_t capacity,
+                            const int64_t* media_positions,
+                            const InfinityTorchImage* images,
+                            size_t image_count,
+                            const InfinityTorchAudio* audios,
+                            size_t audio_count,
+                            const InfinityTorchRadix* radix) {
   std::unique_ptr<infinity::OutputLease> lease;
   const auto status = checked([&] {
     std::shared_ptr<infinity::OutputPool> output_pool;
@@ -1636,9 +1624,7 @@ void* infinity_torch_forward_submit(void* handle,
       EngineCall access(handle);
       auto& model = *static_cast<Engine*>(handle);
       validate_forward_descriptors(model,
-                                   ids,
-                                   types,
-                                   positions,
+                                   inputs,
                                    cumulative,
                                    batch,
                                    max_sequence,
@@ -1664,9 +1650,7 @@ void* infinity_torch_forward_submit(void* handle,
     lease = std::make_unique<infinity::OutputLease>(std::move(output_pool), device, capacity);
     lease->allocate();
     if (forward_radix(handle,
-                      ids,
-                      types,
-                      positions,
+                      inputs,
                       cumulative,
                       batch,
                       max_sequence,
@@ -1687,6 +1671,82 @@ void* infinity_torch_forward_submit(void* handle,
       throw infinity::NativeCallError(error_kind);
   });
   return status == 0 ? lease.release() : nullptr;
+}
+
+void* infinity_torch_forward_submit(void* handle,
+                                    const int64_t* ids,
+                                    const int64_t* types,
+                                    const int64_t* positions,
+                                    const int32_t* cumulative,
+                                    int64_t batch,
+                                    int64_t max_sequence,
+                                    int32_t pool,
+                                    const int64_t* pooled,
+                                    size_t pooled_count,
+                                    const int64_t* raw,
+                                    size_t raw_count,
+                                    size_t capacity,
+                                    const int64_t* media_positions,
+                                    const InfinityTorchImage* images,
+                                    size_t image_count,
+                                    const InfinityTorchAudio* audios,
+                                    size_t audio_count,
+                                    const InfinityTorchRadix* radix) {
+  return submit_forward(handle,
+                        {ids, types, positions, false},
+                        cumulative,
+                        batch,
+                        max_sequence,
+                        pool,
+                        pooled,
+                        pooled_count,
+                        raw,
+                        raw_count,
+                        capacity,
+                        media_positions,
+                        images,
+                        image_count,
+                        audios,
+                        audio_count,
+                        radix);
+}
+
+void* infinity_torch_forward_submit_u32(void* handle,
+                                        const uint32_t* ids,
+                                        const uint32_t* types,
+                                        const uint32_t* positions,
+                                        const int32_t* cumulative,
+                                        int64_t batch,
+                                        int64_t max_sequence,
+                                        int32_t pool,
+                                        const int64_t* pooled,
+                                        size_t pooled_count,
+                                        const int64_t* raw,
+                                        size_t raw_count,
+                                        size_t capacity,
+                                        const int64_t* media_positions,
+                                        const InfinityTorchImage* images,
+                                        size_t image_count,
+                                        const InfinityTorchAudio* audios,
+                                        size_t audio_count,
+                                        const InfinityTorchRadix* radix) {
+  return submit_forward(handle,
+                        {ids, types, positions, true},
+                        cumulative,
+                        batch,
+                        max_sequence,
+                        pool,
+                        pooled,
+                        pooled_count,
+                        raw,
+                        raw_count,
+                        capacity,
+                        media_positions,
+                        images,
+                        image_count,
+                        audios,
+                        audio_count,
+                        radix);
 }
 
 const float* infinity_torch_output_wait(void* handle) {
