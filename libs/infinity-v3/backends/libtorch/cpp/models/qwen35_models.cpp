@@ -1188,6 +1188,10 @@ public:
     // Let the native provider select supported GPU families and GDN layouts.
     delta_prefill = device.is_cuda() && quantization == Quantization::None;
     const bool quantized = quantization != Quantization::None;
+    const bool quantize_attention = quantized && scope == QuantizationScope::All;
+    // The wider FP8 GEMM can change accumulation order at large token counts.
+    // Keep the established attention arithmetic by default in all-linear scope.
+    const bool pack_attention = cfg.boolean("_qwen35_packed_qkv", !quantize_attention);
     TORCH_CHECK(scope != QuantizationScope::All || quantized,
                 "All-linear quantization requires a quantization format");
     if (quantized) {
@@ -1319,7 +1323,7 @@ public:
       // exclusively through mlps; keep all attention/embedding/vision/head keys.
       for (const auto& name : consumed)
         weights.erase(prefix + name);
-      const bool pack_qkv = kind != "linear_attention" && cfg.boolean("_qwen35_packed_qkv", true);
+      const bool pack_qkv = kind != "linear_attention" && pack_attention;
       if (pack_qkv) {
         const auto attention = p + "self_attn.";
         const auto& q = w(attention + "q_proj.weight");
@@ -1333,7 +1337,7 @@ public:
         for (const auto* name : {"q_proj.weight", "k_proj.weight", "v_proj.weight"})
           weights.erase(prefix + attention + name);
       }
-      if (quantized && scope == QuantizationScope::All) {
+      if (quantize_attention) {
         // Keep the small DeltaNet decay/update gates, convolution and recurrent
         // state in their original precision, along with vision and output heads.
         const std::vector<std::string> projections =
