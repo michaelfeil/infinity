@@ -16,15 +16,6 @@ import urllib.error
 import urllib.request
 
 
-PLUGIN = """
-import json
-import os
-from pathlib import Path
-from time import sleep
-
-import numpy as np
-
-from infinity_v3_python.testing import FakeExecutor, PROTOCOL_VERSION
 
 def process_groups(config_json):
     layout = json.loads(config_json).get("grouped")
@@ -41,14 +32,21 @@ def capabilities(config_json):
     count = int(os.environ.get("FIXTURE_DEVICES", "2"))
     return {"visible_device_count": count, "supports_replication": count > 1}
 
-class Executor(FakeExecutor):
+class Executor:
     def __init__(self, device_id, test_root):
-        super().__init__(hidden_size=2)
         self.device_id = device_id
         self.test_root = Path(test_root)
         self.warmed = False
 
+    def healthy(self):
+        return True
+
+    def close(self):
+        pass
+
     def submit(self, route, response, payload):
+        import numpy as np
+
         if not self.warmed:
             if self.device_id == 1:
                 while (self.test_root / "pause-warmup").exists():
@@ -73,7 +71,6 @@ class Executor(FakeExecutor):
 
 def create_executor(device_id, config_json, **kwargs):
     return Executor(device_id, json.loads(config_json)["test_root"])
-"""
 
 
 def _port():
@@ -109,8 +106,15 @@ def _request(port, route, body=None):
         return 0, None
 
 
+def _embed(port, inputs):
+    return _request(port, "embed", {"inputs": inputs, "normalize": False})
+
+
+def _ready(port):
+    _wait(lambda: _request(port, "health")[0] == 200)
+
+
 def _checkpoint(tmp_path):
-    (tmp_path / "cpu_process_fixture.py").write_text(PLUGIN)
     (tmp_path / "tokenizer.json").write_text(json.dumps({
         "version": "1.0",
         "truncation": None,
@@ -138,7 +142,7 @@ def _router(checkpoint, *, grouped=False, classifier=False, device_ids=None, max
     port = _port()
     metric_port = _port()
     config = json.dumps({
-        "backend": "cpu_process_fixture:create_executor",
+        "backend": "python_process:create_executor",
         "grouped": grouped,
         "test_root": str(checkpoint),
     })
@@ -152,8 +156,9 @@ def _router(checkpoint, *, grouped=False, classifier=False, device_ids=None, max
         args += ["--pooling", "mean"]
     if device_ids is not None:
         args += ["--backend-device-ids", device_ids]
-    environment = dict(os.environ, HF_HUB_OFFLINE="1")
-    environment["INFINITY_PYTHONPATH"] = str(checkpoint)
+    environment = dict(
+        os.environ, HF_HUB_OFFLINE="1", INFINITY_PYTHONPATH=str(Path(__file__).parent)
+    )
     with (checkpoint / "router.log").open("w+") as log:
         with subprocess.Popen(args, env=environment, stdout=log, stderr=log) as server:
             try:
@@ -193,22 +198,21 @@ class ProcessRouterTests(unittest.TestCase):
             _wait(lambda: _warmed(checkpoint))
             assert _request(port, "health")[0] == 0
             pause.unlink()
-            _wait(lambda: _request(port, "health")[0] == 200)
+            _ready(port)
             warmed = _warmed(checkpoint)
             pids = {pid for pid, _ in warmed}
             assert len(pids) == 1 and server.pid not in pids
             assert {device for _, device in warmed} == {0, 1}
-            status, payload = _request(port, "embed", {"inputs": ["world", "hello"], "normalize": False})
+            status, payload = _embed(port, ["world", "hello"])
             assert (status, payload) == (200, [[2.0, 1.0], [1.0, 1.0]])
         for pid in pids:
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 
-
     def test_plugin_groups_bind_local_ordinals_and_survive_child_exit(self):
         checkpoint = self.checkpoint
         with _router(checkpoint, grouped=True, device_ids="0,2", max_batch_requests=1) as (server, port):
-            _wait(lambda: _request(port, "health")[0] == 200)
+            _ready(port)
             warmed = _warmed(checkpoint)
             assert len(warmed) == 2
             pids = {pid for pid, _ in warmed}
@@ -219,7 +223,7 @@ class ProcessRouterTests(unittest.TestCase):
             pause.touch()
             with ThreadPoolExecutor(max_workers=2) as executor:
                 futures = [
-                    executor.submit(_request, port, "embed", {"inputs": "hello", "normalize": False})
+                    executor.submit(_embed, port, "hello")
                     for _ in range(2)
                 ]
                 try:
@@ -232,25 +236,24 @@ class ProcessRouterTests(unittest.TestCase):
                 statuses = [future.result(timeout=3)[0] for future in futures]
                 assert sorted(statuses) == [200, 503]
             assert _request(port, "health")[0] == 200
-            assert _request(port, "embed", {"inputs": "world", "normalize": False}) == (
+            assert _embed(port, "world") == (
                 200, [[2.0, 1.0]],
             )
         for pid in pids:
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 
-
     def test_classifier_batches_cross_the_process_boundary(self):
         checkpoint = self.checkpoint
         with _router(checkpoint, classifier=True) as (_, port):
-            _wait(lambda: _request(port, "health")[0] == 200)
+            _ready(port)
             status, payload = _request(port, "predict", {"inputs": ["hello", "world"]})
             assert status == 200
             assert [row["label"] for row in payload] == ["first", "second"]
 
     def test_groups_with_two_and_one_workers(self):
         with _router(self.checkpoint, grouped=True) as (_, port):
-            _wait(lambda: _request(port, "health")[0] == 200)
+            _ready(port)
             warmed = _warmed(self.checkpoint)
             devices = {
                 frozenset(device for pid, device in warmed if pid == child)
@@ -272,3 +275,5 @@ class ProcessRouterTests(unittest.TestCase):
 if __name__ == "__main__":
     BINARY = sys.argv.pop(1)
     unittest.main(verbosity=2)
+else:
+    from infinity_v3_python.api import PROTOCOL_VERSION
