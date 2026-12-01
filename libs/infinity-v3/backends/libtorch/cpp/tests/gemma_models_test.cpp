@@ -598,11 +598,13 @@ void dynamic_quant_all(const c10::Device& device,
     f.cfg.values["attention_k_eq_v"] = "true";
     f.cfg.values["num_global_key_value_heads"] = "1";
   }
-  Weights quantized_weights;
+  Weights quantized_weights, packed_qkv_weights;
   for (const auto& [name, value] : f.weights)
     quantized_weights[name] = value.to(device, at::kBFloat16);
   f.cfg.values["_dynamic_quantization"] = format;
   f.cfg.values["_dynamic_quantization_scope"] = "all";
+  if (family == "gemma4" && mxfp8)
+    f.cfg.values["_gemma4_packed_mxfp8_qkv"] = "false";
   auto quantized = create_gemma(f.cfg, quantized_weights, device, at::kBFloat16);
   quantized->ready();
   for (int64_t i = 0; i < 4; ++i) {
@@ -621,7 +623,62 @@ void dynamic_quant_all(const c10::Device& device,
   packed.types = packed.types.to(device);
   packed.positions = packed.positions.to(device);
   packed.cumulative = packed.cumulative.to(device);
-  const auto actual = quantized->forward(packed).to(at::kFloat);
+  auto actual = quantized->forward(packed).to(at::kFloat);
+  if (family == "gemma4" && mxfp8) {
+    for (const auto& [name, value] : f.weights)
+      packed_qkv_weights[name] = value.to(device, at::kBFloat16);
+    auto packed_cfg = f.cfg;
+    packed_cfg.values.erase("_gemma4_packed_mxfp8_qkv");
+    auto prototype = create_gemma(packed_cfg, packed_qkv_weights, device, at::kBFloat16);
+    prototype->ready();
+    const auto packed_output = prototype->forward(packed).to(at::kFloat);
+    TORCH_CHECK(at::allclose(actual, packed_output, .01, .01),
+                "Packed Gemma 4 MXFP8 projections changed model outputs");
+    std::cout << "Gemma 4 MXFP8 packed QKV/QK model parity max abs="
+              << (actual - packed_output).abs().max().item<float>() << "\n";
+
+    Weights block_weights, packed_block_weights;
+    for (const auto& [name, value] : f.weights) {
+      auto weight = value.to(device, at::kBFloat16);
+      block_weights[name] = weight;
+      packed_block_weights[name] = weight;
+    }
+    // Keep a biased layer on the shared-quantization fallback.
+    const auto q_bias =
+        at::full({256}, .125, at::TensorOptions().device(device).dtype(at::kBFloat16));
+    block_weights["layers.0.self_attn.q_proj.bias"] = q_bias;
+    packed_block_weights["layers.0.self_attn.q_proj.bias"] = q_bias;
+    auto block_cfg = f.cfg;
+    block_cfg.values["_decision_attention_mode"] = "block_bidirectional";
+    auto block = create_gemma(block_cfg, block_weights, device, at::kBFloat16);
+    block->ready();
+    block_cfg.values.erase("_gemma4_packed_mxfp8_qkv");
+    auto packed_block = create_gemma(block_cfg, packed_block_weights, device, at::kBFloat16);
+    packed_block->ready();
+    const std::vector<int32_t> block_offsets{0, 4, 8, 11, 14};
+    auto blocks = input({1, 2, 3, 4, 1, 2, 5, 6, 7, 8, 9, 7, 8, 10}, block_offsets);
+    blocks.ids = blocks.ids.to(device);
+    blocks.types = blocks.types.to(device);
+    blocks.positions = blocks.positions.to(device);
+    blocks.cumulative = blocks.cumulative.to(device);
+    blocks.block_prefix_lengths = {2, 2, 2, 2};
+    blocks.block_prefix_sources = {0, 0, 2, 2};
+    const auto separate_blocks = block->forward_pooled(blocks, true);
+    const auto packed_blocks = packed_block->forward_pooled(blocks, true);
+    TORCH_CHECK(at::allclose(separate_blocks, packed_blocks, .01, .01),
+                "Packed Gemma 4 MXFP8 projections changed multi-prefix outputs");
+    CudaGraphCache block_graphs(1, 4096, 1);
+    for (int i = 0; i < 2; ++i)
+      TORCH_CHECK(
+          at::allclose(packed_blocks, block_graphs.forward(*packed_block, blocks, 3), .01, .01),
+          "Packed Gemma 4 MXFP8 multi-prefix graph replay changed outputs");
+    TORCH_CHECK(block_graphs.stats().captures == 1,
+                "Packed Gemma 4 MXFP8 multi-prefix graph did not capture");
+    std::cout << "Gemma 4 MXFP8 packed multi-prefix parity max abs="
+              << (separate_blocks - packed_blocks).abs().max().item<float>() << "\n";
+    quantized = std::move(prototype);
+    actual = packed_output;
+  }
   // Task accuracy is measured on trained checkpoints. This untrained fixture checks that the
   // quantized attention weights work through eager, graph and prefix-cache execution consistently.
   TORCH_CHECK(actual.dim() == 2 && actual.size(0) == 7 && actual.size(1) == 256 &&

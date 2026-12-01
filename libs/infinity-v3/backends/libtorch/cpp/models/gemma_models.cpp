@@ -60,14 +60,18 @@ struct AttentionProjection {
   }
 };
 
+bool mxfp8_attention_geometry_supported(const c10::Device& device, int64_t width, int64_t input) {
+  return mxfp8_geometry_supported(device, 1, width, input) &&
+         mxfp8_geometry_supported(device, 128, width, input);
+}
+
 std::unique_ptr<AttentionProjection> make_attention_projection(Quantization format,
                                                                const at::Tensor& weight) {
   auto projection = std::make_unique<AttentionProjection>();
   if (format == Quantization::Fp8)
     projection->fp8 = std::make_unique<Fp8Linear>(weight);
   else if (format == Quantization::Mxfp8) {
-    TORCH_CHECK(mxfp8_geometry_supported(weight.device(), 1, weight.size(0), weight.size(1)) &&
-                    mxfp8_geometry_supported(weight.device(), 128, weight.size(0), weight.size(1)),
+    TORCH_CHECK(mxfp8_attention_geometry_supported(weight.device(), weight.size(0), weight.size(1)),
                 "MXFP8 attention projection geometry is unsupported: N=",
                 weight.size(0),
                 " K=",
@@ -872,8 +876,12 @@ class Gemma final : public Model {
   /// Keep cache row mappings and checkpoint bias. Quantized GEMMs use the actual input row count.
   at::Tensor attention_projection(const at::Tensor& x,
                                   const std::string& name,
-                                  const AttentionProjection& projection) const {
-    return projection.forward(x, has(name + ".bias") ? w(name + ".bias") : at::Tensor());
+                                  const AttentionProjection& projection,
+                                  const Mxfp8Quantized& shared_rows = {}) const {
+    auto bias = has(name + ".bias") ? w(name + ".bias") : at::Tensor();
+    if (shared_rows.values.defined())
+      return projection.mxfp8->forward_quantized(shared_rows.values, shared_rows.scales, bias);
+    return projection.forward(x, bias);
   }
 
   /// Normalize the final dimension with prepared affine scales, or a unit scale when requested.
@@ -1717,6 +1725,9 @@ public:
                 "Gemma attention quantization supports FP8 or MXFP8 only");
     const bool quantize_attention =
         quantization != Quantization::None && scope == QuantizationScope::All;
+    const bool pack_mxfp8_qkv = quantize_attention && quantization == Quantization::Mxfp8 &&
+                                !legacy && !embedding2 &&
+                                cfg.boolean("_gemma4_packed_mxfp8_qkv", true);
     if (quantization != Quantization::None) {
       TORCH_CHECK(device.is_cuda() && (dtype == at::kHalf || dtype == at::kBFloat16),
                   quantization_name(quantization),
@@ -2007,6 +2018,28 @@ public:
             layer.qkv = at::Tensor();
             for (const auto* projection : {"q_proj", "k_proj", "v_proj"})
               weights.erase(prefix + layer.p + "self_attn." + projection + ".weight");
+          } else if (pack_mxfp8_qkv && !layer.shared && !has(layer.p + "self_attn.q_proj.bias") &&
+                     !has(layer.p + "self_attn.k_proj.bias") &&
+                     (layer.k_equals_v || !has(layer.p + "self_attn.v_proj.bias")) &&
+                     mxfp8_attention_geometry_supported(
+                         device,
+                         (heads + (layer.k_equals_v ? 1 : 2) * layer.kv) * layer.dim,
+                         hidden)) {
+            const auto attention = layer.p + "self_attn.";
+            const auto& query = w(attention + "q_proj.weight");
+            const auto& key = w(attention + "k_proj.weight");
+            std::vector<at::Tensor> parts{query, key};
+            TORCH_CHECK(query.size(0) == heads * layer.dim && key.size(0) == layer.kv * layer.dim,
+                        "Invalid packed Gemma4 Q/K widths");
+            if (!layer.k_equals_v) {
+              const auto& value = w(attention + "v_proj.weight");
+              TORCH_CHECK(value.size(0) == layer.kv * layer.dim, "Invalid packed Gemma4 V width");
+              parts.push_back(value);
+            }
+            layer.qkv_proj = std::make_unique<AttentionProjection>();
+            layer.qkv_proj->mxfp8 = std::make_unique<Mxfp8Linear>(at::cat(parts, 0));
+            for (const auto* name : {"q_proj", "k_proj", "v_proj"})
+              weights.erase(prefix + attention + name + ".weight");
           } else {
             layer.q_proj =
                 make_attention_projection(quantization, w(layer.p + "self_attn.q_proj.weight"));
@@ -2288,13 +2321,29 @@ public:
         q = qkv.narrow(1, 0, heads);
         k = qkv.narrow(1, heads, layer.kv);
         v = qkv.narrow(1, heads + layer.kv, layer.kv);
+      } else if (layer.qkv_proj) {
+        const auto packed_heads = heads + (layer.k_equals_v ? 1 : 2) * layer.kv;
+        auto qkv = layer.qkv_proj->forward(normalized, {}).view({tokens, packed_heads, layer.dim});
+        q = qkv.narrow(1, 0, heads);
+        k = qkv.narrow(1, heads, layer.kv);
+        // Tied K/V branches consume the raw K projection before either transform.
+        v = layer.k_equals_v ? k : qkv.narrow(1, heads + layer.kv, layer.kv);
       } else {
-        q = (layer.q_proj ? attention_projection(normalized, p + "self_attn.q_proj", *layer.q_proj)
+        Mxfp8Quantized shared_rows;
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+        // Q/K/V use the same normalized rows and MXFP8 block scales. A layer
+        // consuming an earlier K/V producer has only one projection to run.
+        if (!layer.shared && layer.q_proj && layer.q_proj->mxfp8 && tokens > 0)
+          shared_rows = mxfp8_quantize_rows(normalized);
+#endif
+        q = (layer.q_proj ? attention_projection(
+                                normalized, p + "self_attn.q_proj", *layer.q_proj, shared_rows)
                           : prefix_projection(normalized, p + "self_attn.q_proj", input))
                 .view({tokens, heads, layer.dim});
         if (!layer.shared) {
           k = (layer.k_proj
-                   ? attention_projection(normalized, p + "self_attn.k_proj", *layer.k_proj)
+                   ? attention_projection(
+                         normalized, p + "self_attn.k_proj", *layer.k_proj, shared_rows)
                    : (radix_enabled(input) && layer.dim == 512 && layer.kv == 2
                           ? linear_radix_projection(normalized, p + "self_attn.k_proj", input)
                           : prefix_projection(normalized, p + "self_attn.k_proj", input)))
@@ -2304,7 +2353,8 @@ public:
           v = layer.k_equals_v
                   ? k
                   : (layer.v_proj
-                         ? attention_projection(normalized, p + "self_attn.v_proj", *layer.v_proj)
+                         ? attention_projection(
+                               normalized, p + "self_attn.v_proj", *layer.v_proj, shared_rows)
                          : prefix_projection(normalized, p + "self_attn.v_proj", input))
                         .view({tokens, layer.kv, layer.dim});
         }
