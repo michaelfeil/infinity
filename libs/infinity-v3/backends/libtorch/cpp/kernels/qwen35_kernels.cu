@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The included Candle kernels retain their MIT notices. This wrapper dispatches
 // those native packed kernels on LibTorch's current stream, without Python.
+#include "helpers/token_dtype.h"
 #include "kernels/flashinfer_gdn.h"
 #include "kernels/fp8_quant_pair.cuh"
 #include "kernels/qwen35_kernels.h"
@@ -16,21 +17,6 @@
 #include "vendor/candle_kernels/kernels/gemma_rms_norm.cu"
 
 namespace infinity {
-
-namespace {
-struct RotaryPositions {
-  const void* data;
-  bool narrow;
-
-  static RotaryPositions from(const at::Tensor& positions) {
-    return {positions.const_data_ptr(), positions.scalar_type() == at::kInt};
-  }
-
-  __device__ int64_t operator[](int64_t row) const {
-    return narrow ? static_cast<const int32_t*>(data)[row] : static_cast<const int64_t*>(data)[row];
-  }
-};
-} // namespace
 
 namespace {
 /// Aligned four-value BF16 pack used by the native convolution path.
@@ -149,11 +135,11 @@ __device__ __forceinline__ void staged_rotary_pair(
   *second = T(__fadd_rn(bc, as));
 }
 
-template <typename T>
+template <typename T, typename Token>
 __global__ void staged_rotary(const T* x,
                               const T* cos,
                               const T* sin,
-                              RotaryPositions positions,
+                              const Token* positions,
                               T* out,
                               int64_t pairs,
                               int64_t heads,
@@ -203,18 +189,21 @@ at::Tensor gemma_rotary_cuda(const at::Tensor& x,
   const auto pairs = x.numel() / 2;
   if (pairs) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(x.scalar_type(), "gemma_rotary", [&] {
-      staged_rotary<scalar_t><<<(pairs + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-          reinterpret_cast<const scalar_t*>(x.const_data_ptr()),
-          reinterpret_cast<const scalar_t*>(cos.const_data_ptr()),
-          reinterpret_cast<const scalar_t*>(sin.const_data_ptr()),
-          RotaryPositions::from(positions),
-          reinterpret_cast<scalar_t*>(out.mutable_data_ptr()),
-          pairs,
-          x.size(1),
-          half,
-          x.stride(0),
-          x.stride(1),
-          cos.size(0));
+      dispatch_token_dtype(positions.scalar_type(), [&]<typename Token>() {
+        staged_rotary<scalar_t, Token>
+            <<<(pairs + 255) / 256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+                reinterpret_cast<const scalar_t*>(x.const_data_ptr()),
+                reinterpret_cast<const scalar_t*>(cos.const_data_ptr()),
+                reinterpret_cast<const scalar_t*>(sin.const_data_ptr()),
+                positions.const_data_ptr<Token>(),
+                reinterpret_cast<scalar_t*>(out.mutable_data_ptr()),
+                pairs,
+                x.size(1),
+                half,
+                x.stride(0),
+                x.stride(1),
+                cos.size(0));
+      });
     });
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -859,13 +848,14 @@ at::Tensor gemma_half_residual_norm_cuda(const at::Tensor& residual,
 // complete notices and exact reduction tree. BF16 scratch preserves the
 // original norm output cast before Candle's contracted BF16 rotary.
 namespace {
+template <typename Token>
 __global__ void gemma3_qk_norm_rotary(const __nv_bfloat16* q,
                                       const __nv_bfloat16* k,
                                       const float* qs,
                                       const float* ks,
                                       const __nv_bfloat16* cosine,
                                       const __nv_bfloat16* sine,
-                                      RotaryPositions positions,
+                                      const Token* positions,
                                       __nv_bfloat16* qo,
                                       __nv_bfloat16* ko,
                                       unsigned width,
@@ -956,27 +946,27 @@ std::pair<at::Tensor, at::Tensor> gemma3_qk_norm_rotary_cuda(const at::Tensor& q
   int threads = 32;
   while (threads < width && threads < 256)
     threads *= 2;
-  gemma3_qk_norm_rotary<<<rows,
-                          threads,
-                          width * sizeof(__nv_bfloat16),
-                          at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(q.const_data_ptr()),
-      reinterpret_cast<const __nv_bfloat16*>(k.const_data_ptr()),
-      qs.const_data_ptr<float>(),
-      ks.const_data_ptr<float>(),
-      reinterpret_cast<const __nv_bfloat16*>(cosine.const_data_ptr()),
-      reinterpret_cast<const __nv_bfloat16*>(sine.const_data_ptr()),
-      RotaryPositions::from(positions),
-      reinterpret_cast<__nv_bfloat16*>(qo.mutable_data_ptr()),
-      reinterpret_cast<__nv_bfloat16*>(ko.mutable_data_ptr()),
-      width,
-      q.size(1),
-      k.size(1),
-      q.stride(0),
-      k.stride(0),
-      q.size(0) * q.size(1),
-      eps,
-      cosine.size(0));
+  dispatch_token_dtype(positions.scalar_type(), [&]<typename Token>() {
+    gemma3_qk_norm_rotary<Token>
+        <<<rows, threads, width * sizeof(__nv_bfloat16), at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q.const_data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(k.const_data_ptr()),
+            qs.const_data_ptr<float>(),
+            ks.const_data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16*>(cosine.const_data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(sine.const_data_ptr()),
+            positions.const_data_ptr<Token>(),
+            reinterpret_cast<__nv_bfloat16*>(qo.mutable_data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(ko.mutable_data_ptr()),
+            width,
+            q.size(1),
+            k.size(1),
+            q.stride(0),
+            k.stride(0),
+            q.size(0) * q.size(1),
+            eps,
+            cosine.size(0));
+  });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {qo, ko};
 }
@@ -1066,6 +1056,7 @@ __device__ __forceinline__ void gemma4_warp_norm_write(const __nv_bfloat16* x,
   }
 }
 
+template <typename Token>
 __device__ __forceinline__ void gemma4_warp_norm_rotary_row(const __nv_bfloat16* x,
                                                             const float* scale,
                                                             __nv_bfloat16* staged,
@@ -1077,7 +1068,7 @@ __device__ __forceinline__ void gemma4_warp_norm_rotary_row(const __nv_bfloat16*
                                                             float eps,
                                                             const __nv_bfloat16* cosine,
                                                             const __nv_bfloat16* sine,
-                                                            RotaryPositions positions,
+                                                            const Token* positions,
                                                             int64_t table_rows) {
   // Eligibility guarantees the natural packed head stride (width); token_stride may retain
   // projection row padding.
@@ -1116,6 +1107,7 @@ __device__ __forceinline__ void gemma4_warp_norm_row(const __nv_bfloat16* x,
       x + base, scale, out + static_cast<size_t>(row) * width, width, denominator);
 }
 
+template <typename Token>
 __global__ void gemma4_qkv_warp_norm_rotary(const __nv_bfloat16* q,
                                             const __nv_bfloat16* k,
                                             const __nv_bfloat16* v,
@@ -1124,7 +1116,7 @@ __global__ void gemma4_qkv_warp_norm_rotary(const __nv_bfloat16* q,
                                             const float* vs,
                                             const __nv_bfloat16* cosine,
                                             const __nv_bfloat16* sine,
-                                            RotaryPositions positions,
+                                            const Token* positions,
                                             __nv_bfloat16* qo,
                                             __nv_bfloat16* ko,
                                             __nv_bfloat16* vo,
@@ -1218,31 +1210,34 @@ std::array<at::Tensor, 3> gemma4_norm_rotary_launch(const at::Tensor& q,
   }
   const auto blocks = (rows + 3) / 4;
   const auto staged_bytes = static_cast<size_t>(4 * width) * sizeof(__nv_bfloat16);
-  gemma4_qkv_warp_norm_rotary<<<blocks, 128, staged_bytes, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const __nv_bfloat16*>(q.const_data_ptr()),
-      has_kv ? reinterpret_cast<const __nv_bfloat16*>(k.const_data_ptr()) : nullptr,
-      has_kv ? reinterpret_cast<const __nv_bfloat16*>(v.const_data_ptr()) : nullptr,
-      q_scale.const_data_ptr<float>(),
-      has_kv ? k_scale.const_data_ptr<float>() : nullptr,
-      has_kv ? v_scale.const_data_ptr<float>() : nullptr,
-      reinterpret_cast<const __nv_bfloat16*>(cosine.const_data_ptr()),
-      reinterpret_cast<const __nv_bfloat16*>(sine.const_data_ptr()),
-      RotaryPositions::from(positions),
-      reinterpret_cast<__nv_bfloat16*>(qo.mutable_data_ptr()),
-      has_kv ? reinterpret_cast<__nv_bfloat16*>(ko.mutable_data_ptr()) : nullptr,
-      has_kv ? reinterpret_cast<__nv_bfloat16*>(vo.mutable_data_ptr()) : nullptr,
-      width,
-      q.size(1),
-      has_kv ? k.size(1) : 0,
-      has_kv ? v.size(1) : 0,
-      q.stride(0),
-      has_kv ? k.stride(0) : 0,
-      has_kv ? v.stride(0) : 0,
-      qrows,
-      qkrows,
-      rows,
-      eps,
-      cosine.size(0));
+  dispatch_token_dtype(positions.scalar_type(), [&]<typename Token>() {
+    gemma4_qkv_warp_norm_rotary<Token>
+        <<<blocks, 128, staged_bytes, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q.const_data_ptr()),
+            has_kv ? reinterpret_cast<const __nv_bfloat16*>(k.const_data_ptr()) : nullptr,
+            has_kv ? reinterpret_cast<const __nv_bfloat16*>(v.const_data_ptr()) : nullptr,
+            q_scale.const_data_ptr<float>(),
+            has_kv ? k_scale.const_data_ptr<float>() : nullptr,
+            has_kv ? v_scale.const_data_ptr<float>() : nullptr,
+            reinterpret_cast<const __nv_bfloat16*>(cosine.const_data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(sine.const_data_ptr()),
+            positions.const_data_ptr<Token>(),
+            reinterpret_cast<__nv_bfloat16*>(qo.mutable_data_ptr()),
+            has_kv ? reinterpret_cast<__nv_bfloat16*>(ko.mutable_data_ptr()) : nullptr,
+            has_kv ? reinterpret_cast<__nv_bfloat16*>(vo.mutable_data_ptr()) : nullptr,
+            width,
+            q.size(1),
+            has_kv ? k.size(1) : 0,
+            has_kv ? v.size(1) : 0,
+            q.stride(0),
+            has_kv ? k.stride(0) : 0,
+            has_kv ? v.stride(0) : 0,
+            qrows,
+            qkrows,
+            rows,
+            eps,
+            cosine.size(0));
+  });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {qo, ko, vo};
 }

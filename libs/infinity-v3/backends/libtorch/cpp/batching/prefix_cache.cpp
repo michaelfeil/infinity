@@ -2,6 +2,7 @@
 /// Resident prefix admission, snapshot publication, and suffix execution.
 /// Combines cached attention/recurrent state with request-local packed metadata.
 
+#include "helpers/token_dtype.h"
 #include "batching/prefix_cache.h"
 #include "kernels/infinity_fa4.h"
 #include "batching/cuda_graph.h"
@@ -786,18 +787,18 @@ uint64_t PrefixCache::bytes() const {
 }
 
 /// Borrowed host token views used to construct and compare exact prefix identities.
-struct HostPrefixTokens {
-  HostTokenView ids, positions, types;
+template <typename Token> struct HostPrefixTokens {
+  const Token *ids, *positions, *types;
   const int64_t* rotary;
   int64_t total;
 
   explicit HostPrefixTokens(const PackedInput& input, int64_t expected)
-      : ids(input.ids), positions(input.positions), types(input.types), total(input.ids.numel()) {
+      : ids(input.ids.const_data_ptr<Token>()), positions(input.positions.const_data_ptr<Token>()),
+        types(input.types.const_data_ptr<Token>()), total(input.ids.numel()) {
     TORCH_CHECK(total == expected, "Host prefix IDs must match packed token count");
     const auto& axes = input.multimodal_positions;
     for (const auto& values : {input.ids, input.positions, input.types})
-      TORCH_CHECK(values.device().is_cpu() &&
-                      (values.scalar_type() == at::kInt || values.scalar_type() == at::kLong) &&
+      TORCH_CHECK(values.device().is_cpu() && values.scalar_type() == input.ids.scalar_type() &&
                       values.is_contiguous() && values.dim() == 1 && values.numel() == total,
                   "Invalid host prefix identity metadata");
     if (axes.defined())
@@ -818,8 +819,9 @@ struct HostPrefixTokens {
 };
 
 /// Build exact token/media identity from host views, with media placement relative to its sequence.
+template <typename Token>
 static PrefixIdentity
-identity(const PackedInput& input, int64_t row, const HostPrefixTokens& host) {
+identity(const PackedInput& input, int64_t row, const HostPrefixTokens<Token>& host) {
   auto start = input.offsets[row], end = input.offsets[row + 1];
   PrefixIdentity key;
   // Image processing can select a residual path for every row in a batch,
@@ -897,7 +899,6 @@ at::Tensor PrefixCache::run(const Model& model,
       host.multimodal_positions = original.host_multimodal_positions.defined()
                                       ? original.host_multimodal_positions
                                       : original.multimodal_positions.cpu();
-    HostPrefixTokens tokens(host, original.ids.numel());
     // CUDA recipes can depend on the complete packed geometry. Old prefix rows
     // cannot be repaired by selecting the current recipe only for suffix rows.
     // Require the same geometry until cross-shape providers are qualified.
@@ -909,64 +910,73 @@ at::Tensor PrefixCache::run(const Model& model,
     const bool short_policy =
         admission_uses > 1 && original.images.empty() && !model.prefix_checkpoint_only();
     std::vector<int64_t> observed;
-    if (admission_uses > 1 && original.images.empty()) {
-      // A first-token mismatch proves that no resident prefix can be consumed.
-      // Observe only the bounded stem before allocating complete identities or
-      // suffix metadata. Keep each row's decision so a mixed batch is observed
-      // exactly once, even when another row permits snapshot capture.
-      bool candidate = false;
-      for (int64_t row = 0; !entries.empty() && row < original.batch && !candidate; ++row) {
-        auto first = tokens.token(original.offsets[row]);
-        candidate =
-            resident ? resident->possible(
-                           first, operation, original.multimodal_positions.defined(), reuse_layout)
-                     : std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
-                         return entry->operation == operation && !entry->identity.image_context &&
-                                !entry->identity.tokens.empty() &&
-                                entry->identity.tokens.front() == first &&
-                                entry->identity.rotary_context ==
-                                    original.multimodal_positions.defined() &&
-                                (!reuse_layout || prefix_batch_compatible(*entry, *reuse_layout));
-                       });
-      }
-      if (!candidate) {
-        observed.resize(original.batch);
-        std::array<PrefixToken, prefix_block_tokens> stem;
-        for (int64_t row = 0; row < original.batch; ++row) {
-          auto length = original.offsets[row + 1] - original.offsets[row];
-          auto retained =
-              std::min<int64_t>(maximum, length - (model.prefix_checkpoint_only() ? 1 : 0));
-          if (model.prefix_checkpoint_only() && retained >= 64)
-            retained = retained / 64 * 64;
-          const auto count = std::min<int64_t>(retained, prefix_block_tokens);
-          for (int64_t t = 0; t < count; ++t)
-            stem[t] = tokens.token(original.offsets[row] + t);
-          if (count) {
-            if (short_policy) {
-              const auto common = observe_text(
-                  {stem.data(), size_t(count)}, operation, original.multimodal_positions.defined());
-              observed[row] = common;
-            } else
-              observed[row] =
-                  admit(prefix_admission_fingerprint({stem.data(), size_t(count)},
-                                                     operation,
-                                                     false,
-                                                     original.multimodal_positions.defined()))
-                      ? retained
-                      : 0;
+    std::vector<PrefixIdentity> identities;
+    const auto prepared = dispatch_token_dtype(host.ids.scalar_type(), [&]<typename Token>() {
+      const HostPrefixTokens<Token> tokens(host, original.ids.numel());
+      if (admission_uses > 1 && original.images.empty()) {
+        // A first-token mismatch proves that no resident prefix can be consumed.
+        // Observe only the bounded stem before allocating complete identities or
+        // suffix metadata. Keep each row's decision so a mixed batch is observed
+        // exactly once, even when another row permits snapshot capture.
+        bool candidate = false;
+        for (int64_t row = 0; !entries.empty() && row < original.batch && !candidate; ++row) {
+          auto first = tokens.token(original.offsets[row]);
+          candidate =
+              resident
+                  ? resident->possible(
+                        first, operation, original.multimodal_positions.defined(), reuse_layout)
+                  : std::any_of(entries.begin(), entries.end(), [&](const auto& entry) {
+                      return entry->operation == operation && !entry->identity.image_context &&
+                             !entry->identity.tokens.empty() &&
+                             entry->identity.tokens.front() == first &&
+                             entry->identity.rotary_context ==
+                                 original.multimodal_positions.defined() &&
+                             (!reuse_layout || prefix_batch_compatible(*entry, *reuse_layout));
+                    });
+        }
+        if (!candidate) {
+          observed.resize(original.batch);
+          std::array<PrefixToken, prefix_block_tokens> stem;
+          for (int64_t row = 0; row < original.batch; ++row) {
+            auto length = original.offsets[row + 1] - original.offsets[row];
+            auto retained =
+                std::min<int64_t>(maximum, length - (model.prefix_checkpoint_only() ? 1 : 0));
+            if (model.prefix_checkpoint_only() && retained >= 64)
+              retained = retained / 64 * 64;
+            const auto count = std::min<int64_t>(retained, prefix_block_tokens);
+            for (int64_t t = 0; t < count; ++t)
+              stem[t] = tokens.token(original.offsets[row] + t);
+            if (count) {
+              if (short_policy) {
+                const auto common = observe_text({stem.data(), size_t(count)},
+                                                 operation,
+                                                 original.multimodal_positions.defined());
+                observed[row] = common;
+              } else
+                observed[row] =
+                    admit(prefix_admission_fingerprint({stem.data(), size_t(count)},
+                                                       operation,
+                                                       false,
+                                                       original.multimodal_positions.defined()))
+                        ? retained
+                        : 0;
+            }
+          }
+          if (std::none_of(
+                  observed.begin(), observed.end(), [](auto value) { return value != 0; })) {
+            counters.misses += original.batch;
+            ++counters.bypasses;
+            return false;
           }
         }
-        if (std::none_of(observed.begin(), observed.end(), [](auto value) { return value != 0; })) {
-          counters.misses += original.batch;
-          ++counters.bypasses;
-          return fallback();
-        }
       }
-    }
-    std::vector<PrefixIdentity> identities;
-    identities.reserve(original.batch);
-    for (int64_t row = 0; row < original.batch; ++row)
-      identities.push_back(identity(host, row, tokens));
+      identities.reserve(original.batch);
+      for (int64_t row = 0; row < original.batch; ++row)
+        identities.push_back(identity(host, row, tokens));
+      return true;
+    });
+    if (!prepared)
+      return fallback();
     if ((operation == 0 || operation == 1) && !model.prefix_checkpoint_only()) {
       std::vector<std::shared_ptr<PrefixEntry>> complete;
       complete.reserve(original.batch);

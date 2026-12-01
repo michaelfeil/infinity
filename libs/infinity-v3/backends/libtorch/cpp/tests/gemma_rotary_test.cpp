@@ -33,7 +33,8 @@ int main(int argc, char** argv) {
                          .remainder(257);
           auto actual = infinity::gemma_rotary_cuda(x, cos, sin, pos),
                expected = reference(x, cos, sin, pos);
-          TORCH_CHECK(at::equal(actual, expected),
+          auto narrow = infinity::gemma_rotary_cuda(x, cos, sin, pos.to(at::kInt));
+          TORCH_CHECK(at::equal(actual, expected) && at::equal(narrow, expected),
                       "Staged rotary mismatch T/H/D ",
                       tokens,
                       "/",

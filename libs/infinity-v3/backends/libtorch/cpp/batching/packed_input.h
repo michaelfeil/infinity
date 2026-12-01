@@ -15,24 +15,6 @@
 
 namespace infinity {
 
-/// Read host token metadata from the native int32 path or a legacy tensor.
-class HostTokenView {
-  const int32_t* narrow_ = nullptr;
-  const int64_t* wide_ = nullptr;
-
-public:
-  explicit HostTokenView(const at::Tensor& tensor) {
-    if (tensor.scalar_type() == at::kInt)
-      narrow_ = tensor.const_data_ptr<int32_t>();
-    else
-      wide_ = tensor.const_data_ptr<int64_t>();
-  }
-
-  int64_t operator[](int64_t index) const {
-    return narrow_ ? narrow_[index] : wide_[index];
-  }
-};
-
 // Native images are contiguous F32 matrices. Admission and the upload cache
 // must identify their storage/layout without reading any pixel values.
 struct ImageUploadLayout {
