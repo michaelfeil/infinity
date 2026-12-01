@@ -106,6 +106,24 @@ impl PaddedInputs {
     }
 }
 
+pub(crate) fn validate_text_layout(batch: &Batch) -> Result<(), BackendError> {
+    if batch.multimodal.iter().any(Option::is_some) {
+        return Err(BackendError::Inference(
+            "Python backend does not support multimodal inputs".into(),
+        ));
+    }
+    if batch.compact_input_ids.is_some()
+        || batch.compact_position_ids.is_some()
+        || batch.fold_gather.is_some()
+        || batch.scatter_unfold.is_some()
+    {
+        return Err(BackendError::Inference(
+            "Python backend does not support folded/compact token layouts".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
     if batch.cumulative_seq_lengths.len() < 2 {
         return Err(BackendError::Inference(
@@ -117,20 +135,7 @@ pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
             "Python backend batch cumulative lengths must start at zero".into(),
         ));
     }
-    if !batch.multimodal.is_empty() && batch.multimodal.iter().any(Option::is_some) {
-        return Err(BackendError::Inference(
-            "Python backend backend does not support multimodal inputs".into(),
-        ));
-    }
-    if batch.compact_input_ids.is_some()
-        || batch.compact_position_ids.is_some()
-        || batch.fold_gather.is_some()
-        || batch.scatter_unfold.is_some()
-    {
-        return Err(BackendError::Inference(
-            "Python backend backend does not support folded/compact token layouts".into(),
-        ));
-    }
+    validate_text_layout(batch)?;
     let tokens = batch.input_ids.len();
     if batch.token_type_ids.len() != tokens || batch.position_ids.len() != tokens {
         return Err(BackendError::Inference(

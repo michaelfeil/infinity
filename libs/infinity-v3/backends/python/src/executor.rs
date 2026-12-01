@@ -229,7 +229,7 @@ fn load_factory<'py>(
         .map_err(|error| BackendError::Start(format!("Could not load Python backend: {error}")))
 }
 
-fn add_python_paths(py: Python<'_>) {
+pub(crate) fn add_python_paths(py: Python<'_>) {
     let mut paths = Vec::new();
     if let Ok(path) = std::env::var("INFINITY_PYTHONPATH") {
         paths.extend(std::env::split_paths(&path));

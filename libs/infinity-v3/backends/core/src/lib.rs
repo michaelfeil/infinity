@@ -4,7 +4,7 @@ pub mod result_memory;
 #[cfg(feature = "clap")]
 use clap::ValueEnum;
 pub use multimodal::{AudioFeatures, ImagePatches, MultimodalEncoding};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Deref;
 use thiserror::Error;
@@ -304,14 +304,14 @@ pub trait Backend {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
 pub enum ModelType {
     Decision,
     Classifier,
     Embedding(Pool),
 }
 
-#[derive(Debug, PartialEq, Clone, Deserialize)]
+#[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "clap", derive(ValueEnum))]
 #[serde(rename_all = "snake_case")]
 pub enum Pool {
@@ -338,7 +338,7 @@ impl fmt::Display for Pool {
     }
 }
 
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Error, Clone, Deserialize, Serialize)]
 pub enum BackendError {
     #[error("{0}")]
     Overloaded(String),
@@ -350,6 +350,8 @@ pub enum BackendError {
     Inference(String),
     #[error("Backend is unhealthy")]
     Unhealthy,
+    #[error("Backend replica process exited")]
+    ReplicaLost,
     #[error("Weights not found: {0}")]
     WeightsNotFound(String),
 }
@@ -357,7 +359,7 @@ pub enum BackendError {
 /// Resolved per-model limits available to every backend.
 /// `max_input_length` is the effective per-sequence token limit after
 /// checkpoint/config, CLI, auto-truncation and batch-token resolution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServingLimits {
     pub max_input_length: usize,
     pub max_batch_tokens: usize,

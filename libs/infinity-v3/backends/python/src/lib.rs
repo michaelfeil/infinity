@@ -8,6 +8,8 @@
 mod batch;
 mod envelope;
 mod executor;
+#[cfg(target_os = "linux")]
+pub mod process;
 
 use batch::{pack_embeddings, pack_predictions, pad_batch, PaddedInputs};
 use envelope::{OutputSnapshot, ResponseEnvelope};

@@ -51,6 +51,44 @@ buffers alive while the request is queued. Treat the arrays as read-only.
 The plugin owns model loading, device placement, and model-specific preprocessing.
 The response is one contiguous `float32` numpy array.
 
+## Python worker processes on Linux
+
+The Linux router starts one fresh child per Python-backed model by default.
+The child creates one Python executor thread per selected replica. Infinity
+retains admission and batching in the router and sends batches to Rust workers
+over iceoryx2 shared-memory IPC. The Python factory and response API stay the same.
+
+A plugin can export a module-level `process_groups(config_json)` hook when it
+needs a different process layout. Return `None` for the default or a nonempty
+list with one entry per child. Each entry can supply an `env` mapping of string
+environment overrides and an ordered `devices` list of local device IDs.
+Omit `devices` to discover the group's devices using the existing
+`capabilities` hook in the child. An explicit list is checked against the
+child's reported device count, which defaults to one for plugins without a
+`capabilities` hook. Put devices that share a runtime or physical
+accelerator in the same group.
+
+```python
+def process_groups(config_json):
+    return [
+        {"env": {"MY_BACKEND_VISIBLE_DEVICES": "0"}, "devices": [0, 1]},
+        {"env": {"MY_BACKEND_VISIBLE_DEVICES": "1"}, "devices": [0]},
+    ]
+```
+
+The router imports the plugin to look up this hook. Keep the module import and
+the hook free of accelerator initialization, and initialize the runtime in
+`capabilities` or the factory inside the child. Environment overrides are applied
+before exec. The existing router device selection indexes the concatenated
+groups in order. The example maps global replicas 0 and 1 to child 0 and
+global replica 2 to child 1.
+
+The prototype sends bounded MessagePack frames through iceoryx2. The local
+copy and polling costs should be measured on representative deployments.
+If a child exits, its replicas leave the serving pool and the remaining
+replicas continue serving. An exited child is reaped without a restart.
+Other operating systems use the in-process Python backend.
+
 ## Plugin contract
 
 Install the `infinity-v3-python` package. It provides the protocol constants and

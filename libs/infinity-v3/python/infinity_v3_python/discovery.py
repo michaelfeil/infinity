@@ -130,6 +130,13 @@ def load_capabilities(
     return count, replication
 
 
+def load_process_groups(selector: str | None, config_json: str) -> Any:
+    """Read optional process placement before initializing the accelerator."""
+    _, module = _load_plugin(selector)
+    hook = getattr(module, "process_groups", None)
+    return None if hook is None else hook(config_json)
+
+
 def list_plugins() -> list[str]:
     """Return the installed Python backend entry-point names."""
 

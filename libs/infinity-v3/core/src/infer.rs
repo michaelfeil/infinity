@@ -974,7 +974,9 @@ async fn backend_task(
         while completions.try_join_next().is_some() {}
     }
     while completions.join_next().await.is_some() {}
-    queue.close();
+    if !backend.is_available() {
+        queue.close();
+    }
 }
 
 async fn complete_batch(

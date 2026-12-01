@@ -185,13 +185,21 @@ pub async fn run(
     .await
 }
 
-async fn finish_startup_validation(
-    validation: &mut Option<tokio::task::JoinHandle<Result<()>>>,
-) -> Result<()> {
-    if let Some(task) = validation.take() {
-        task.await.context("Startup validation task failed")??;
+type Placements = std::collections::VecDeque<infinity_v3_backend::BackendPlacement>;
+
+#[derive(Default)]
+struct StartupValidation {
+    task: Option<tokio::task::JoinHandle<Result<Placements>>>,
+    placements: Placements,
+}
+
+impl StartupValidation {
+    async fn finish(&mut self) -> Result<()> {
+        if let Some(task) = self.task.take() {
+            self.placements = task.await.context("Startup validation task failed")??;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn resolve_runtime_limits(
@@ -238,7 +246,7 @@ async fn initialize_model(
     config: ModelSettings,
     hf_token: Option<String>,
     huggingface_hub_cache: Option<String>,
-    validation: &mut Option<tokio::task::JoinHandle<Result<()>>>,
+    validation: &mut StartupValidation,
 ) -> Result<ModelRuntime> {
     let frontend_started = std::time::Instant::now();
     let ModelSettings {
@@ -779,7 +787,7 @@ async fn initialize_model(
         "Model frontend initialized"
     );
     // All models must pass validation before any checkpoint weights are loaded.
-    finish_startup_validation(validation).await?;
+    validation.finish().await?;
     let torch_device = backend_kind.resolve_device(torch_device)?;
     let python_backend_config = infinity_v3_backend::PythonBackendConfig {
         config: python_config.clone(),
@@ -805,9 +813,19 @@ async fn initialize_model(
     );
 
     // Resolve backend-neutral placement before starting replicas.
-    let capabilities = backend_kind.device_capabilities(torch_device, &python_backend_config)?;
-    let devices =
-        replicas::resolve_devices(backend_device_ids.as_deref(), device_id, capabilities)?;
+    let placement = match validation.placements.pop_front() {
+        Some(placement) => placement,
+        None => infinity_v3_backend::BackendPlacement::discover(
+            backend_kind,
+            torch_device,
+            &python_backend_config,
+        )?,
+    };
+    let devices = replicas::resolve_devices(
+        backend_device_ids.as_deref(),
+        device_id,
+        placement.capabilities,
+    )?;
     tracing::info!("Starting model backend");
     let api_repo = api_repo.map(std::sync::Arc::new);
     let initializers = devices.iter().enumerate().map(|(replica, &device)| {
@@ -821,29 +839,31 @@ async fn initialize_model(
             "backend_startup", model = %model_root.display(), replica, device,
             pid = std::process::id()
         );
+        let placement = &placement;
         let initialize = async move {
             let started = std::time::Instant::now();
             tracing::info!(device, replica, "Initializing backend replica");
-            let backend = infinity_v3_backend::Backend::new_selected(
-                model_root,
-                api_repo,
-                dtype,
-                backend_model_type,
-                dense_path,
-                device,
-                dynamic_quantization,
-                dynamic_quantization_scope,
-                backend_kind,
-                torch_device,
-                python_backend_config,
-                runtime_limits,
-            )
-            .await
-            .inspect_err(|error| {
-                tracing::error!(seconds = started.elapsed().as_secs_f64(), %error,
+            let backend = placement
+                .initialize(
+                    model_root,
+                    api_repo,
+                    dtype,
+                    backend_model_type,
+                    dense_path,
+                    device,
+                    dynamic_quantization,
+                    dynamic_quantization_scope,
+                    backend_kind,
+                    torch_device,
+                    python_backend_config,
+                    runtime_limits,
+                )
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(seconds = started.elapsed().as_secs_f64(), %error,
                     "Backend initialization failed");
-            })
-            .with_context(|| format!("Could not create backend on device {device}"))?;
+                })
+                .with_context(|| format!("Could not create backend on device {device}"))?;
             backend
                 .health()
                 .await
@@ -997,7 +1017,7 @@ pub async fn run_models(
         }
     }
     let validation_configs = configs.clone();
-    let mut validation = Some(tokio::task::spawn_blocking(move || {
+    let validation_task = tokio::task::spawn_blocking(move || {
         let started = std::time::Instant::now();
         let result = model_registry::validate_configs(&validation_configs);
         tracing::info!(
@@ -1005,7 +1025,11 @@ pub async fn run_models(
             "Startup configuration validation finished"
         );
         result
-    }));
+    });
+    let mut validation = StartupValidation {
+        task: Some(validation_task),
+        ..Default::default()
+    };
     let mut models = Vec::with_capacity(configs.len());
     for config in configs {
         let name = config
@@ -1020,7 +1044,7 @@ pub async fn run_models(
         )
         .await;
         // Drain validation even when frontend setup fails before the barrier.
-        let validated = finish_startup_validation(&mut validation).await;
+        let validated = validation.finish().await;
         match initialized.and_then(|model| validated.map(|()| model)) {
             Ok(model) => models.push(std::sync::Arc::new(model)),
             Err(error) => {
@@ -1460,6 +1484,9 @@ impl From<TextEmbeddingsError> for ErrorResponse {
             }
             TextEmbeddingsError::Backend(infinity_v3_backend::BackendError::Overloaded(_)) => {
                 ErrorType::Overloaded
+            }
+            TextEmbeddingsError::Backend(infinity_v3_backend::BackendError::ReplicaLost) => {
+                ErrorType::Unhealthy
             }
             TextEmbeddingsError::Backend(_) => ErrorType::Backend,
         };

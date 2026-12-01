@@ -245,7 +245,7 @@ impl BackendPool {
                 execution.finish(0, 0, &result);
             }
             let state = pool.inner.state.lock().unwrap();
-            if state.closed || state.healthy() != state.replicas.len() {
+            if state.closed || state.healthy() == 0 {
                 Err(BackendError::Unhealthy)
             } else {
                 Ok(())
@@ -439,6 +439,9 @@ impl Execution {
             if !self.released && !state.closed {
                 state.idle.push_back(self.id);
             }
+        } else if matches!(result, Err(BackendError::ReplicaLost)) {
+            state.closed |= state.healthy() == 0;
+            tracing::warn!(replica = self.id, "Removed an exited process replica");
         } else {
             state.closed = true;
             tracing::error!(
