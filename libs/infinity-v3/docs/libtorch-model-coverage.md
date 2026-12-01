@@ -66,7 +66,8 @@ These explicit formats require compatible projection geometry and activation
 recipes; the broader FP8 coverage table does not imply MXFP8/NVFP4 support.
 Other projections in all-linear scope remain FP8. Each model selects its format
 independently, including when serving embedding, reranking and decision models
-together. The default `none` preserves model dtype.
+together. The default `none` preserves model dtype. Dense Gemma 4 also supports
+NVFP4 for GeGLU MLPs and packed FP8 attention with explicit all-linear scope.
 
 Classifier and SPLADE heads are architecture-specific. Typed decisions support
 Laya, Clef, Pplx and option-token contracts, with checkpoint sidecar loading.

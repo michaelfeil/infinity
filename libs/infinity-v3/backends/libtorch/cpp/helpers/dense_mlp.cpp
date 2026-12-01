@@ -556,10 +556,11 @@ bool DenseMlp::supports_mxfp8() const {
 
 bool DenseMlp::supports_nvfp4() const {
   if (up_ || !activation_.packed || !activation_.gate_first ||
-      activation_.fusion != MlpFusion::RoundedSwiGlu || activation_.quantized_custom ||
-      input_.recipe_.input_clip || input_.recipe_.cast_input || input_.recipe_.output_clip ||
-      output_.recipe_.input_clip || output_.recipe_.cast_input || output_.recipe_.output_clip ||
-      input_.bias_.defined() || !input_.weight().defined() || !output_.weight().defined())
+      (activation_.fusion != MlpFusion::RoundedSwiGlu && activation_.fusion != MlpFusion::None) ||
+      activation_.quantized_custom || input_.recipe_.input_clip || input_.recipe_.cast_input ||
+      input_.recipe_.output_clip || output_.recipe_.input_clip || output_.recipe_.cast_input ||
+      output_.recipe_.output_clip || input_.bias_.defined() || !input_.weight().defined() ||
+      !output_.weight().defined())
     return false;
   return nvfp4_mlp_supported(input_.weight(), output_.weight());
 }

@@ -1720,16 +1720,21 @@ public:
     const auto scope = cfg.dynamic_quantization_scope();
     TORCH_CHECK(scope != QuantizationScope::All || quantization != Quantization::None,
                 "Gemma all-linear quantization requires a quantization format");
-    TORCH_CHECK(scope != QuantizationScope::All || quantization == Quantization::Fp8 ||
-                    quantization == Quantization::Mxfp8,
-                "Gemma attention quantization supports FP8 or MXFP8 only");
-    const bool quantize_attention =
-        quantization != Quantization::None && scope == QuantizationScope::All;
-    const bool pack_qkv =
-        quantize_attention && !legacy && !embedding2 &&
-        cfg.boolean(quantization == Quantization::Fp8 ? "_gemma4_packed_fp8_qkv"
-                                                      : "_gemma4_packed_mxfp8_qkv",
-                    true);
+    TORCH_CHECK(scope != QuantizationScope::All || quantization != Quantization::Nvfp4 ||
+                    (!legacy && !embedding2),
+                "NVFP4 all-linear quantization requires Gemma 4");
+    const bool quantize_attention = scope == QuantizationScope::All;
+    // Match the dense decoder NVFP4 recipe. Packed FP8 attention preserves
+    // independent weight row scales when Q, K, and V share one GEMM.
+    const auto quantized_attention_format =
+        quantization == Quantization::Nvfp4 ? Quantization::Fp8 : quantization;
+    const auto attention_format =
+        quantize_attention ? quantized_attention_format : Quantization::None;
+    const auto pack_option =
+        std::string("_gemma4_packed_") + quantization_name(attention_format) + "_qkv";
+    const bool pack_qkv = !legacy && !embedding2 && device.is_cuda() &&
+                          (dtype == at::kBFloat16 || dtype == at::kHalf) &&
+                          cfg.boolean(pack_option, true);
     if (quantization != Quantization::None) {
       TORCH_CHECK(device.is_cuda() && (dtype == at::kHalf || dtype == at::kBFloat16),
                   quantization_name(quantization),
@@ -2014,59 +2019,62 @@ public:
         layer.gate_up = at::Tensor();
         for (const auto* projection : {"gate_proj", "up_proj", "down_proj"})
           weights.erase(prefix + layer.p + "mlp." + projection + ".weight");
-        if (quantize_attention) {
-          if (legacy) {
-            layer.qkv_proj = make_attention_projection(quantization, layer.qkv);
-            layer.qkv = at::Tensor();
-            for (const auto* projection : {"q_proj", "k_proj", "v_proj"})
-              weights.erase(prefix + layer.p + "self_attn." + projection + ".weight");
-          } else if (pack_qkv && !layer.shared && !has(layer.p + "self_attn.q_proj.bias") &&
-                     !has(layer.p + "self_attn.k_proj.bias") &&
-                     (layer.k_equals_v || !has(layer.p + "self_attn.v_proj.bias")) &&
-                     (quantization == Quantization::Fp8 ||
-                      mxfp8_attention_geometry_supported(
-                          device,
-                          (heads + (layer.k_equals_v ? 1 : 2) * layer.kv) * layer.dim,
-                          hidden))) {
-            const auto attention = layer.p + "self_attn.";
-            const auto& query = w(attention + "q_proj.weight");
-            const auto& key = w(attention + "k_proj.weight");
-            std::vector<at::Tensor> parts{query, key};
-            TORCH_CHECK(query.size(0) == heads * layer.dim && key.size(0) == layer.kv * layer.dim,
-                        "Invalid packed Gemma4 Q/K widths");
-            if (!layer.k_equals_v) {
-              const auto& value = w(attention + "v_proj.weight");
-              TORCH_CHECK(value.size(0) == layer.kv * layer.dim, "Invalid packed Gemma4 V width");
-              parts.push_back(value);
-            }
-            layer.qkv_proj = make_attention_projection(quantization, at::cat(parts, 0));
-            for (const auto* name : {"q_proj", "k_proj", "v_proj"})
-              weights.erase(prefix + attention + name + ".weight");
-          } else {
-            layer.q_proj =
-                make_attention_projection(quantization, w(layer.p + "self_attn.q_proj.weight"));
-            weights.erase(prefix + layer.p + "self_attn.q_proj.weight");
-            if (!layer.shared) {
-              layer.k_proj =
-                  make_attention_projection(quantization, w(layer.p + "self_attn.k_proj.weight"));
-              weights.erase(prefix + layer.p + "self_attn.k_proj.weight");
-              if (!layer.k_equals_v) {
-                layer.v_proj =
-                    make_attention_projection(quantization, w(layer.p + "self_attn.v_proj.weight"));
-                weights.erase(prefix + layer.p + "self_attn.v_proj.weight");
-              }
-            }
-          }
-          layer.o_proj =
-              make_attention_projection(quantization, w(layer.p + "self_attn.o_proj.weight"));
-          weights.erase(prefix + layer.p + "self_attn.o_proj.weight");
-          if (layer.shared)
-            weights.erase(prefix + layer.p + "self_attn.k_proj.weight");
-          if (layer.shared || layer.k_equals_v)
-            weights.erase(prefix + layer.p + "self_attn.v_proj.weight");
-        }
       } else
         w(layer.p + "mlp.down_proj.weight");
+
+      const auto attention = layer.p + "self_attn.";
+      if (legacy && quantize_attention) {
+        layer.qkv_proj = make_attention_projection(attention_format, layer.qkv);
+        layer.qkv = at::Tensor();
+      } else if (pack_qkv && !layer.shared && !has(attention + "q_proj.bias") &&
+                 !has(attention + "k_proj.bias") &&
+                 (layer.k_equals_v || !has(attention + "v_proj.bias")) &&
+                 (attention_format != Quantization::Mxfp8 ||
+                  mxfp8_attention_geometry_supported(
+                      device,
+                      (heads + (layer.k_equals_v ? 1 : 2) * layer.kv) * layer.dim,
+                      hidden))) {
+        const auto& query = w(attention + "q_proj.weight");
+        const auto& key = w(attention + "k_proj.weight");
+        std::vector<at::Tensor> parts{query, key};
+        TORCH_CHECK(query.size(0) == heads * layer.dim && key.size(0) == layer.kv * layer.dim,
+                    "Invalid packed Gemma4 Q/K widths");
+        if (!layer.k_equals_v) {
+          const auto& value = w(attention + "v_proj.weight");
+          TORCH_CHECK(value.size(0) == layer.kv * layer.dim, "Invalid packed Gemma4 V width");
+          parts.push_back(value);
+        }
+        auto packed_weight = at::cat(parts, 0);
+        if (quantize_attention)
+          layer.qkv_proj = make_attention_projection(attention_format, packed_weight);
+        else {
+          layer.qkv = std::move(packed_weight);
+          // Other model instances can reuse the checkpoint map. Keep the named
+          // weights as views of the packed matrix to share their backing storage.
+          const auto q_width = heads * layer.dim, kv_width = layer.kv * layer.dim;
+          weights.at(prefix + attention + "q_proj.weight") = layer.qkv.narrow(0, 0, q_width);
+          weights.at(prefix + attention + "k_proj.weight") = layer.qkv.narrow(0, q_width, kv_width);
+          if (!layer.k_equals_v)
+            weights.at(prefix + attention + "v_proj.weight") =
+                layer.qkv.narrow(0, q_width + kv_width, kv_width);
+        }
+      } else if (quantize_attention) {
+        layer.q_proj = make_attention_projection(attention_format, w(attention + "q_proj.weight"));
+        if (!layer.shared) {
+          layer.k_proj =
+              make_attention_projection(attention_format, w(attention + "k_proj.weight"));
+          if (!layer.k_equals_v)
+            layer.v_proj =
+                make_attention_projection(attention_format, w(attention + "v_proj.weight"));
+        }
+      }
+      if (quantize_attention) {
+        layer.o_proj = make_attention_projection(attention_format, w(attention + "o_proj.weight"));
+        weights.erase(prefix + attention + "o_proj.weight");
+      }
+      if (quantize_attention)
+        for (const auto* name : {"q_proj", "k_proj", "v_proj"})
+          weights.erase(prefix + attention + name + ".weight");
 #ifdef INFINITY_TORCH_MOE_FP8
       if (quantization == Quantization::Fp8 && boolean("enable_moe_block", false)) {
         layer.fp8_moe = std::make_unique<GemmaMoeFp8>(w(layer.p + "experts.gate_up_proj"),
@@ -2323,9 +2331,11 @@ public:
         q = qkv.narrow(1, 0, heads);
         k = qkv.narrow(1, heads, layer.kv);
         v = qkv.narrow(1, heads + layer.kv, layer.kv);
-      } else if (layer.qkv_proj) {
+      } else if (layer.qkv_proj || layer.qkv.defined()) {
         const auto packed_heads = heads + (layer.k_equals_v ? 1 : 2) * layer.kv;
-        auto qkv = layer.qkv_proj->forward(normalized, {}).view({tokens, packed_heads, layer.dim});
+        auto packed = layer.qkv_proj ? layer.qkv_proj->forward(normalized, {})
+                                     : prefix_linear(normalized, layer.qkv, {}, input);
+        auto qkv = packed.view({tokens, packed_heads, layer.dim});
         q = qkv.narrow(1, 0, heads);
         k = qkv.narrow(1, heads, layer.kv);
         // Tied K/V branches consume the raw K projection before either transform.

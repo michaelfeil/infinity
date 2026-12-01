@@ -346,6 +346,8 @@ fn resolve_dynamic_quantization_scope(
         dynamic_quantization,
         DynamicQuantization::Fp8 | DynamicQuantization::Mxfp8
     );
+    let gemma4_nvfp4_attention = matches!(family, "gemma4" | "gemma4_text")
+        && dynamic_quantization == DynamicQuantization::Nvfp4;
     let scope = match requested {
         DynamicQuantizationScope::Auto if dynamic_quantization.is_enabled() && dense_decoder => {
             DynamicQuantizationScope::All
@@ -358,9 +360,13 @@ fn resolve_dynamic_quantization_scope(
             "All-linear dynamic quantization requires a format other than none",
         ));
     }
-    if scope == DynamicQuantizationScope::All && !dense_decoder && !gemma_attention {
+    if scope == DynamicQuantizationScope::All
+        && !dense_decoder
+        && !gemma_attention
+        && !gemma4_nvfp4_attention
+    {
         return Err(start(
-            "All-linear dynamic quantization requires a supported dense decoder or Gemma FP8/MXFP8",
+            "All-linear dynamic quantization requires a supported dense decoder, Gemma FP8/MXFP8, or Gemma 4 NVFP4",
         ));
     }
     Ok(if scope == DynamicQuantizationScope::All {
@@ -2838,7 +2844,10 @@ mod tests {
             for (dynamic_quantization, attention_supported) in [
                 (DynamicQuantization::Fp8, true),
                 (DynamicQuantization::Mxfp8, true),
-                (DynamicQuantization::Nvfp4, false),
+                (
+                    DynamicQuantization::Nvfp4,
+                    matches!(family, "gemma4" | "gemma4_text"),
+                ),
             ] {
                 assert_eq!(
                     resolve_dynamic_quantization_scope(

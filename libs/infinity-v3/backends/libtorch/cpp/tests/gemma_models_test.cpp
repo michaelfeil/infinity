@@ -1,6 +1,7 @@
 #include "prefix_cache_test.h"
 #include "helpers/fp8_linear.h"
 #include "helpers/mxfp8_linear.h"
+#include "helpers/nvfp4_linear.h"
 // Packed sequence isolation and geometry tests for native Gemma implementations.
 #include "models/gemma_models.h"
 #include "batching/radix.h"
@@ -587,11 +588,13 @@ void dynamic_fp8(const c10::Device& device, const std::string& family) {
 void dynamic_quant_all(const c10::Device& device,
                        const std::string& family,
                        const std::string& format) {
-  const bool mxfp8 = format == "mxfp8";
-  if (!(mxfp8 ? mxfp8_provider_supported(device) : fp8_device_supported(device)))
+  if ((format == "fp8" && !fp8_device_supported(device)) ||
+      (format == "mxfp8" && !mxfp8_provider_supported(device)) ||
+      (format == "nvfp4" && !nvfp4_provider_supported(device)))
     return;
   const bool compare_packing = family == "gemma4";
-  const char* pack_option = mxfp8 ? "_gemma4_packed_mxfp8_qkv" : "_gemma4_packed_fp8_qkv";
+  const auto attention_format = format == "nvfp4" ? "fp8" : format;
+  const auto pack_option = "_gemma4_packed_" + attention_format + "_qkv";
   at::manual_seed(419);
   // Realistic projection geometry: every quantized N is 128-aligned and K is 32-aligned.
   Fixture f(family, 128, 4, 2, 256, 512);
@@ -604,20 +607,22 @@ void dynamic_quant_all(const c10::Device& device,
   for (const auto& [name, value] : f.weights)
     quantized_weights[name] = value.to(device, at::kBFloat16);
   f.cfg.values["_dynamic_quantization"] = format;
-  f.cfg.values["_dynamic_quantization_scope"] = "all";
+  f.cfg.values["_dynamic_quantization_scope"] = format == "none" ? "mlp" : "all";
   if (compare_packing)
     f.cfg.values[pack_option] = "false";
   auto quantized = create_gemma(f.cfg, quantized_weights, device, at::kBFloat16);
   quantized->ready();
-  for (int64_t i = 0; i < 4; ++i) {
-    const auto p = "layers." + std::to_string(i) + ".self_attn.";
-    TORCH_CHECK(!quantized_weights.count(p + "q_proj.weight") &&
-                    !quantized_weights.count(p + "o_proj.weight"),
-                "All-linear scope retained redundant attention weights");
-    if (f.legacy || i < 2)
-      TORCH_CHECK(!quantized_weights.count(p + "k_proj.weight") &&
-                      !quantized_weights.count(p + "v_proj.weight"),
-                  "All-linear scope retained redundant KV weights");
+  if (format != "none") {
+    for (int64_t i = 0; i < 4; ++i) {
+      const auto p = "layers." + std::to_string(i) + ".self_attn.";
+      TORCH_CHECK(!quantized_weights.count(p + "q_proj.weight") &&
+                      !quantized_weights.count(p + "o_proj.weight"),
+                  "All-linear scope retained redundant attention weights");
+      if (f.legacy || i < 2)
+        TORCH_CHECK(!quantized_weights.count(p + "k_proj.weight") &&
+                        !quantized_weights.count(p + "v_proj.weight"),
+                    "All-linear scope retained redundant KV weights");
+    }
   }
   const std::vector<int32_t> offsets = {0, 5, 7};
   auto packed = input({1, 2, 3, 4, 5, 6, 7}, offsets);
@@ -710,8 +715,7 @@ void dynamic_quant_all(const c10::Device& device,
                   graphs.stats().captures == 1,
               "Gemma all-linear graph replay ignored mutated inputs or recaptured");
   check_prefix_cache(*quantized, packed, 0, .01, .02);
-  std::cout << "Gemma " << family << " all-linear " << format
-            << " graph and prefix-cache checks passed\n";
+  std::cout << "Gemma " << family << " " << format << " graph and prefix-cache checks passed\n";
 }
 #endif
 void audio_operations(const c10::Device& device) {
@@ -2211,6 +2215,8 @@ int main(int argc, char** argv) {
     for (const auto* family : {"gemma3", "gemma4"})
       for (const auto* format : {"fp8", "mxfp8"})
         dynamic_quant_all(c10::Device(argv[1]), family, format);
+    for (const auto* format : {"none", "nvfp4"})
+      dynamic_quant_all(c10::Device(argv[1]), "gemma4", format);
     feature_cache_stream_lifetime(c10::Device(argv[1]));
     publisher_bf16_score_readout(c10::Device(argv[1]));
     gemma4_moe_forward_parity(c10::Device(argv[1]));
