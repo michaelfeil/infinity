@@ -1,5 +1,6 @@
 pub(crate) mod memory;
 pub mod ner;
+mod response_compression;
 pub(crate) mod response_format;
 pub(crate) mod result_storage;
 mod result_value;

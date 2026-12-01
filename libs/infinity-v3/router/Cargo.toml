@@ -51,7 +51,7 @@ axum = { version = "0.7.4", features = ["json"], optional = true }
 axum-tracing-opentelemetry = { version = "0.18.1", optional = true }
 base64 = { version = "0.22.1", optional = true }
 rmp-serde = { version = "1.3", optional = true }
-tower-http = { version = "0.6", features = ["cors", "decompression-br", "decompression-zstd", "limit"], optional = true }
+tower-http = { version = "0.6", features = ["compression-zstd", "cors", "decompression-br", "decompression-zstd", "limit"], optional = true }
 utoipa = { version = "4.2", features = ["axum_extras"], optional = true }
 utoipa-swagger-ui = { version = "7.1", features = ["axum", "vendored"], optional = true }
 
