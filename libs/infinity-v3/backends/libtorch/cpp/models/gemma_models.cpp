@@ -1725,10 +1725,11 @@ public:
                 "Gemma attention quantization supports FP8 or MXFP8 only");
     const bool quantize_attention =
         quantization != Quantization::None && scope == QuantizationScope::All;
-    const bool pack_qkv = quantize_attention && !legacy && !embedding2 &&
-                          cfg.boolean(quantization == Quantization::Fp8 ? "_gemma4_packed_fp8_qkv"
-                                                                      : "_gemma4_packed_mxfp8_qkv",
-                                      true);
+    const bool pack_qkv =
+        quantize_attention && !legacy && !embedding2 &&
+        cfg.boolean(quantization == Quantization::Fp8 ? "_gemma4_packed_fp8_qkv"
+                                                      : "_gemma4_packed_mxfp8_qkv",
+                    true);
     if (quantization != Quantization::None) {
       TORCH_CHECK(device.is_cuda() && (dtype == at::kHalf || dtype == at::kBFloat16),
                   quantization_name(quantization),
