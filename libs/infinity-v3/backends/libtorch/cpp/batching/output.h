@@ -193,25 +193,34 @@ public:
           at::empty({capacity}, at::TensorOptions().dtype(at::kFloat).device(device));
   }
 
-  /// Copy contiguous CPU input into lease-owned pinned storage, then enqueue its device upload. The
-  /// original host tensor may be released after this call; the lease retains transfer buffers.
-  at::Tensor upload(const at::Tensor& host) {
-    TORCH_CHECK(host.device().is_cpu() && host.is_contiguous(), "Invalid staged input");
+  /// Reserve a lease-owned pinned input that the caller can populate directly.
+  at::Tensor stage_input(int64_t elements, const at::TensorOptions& options) {
     std::unique_lock lock(pool->mutex);
     if (input_cursor == slot->inputs.size())
       slot->inputs.emplace_back();
     auto& pin = slot->inputs[input_cursor++];
-    if (!pin.defined() || pin.scalar_type() != host.scalar_type() || pin.numel() < host.numel()) {
-      make_room(host.nbytes(), pin.defined() ? pin.storage().nbytes() : 0, true);
+    if (!pin.defined() || pin.dtype() != options.dtype() || pin.numel() < elements) {
+      make_room(
+          elements * options.dtype().itemsize(), pin.defined() ? pin.storage().nbytes() : 0, true);
       pin = at::Tensor();
-      pin = allocate_pinned_staging(host.numel(), host.options());
+      pin = allocate_pinned_staging(elements, options);
     }
     lock.unlock();
-    auto view = pin.narrow(0, 0, host.numel()).view(host.sizes());
-    std::memcpy(view.data_ptr(), host.data_ptr(), host.nbytes());
-    auto result = view.to(device, /*non_blocking=*/true);
+    return pin.narrow(0, 0, elements);
+  }
+
+  /// Upload from this lease's pinned staging, which stays live until completion.
+  at::Tensor upload_staged(const at::Tensor& host) {
+    auto result = host.to(device, /*non_blocking=*/true);
     slot->gpu.push_back(result);
     return result;
+  }
+
+  at::Tensor upload(const at::Tensor& host) {
+    TORCH_CHECK(host.device().is_cpu() && host.is_contiguous(), "Invalid staged input");
+    auto view = stage_input(host.numel(), host.options()).view(host.sizes());
+    std::memcpy(view.data_ptr(), host.data_ptr(), host.nbytes());
+    return upload_staged(view);
   }
 
   /// Append flattened values at a float-element offset, converting through the F32 device buffer.

@@ -83,27 +83,30 @@ void native_allocator_error_test(const at::Device& device, int pressure = 0) {
   TORCH_CHECK(infinity_torch_ready(engine.get()) == 0, infinity_torch_error());
   int64_t ids[] = {3, 4, 5, 6}, types[4]{}, positions[] = {0, 1, 2, 3}, row = 0;
   int32_t offsets[] = {0, 4};
-  auto valid = [&] {
+  auto run = [&](auto submit,
+                 const auto* token_ids,
+                 const auto* token_types,
+                 const auto* token_positions) {
     std::unique_ptr<void, decltype(&infinity_torch_output_destroy)> output(
-        infinity_torch_forward_submit(engine.get(),
-                                      ids,
-                                      types,
-                                      positions,
-                                      offsets,
-                                      1,
-                                      4,
-                                      0,
-                                      &row,
-                                      1,
-                                      nullptr,
-                                      0,
-                                      16,
-                                      nullptr,
-                                      nullptr,
-                                      0,
-                                      nullptr,
-                                      0,
-                                      nullptr),
+        submit(engine.get(),
+               token_ids,
+               token_types,
+               token_positions,
+               offsets,
+               1,
+               4,
+               0,
+               &row,
+               1,
+               nullptr,
+               0,
+               16,
+               nullptr,
+               nullptr,
+               0,
+               nullptr,
+               0,
+               nullptr),
         infinity_torch_output_destroy);
     TORCH_CHECK(output, infinity_torch_error());
     const auto* values = infinity_torch_output_wait(output.get());
@@ -112,8 +115,16 @@ void native_allocator_error_test(const at::Device& device, int pressure = 0) {
       TORCH_CHECK(std::isfinite(values[i]), "Allocator failure corrupted valid response");
     TORCH_CHECK(infinity_torch_last_error_kind() == 0,
                 "Valid result retained allocator error kind");
+    std::array<float, 16> result;
+    std::copy_n(values, result.size(), result.begin());
+    return result;
   };
-  valid();
+  const uint32_t narrow_ids[] = {3, 4, 5, 6}, narrow_types[4]{}, narrow_positions[] = {0, 1, 2, 3};
+  auto valid = [&] {
+    return run(infinity_torch_forward_submit_u32, narrow_ids, narrow_types, narrow_positions);
+  };
+  TORCH_CHECK(valid() == run(infinity_torch_forward_submit, ids, types, positions),
+              "Packed U32 token staging changed deferred inference output");
   if (pressure == 2) {
     std::unique_ptr<void, decltype(&infinity_torch_output_destroy)> held(
         infinity_torch_forward_submit(engine.get(),

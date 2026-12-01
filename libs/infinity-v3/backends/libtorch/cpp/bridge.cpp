@@ -47,6 +47,7 @@
 #include <ATen/ops/_cudnn_attention_forward.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
+#include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include "helpers/vendor_error.h"
@@ -464,9 +465,9 @@ bool share_image_uploads(const Engine& model) {
 }
 
 size_t validate_request_input(Engine& model,
-                              const int64_t* ids,
-                              const int64_t* types,
-                              const int64_t* positions,
+                              const void* ids,
+                              const void* types,
+                              const void* positions,
                               const int32_t* cumulative,
                               int64_t batch,
                               int64_t max_sequence,
@@ -506,9 +507,9 @@ size_t validate_request_input(Engine& model,
 }
 
 void validate_forward_descriptors(Engine& model,
-                                  const int64_t* ids,
-                                  const int64_t* types,
-                                  const int64_t* positions,
+                                  const void* ids,
+                                  const void* types,
+                                  const void* positions,
                                   const int32_t* cumulative,
                                   int64_t batch,
                                   int64_t max_sequence,
@@ -580,12 +581,12 @@ struct SynchronousStreamGuard {
   }
 };
 
-/// Validate host descriptors and construct packed token/media tensors for one submission. Host
-/// identity/offset views remain borrowed; deferred token uploads use completion-owned pins.
+/// Validate host descriptors and construct packed token/media tensors for one submission.
+/// Deferred token uploads use completion-owned pins.
 infinity::PackedInput packed_input(Engine& model,
-                                   const int64_t* ids,
-                                   const int64_t* types,
-                                   const int64_t* positions,
+                                   const void* ids,
+                                   const void* types,
+                                   const void* positions,
                                    const int32_t* cumulative,
                                    int64_t batch,
                                    int64_t max_sequence,
@@ -594,7 +595,8 @@ infinity::PackedInput packed_input(Engine& model,
                                    size_t image_count,
                                    const InfinityTorchAudio* audios,
                                    size_t audio_count,
-                                   infinity::OutputLease* completion = nullptr) {
+                                   infinity::OutputLease* completion = nullptr,
+                                   bool narrow_tokens = false) {
   const auto family = model.options.string("model_type");
   const bool gemma_image =
       family == "gemma4" || family == "gemma4_text" || family == "embedding_gemma2";
@@ -618,17 +620,33 @@ infinity::PackedInput packed_input(Engine& model,
   auto upload = [&](const at::Tensor& host) {
     return completion ? completion->upload(host) : host.to(model.device);
   };
-  auto input = [&](const int64_t* data) {
-    TORCH_CHECK(data, "Missing native token buffer");
-    return upload(at::from_blob(const_cast<int64_t*>(data), {tokens}, options));
+  TORCH_INTERNAL_ASSERT(!narrow_tokens || completion);
+  auto host_input = [&](const void* data) {
+    if (!narrow_tokens)
+      return at::from_blob(const_cast<void*>(data), {tokens}, options);
+    // Rust's packed IDs are still U32. Widen once into the final pinned buffer.
+    auto host = completion->stage_input(tokens, options);
+    std::copy_n(static_cast<const uint32_t*>(data), tokens, host.data_ptr<int64_t>());
+    return host;
+  };
+  auto token_upload = [&](const at::Tensor& host) {
+    return narrow_tokens ? completion->upload_staged(host) : upload(host);
   };
   auto cu =
       upload(at::from_blob(const_cast<int32_t*>(cumulative), {batch + 1}, options.dtype(at::kInt)));
-  infinity::PackedInput packed{
-      input(ids), input(types), input(positions), cu, cumulative, batch, max_sequence};
-  packed.host_ids = at::from_blob(const_cast<int64_t*>(ids), {tokens}, options);
-  packed.host_types = at::from_blob(const_cast<int64_t*>(types), {tokens}, options);
-  packed.host_positions = at::from_blob(const_cast<int64_t*>(positions), {tokens}, options);
+  auto host_ids = host_input(ids);
+  auto host_types = host_input(types);
+  auto host_positions = host_input(positions);
+  infinity::PackedInput packed{token_upload(host_ids),
+                               token_upload(host_types),
+                               token_upload(host_positions),
+                               cu,
+                               cumulative,
+                               batch,
+                               max_sequence};
+  packed.host_ids = std::move(host_ids);
+  packed.host_types = std::move(host_types);
+  packed.host_positions = std::move(host_positions);
   TORCH_CHECK(!image_count || model.model->supports_images(),
               "This native model does not yet support images");
   TORCH_CHECK(!audio_count || model.model->supports_audio(),
@@ -674,9 +692,6 @@ infinity::PackedInput packed_input(Engine& model,
 /// Validate compact maps and causal/media equivalence before attaching uploaded radix metadata.
 void attach_radix(Engine& model,
                   infinity::PackedInput& packed,
-                  const int64_t* ids,
-                  const int64_t* types,
-                  const int64_t* positions,
                   const int32_t* cumulative,
                   int64_t batch,
                   int64_t max_sequence,
@@ -697,10 +712,11 @@ void attach_radix(Engine& model,
     auto host = [&](const int64_t* data, int64_t rows) {
       return at::from_blob(const_cast<int64_t*>(data), {rows}, options);
     };
+    const auto* ids = packed.host_ids.const_data_ptr<int64_t>();
     infinity::PackedInput metadata{
-        host(ids, total),
-        host(types, total),
-        host(positions, total),
+        packed.host_ids,
+        packed.host_types,
+        packed.host_positions,
         at::from_blob(const_cast<int32_t*>(cumulative), {batch + 1}, options.dtype(at::kInt)),
         cumulative,
         batch,
@@ -1218,9 +1234,6 @@ int32_t infinity_torch_decide_radix(void* handle,
                                audio_count);
     attach_radix(engine,
                  packed,
-                 ids,
-                 types,
-                 positions,
                  cumulative,
                  batch,
                  max_sequence,
@@ -1307,9 +1320,9 @@ int32_t infinity_torch_decide_radix(void* handle,
 }
 
 static int32_t forward_radix(void* handle,
-                             const int64_t* ids,
-                             const int64_t* types,
-                             const int64_t* positions,
+                             const void* ids,
+                             const void* types,
+                             const void* positions,
                              const int32_t* cumulative,
                              int64_t batch,
                              int64_t max_sequence,
@@ -1326,7 +1339,8 @@ static int32_t forward_radix(void* handle,
                              const InfinityTorchAudio* audios,
                              size_t audio_count,
                              const InfinityTorchRadix* radix,
-                             infinity::OutputLease* completion);
+                             infinity::OutputLease* completion,
+                             bool narrow_tokens = false);
 
 int32_t infinity_torch_forward(void* handle,
                                const int64_t* ids,
@@ -1370,9 +1384,9 @@ int32_t infinity_torch_forward(void* handle,
 }
 
 static int32_t forward_radix(void* handle,
-                             const int64_t* ids,
-                             const int64_t* types,
-                             const int64_t* positions,
+                             const void* ids,
+                             const void* types,
+                             const void* positions,
                              const int32_t* cumulative,
                              int64_t batch,
                              int64_t max_sequence,
@@ -1389,7 +1403,8 @@ static int32_t forward_radix(void* handle,
                              const InfinityTorchAudio* audios,
                              size_t audio_count,
                              const InfinityTorchRadix* radix,
-                             infinity::OutputLease* completion) {
+                             infinity::OutputLease* completion,
+                             bool narrow_tokens) {
   return checked([&] {
     EngineCall access(handle, true);
     auto& model = *static_cast<Engine*>(handle);
@@ -1429,15 +1444,13 @@ static int32_t forward_radix(void* handle,
                                image_count,
                                audios,
                                audio_count,
-                               completion);
+                               completion,
+                               narrow_tokens);
     auto upload = [&](const at::Tensor& host) {
       return completion ? completion->upload(host) : host.to(model.device);
     };
     attach_radix(model,
                  packed,
-                 ids,
-                 types,
-                 positions,
                  cumulative,
                  batch,
                  max_sequence,
@@ -1609,25 +1622,26 @@ int32_t infinity_torch_forward_radix(void* handle,
                        nullptr);
 }
 
-void* infinity_torch_forward_submit(void* handle,
-                                    const int64_t* ids,
-                                    const int64_t* types,
-                                    const int64_t* positions,
-                                    const int32_t* cumulative,
-                                    int64_t batch,
-                                    int64_t max_sequence,
-                                    int32_t pool,
-                                    const int64_t* pooled,
-                                    size_t pooled_count,
-                                    const int64_t* raw,
-                                    size_t raw_count,
-                                    size_t capacity,
-                                    const int64_t* media_positions,
-                                    const InfinityTorchImage* images,
-                                    size_t image_count,
-                                    const InfinityTorchAudio* audios,
-                                    size_t audio_count,
-                                    const InfinityTorchRadix* radix) {
+static void* submit_forward(void* handle,
+                            const void* ids,
+                            const void* types,
+                            const void* positions,
+                            const int32_t* cumulative,
+                            int64_t batch,
+                            int64_t max_sequence,
+                            int32_t pool,
+                            const int64_t* pooled,
+                            size_t pooled_count,
+                            const int64_t* raw,
+                            size_t raw_count,
+                            size_t capacity,
+                            const int64_t* media_positions,
+                            const InfinityTorchImage* images,
+                            size_t image_count,
+                            const InfinityTorchAudio* audios,
+                            size_t audio_count,
+                            const InfinityTorchRadix* radix,
+                            bool narrow_tokens) {
   std::unique_ptr<infinity::OutputLease> lease;
   const auto status = checked([&] {
     std::shared_ptr<infinity::OutputPool> output_pool;
@@ -1683,10 +1697,93 @@ void* infinity_torch_forward_submit(void* handle,
                       audios,
                       audio_count,
                       radix,
-                      lease.get()) != 0)
+                      lease.get(),
+                      narrow_tokens) != 0)
       throw infinity::NativeCallError(error_kind);
   });
   return status == 0 ? lease.release() : nullptr;
+}
+
+void* infinity_torch_forward_submit(void* handle,
+                                    const int64_t* ids,
+                                    const int64_t* types,
+                                    const int64_t* positions,
+                                    const int32_t* cumulative,
+                                    int64_t batch,
+                                    int64_t max_sequence,
+                                    int32_t pool,
+                                    const int64_t* pooled,
+                                    size_t pooled_count,
+                                    const int64_t* raw,
+                                    size_t raw_count,
+                                    size_t capacity,
+                                    const int64_t* media_positions,
+                                    const InfinityTorchImage* images,
+                                    size_t image_count,
+                                    const InfinityTorchAudio* audios,
+                                    size_t audio_count,
+                                    const InfinityTorchRadix* radix) {
+  return submit_forward(handle,
+                        ids,
+                        types,
+                        positions,
+                        cumulative,
+                        batch,
+                        max_sequence,
+                        pool,
+                        pooled,
+                        pooled_count,
+                        raw,
+                        raw_count,
+                        capacity,
+                        media_positions,
+                        images,
+                        image_count,
+                        audios,
+                        audio_count,
+                        radix,
+                        false);
+}
+
+void* infinity_torch_forward_submit_u32(void* handle,
+                                        const uint32_t* ids,
+                                        const uint32_t* types,
+                                        const uint32_t* positions,
+                                        const int32_t* cumulative,
+                                        int64_t batch,
+                                        int64_t max_sequence,
+                                        int32_t pool,
+                                        const int64_t* pooled,
+                                        size_t pooled_count,
+                                        const int64_t* raw,
+                                        size_t raw_count,
+                                        size_t capacity,
+                                        const int64_t* media_positions,
+                                        const InfinityTorchImage* images,
+                                        size_t image_count,
+                                        const InfinityTorchAudio* audios,
+                                        size_t audio_count,
+                                        const InfinityTorchRadix* radix) {
+  return submit_forward(handle,
+                        ids,
+                        types,
+                        positions,
+                        cumulative,
+                        batch,
+                        max_sequence,
+                        pool,
+                        pooled,
+                        pooled_count,
+                        raw,
+                        raw_count,
+                        capacity,
+                        media_positions,
+                        images,
+                        image_count,
+                        audios,
+                        audio_count,
+                        radix,
+                        true);
 }
 
 const float* infinity_torch_output_wait(void* handle) {
