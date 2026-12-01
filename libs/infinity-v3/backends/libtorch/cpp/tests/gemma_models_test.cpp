@@ -590,6 +590,8 @@ void dynamic_quant_all(const c10::Device& device,
   const bool mxfp8 = format == "mxfp8";
   if (!(mxfp8 ? mxfp8_provider_supported(device) : fp8_device_supported(device)))
     return;
+  const bool compare_packing = family == "gemma4";
+  const char* pack_option = mxfp8 ? "_gemma4_packed_mxfp8_qkv" : "_gemma4_packed_fp8_qkv";
   at::manual_seed(419);
   // Realistic projection geometry: every quantized N is 128-aligned and K is 32-aligned.
   Fixture f(family, 128, 4, 2, 256, 512);
@@ -603,8 +605,8 @@ void dynamic_quant_all(const c10::Device& device,
     quantized_weights[name] = value.to(device, at::kBFloat16);
   f.cfg.values["_dynamic_quantization"] = format;
   f.cfg.values["_dynamic_quantization_scope"] = "all";
-  if (family == "gemma4" && mxfp8)
-    f.cfg.values["_gemma4_packed_mxfp8_qkv"] = "false";
+  if (compare_packing)
+    f.cfg.values[pack_option] = "false";
   auto quantized = create_gemma(f.cfg, quantized_weights, device, at::kBFloat16);
   quantized->ready();
   for (int64_t i = 0; i < 4; ++i) {
@@ -624,17 +626,19 @@ void dynamic_quant_all(const c10::Device& device,
   packed.positions = packed.positions.to(device);
   packed.cumulative = packed.cumulative.to(device);
   auto actual = quantized->forward(packed).to(at::kFloat);
-  if (family == "gemma4" && mxfp8) {
+  if (compare_packing) {
     for (const auto& [name, value] : f.weights)
       packed_qkv_weights[name] = value.to(device, at::kBFloat16);
     auto packed_cfg = f.cfg;
-    packed_cfg.values.erase("_gemma4_packed_mxfp8_qkv");
+    packed_cfg.values.erase(pack_option);
     auto prototype = create_gemma(packed_cfg, packed_qkv_weights, device, at::kBFloat16);
     prototype->ready();
     const auto packed_output = prototype->forward(packed).to(at::kFloat);
     TORCH_CHECK(at::allclose(actual, packed_output, .01, .01),
-                "Packed Gemma 4 MXFP8 projections changed model outputs");
-    std::cout << "Gemma 4 MXFP8 packed QKV/QK model parity max abs="
+                "Packed Gemma 4 ",
+                format,
+                " projections changed model outputs");
+    std::cout << "Gemma 4 " << format << " packed QKV/QK model parity max abs="
               << (actual - packed_output).abs().max().item<float>() << "\n";
 
     Weights block_weights, packed_block_weights;
@@ -643,7 +647,7 @@ void dynamic_quant_all(const c10::Device& device,
       block_weights[name] = weight;
       packed_block_weights[name] = weight;
     }
-    // Keep a biased layer on the shared-quantization fallback.
+    // Keep a biased layer on the separate projection path.
     const auto q_bias =
         at::full({256}, .125, at::TensorOptions().device(device).dtype(at::kBFloat16));
     block_weights["layers.0.self_attn.q_proj.bias"] = q_bias;
@@ -652,7 +656,7 @@ void dynamic_quant_all(const c10::Device& device,
     block_cfg.values["_decision_attention_mode"] = "block_bidirectional";
     auto block = create_gemma(block_cfg, block_weights, device, at::kBFloat16);
     block->ready();
-    block_cfg.values.erase("_gemma4_packed_mxfp8_qkv");
+    block_cfg.values.erase(pack_option);
     auto packed_block = create_gemma(block_cfg, packed_block_weights, device, at::kBFloat16);
     packed_block->ready();
     const std::vector<int32_t> block_offsets{0, 4, 8, 11, 14};
@@ -666,15 +670,21 @@ void dynamic_quant_all(const c10::Device& device,
     const auto separate_blocks = block->forward_pooled(blocks, true);
     const auto packed_blocks = packed_block->forward_pooled(blocks, true);
     TORCH_CHECK(at::allclose(separate_blocks, packed_blocks, .01, .01),
-                "Packed Gemma 4 MXFP8 projections changed multi-prefix outputs");
+                "Packed Gemma 4 ",
+                format,
+                " projections changed multi-prefix outputs");
     CudaGraphCache block_graphs(1, 4096, 1);
     for (int i = 0; i < 2; ++i)
       TORCH_CHECK(
           at::allclose(packed_blocks, block_graphs.forward(*packed_block, blocks, 3), .01, .01),
-          "Packed Gemma 4 MXFP8 multi-prefix graph replay changed outputs");
+          "Packed Gemma 4 ",
+          format,
+          " multi-prefix graph replay changed outputs");
     TORCH_CHECK(block_graphs.stats().captures == 1,
-                "Packed Gemma 4 MXFP8 multi-prefix graph did not capture");
-    std::cout << "Gemma 4 MXFP8 packed multi-prefix parity max abs="
+                "Packed Gemma 4 ",
+                format,
+                " multi-prefix graph did not capture");
+    std::cout << "Gemma 4 " << format << " packed multi-prefix parity max abs="
               << (separate_blocks - packed_blocks).abs().max().item<float>() << "\n";
     quantized = std::move(prototype);
     actual = packed_output;
