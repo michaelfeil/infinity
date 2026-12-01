@@ -1158,6 +1158,9 @@ source revision. Use the running server's schema when integrating a deployed ver
 See <a href="../docs/supported-models/">supported models and configuration</a>,
 <a href="../docs/cli/#structured-decision-inputs">decision inputs</a> and
 <a href="../docs/embedding-tensors/">embedding response formats</a>.</p>
+<p>HTTP responses of at least 48 KiB use zstd level 1 when the client advertises
+<code>Accept-Encoding: zstd</code>. Set <code>INFINITY_DISABLE_RESPONSE_COMPRESSION=1</code> before
+starting the server to opt out. Responses with an unknown size stream as-is.</p>
 
 
 
