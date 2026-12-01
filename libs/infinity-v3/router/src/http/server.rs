@@ -2650,7 +2650,7 @@ fn build_router(
         routes = routes.layer(axum::middleware::from_fn(auth));
     }
 
-    Ok(Router::new()
+    let app = Router::new()
         .merge(SwaggerUi::new("/docs").url("/api-doc/openapi.json", doc))
         .merge(routes)
         .merge(public_routes)
@@ -2661,7 +2661,8 @@ fn build_router(
             logging::http::trace_context_middleware,
         ))
         .layer(DefaultBodyLimit::max(payload_limit))
-        .layer(axum::middleware::from_fn(super::response_format::negotiate))
+        .layer(axum::middleware::from_fn(super::response_format::negotiate));
+    Ok(super::response_compression::apply(app)
         .layer(axum::middleware::from_fn_with_state(
             admission,
             super::memory::response_budget,
