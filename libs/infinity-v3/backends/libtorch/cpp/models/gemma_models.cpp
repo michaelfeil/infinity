@@ -2690,10 +2690,11 @@ public:
         pooled_rows_selected = true;
       }
       const auto& row_input = compact_readout ? pooled_input : input;
-      output = layer.o_proj ? attention_projection(output, p + "self_attn.o_proj", *layer.o_proj)
-                            : (radix_enabled(row_input)
-                                   ? linear_radix_projection(output, p + "self_attn.o_proj", row_input)
-                                   : prefix_projection(output, p + "self_attn.o_proj", row_input));
+      output = layer.o_proj
+                   ? attention_projection(output, p + "self_attn.o_proj", *layer.o_proj)
+                   : (radix_enabled(row_input)
+                          ? linear_radix_projection(output, p + "self_attn.o_proj", row_input)
+                          : prefix_projection(output, p + "self_attn.o_proj", row_input));
       bool fused_residual_prenorm = false;
 #ifdef INFINITY_TORCH_CUDA_KERNELS
       if (fused_legacy_residual) {
