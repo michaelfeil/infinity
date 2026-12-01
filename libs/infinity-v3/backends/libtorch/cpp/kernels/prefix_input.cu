@@ -12,16 +12,11 @@ namespace infinity {
 namespace {
 constexpr int batch_limit = 64, threads = 256;
 
-/// Source and destination row span for one sequence suffix copy.
-struct Slice {
-  int64_t input = 0, output = 0, count = 0;
-};
-
 /// Batched ID/position/type pointers and validated sequence-copy spans.
 struct InputCopies {
   const int64_t* source[3]{};
   int64_t* target[3]{};
-  Slice rows[batch_limit]{};
+  TokenCopySpan rows[batch_limit]{};
 };
 
 static_assert(sizeof(InputCopies) <= 4096);
@@ -34,6 +29,22 @@ __global__ void gather_prefix_inputs(InputCopies copies) {
     copies.target[field][row.output + index] = copies.source[field][row.input + index];
   }
 }
+
+template <typename SpanAt>
+void gather_input_spans(InputCopies copies, size_t total, cudaStream_t stream, SpanAt span_at) {
+  for (size_t first = 0; first < total; first += batch_limit) {
+    const auto count = std::min<size_t>(batch_limit, total - first);
+    int64_t maximum = 0;
+    for (size_t row = 0; row < count; ++row) {
+      copies.rows[row] = span_at(first + row);
+      maximum = std::max(maximum, copies.rows[row].count);
+    }
+    const auto blocks = std::min<int64_t>((3 * maximum + threads - 1) / threads, 65535);
+    gather_prefix_inputs<<<dim3(count, blocks), threads, 0, stream>>>(copies);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+}
+
 }
 
 bool prefix_inputs_supported(const at::Tensor& ids,
@@ -79,20 +90,40 @@ PrefixInputs pack_prefix_inputs(const at::Tensor& ids,
   copies.target[1] = result.positions.mutable_data_ptr<int64_t>();
   copies.target[2] = result.types.mutable_data_ptr<int64_t>();
   const auto stream = at::cuda::getCurrentCUDAStream(ids.get_device());
-  for (size_t first = 0; first < hits.size(); first += batch_limit) {
-    const auto count = std::min<size_t>(batch_limit, hits.size() - first);
-    int64_t maximum = 0;
-    for (size_t row = 0; row < count; ++row) {
-      const auto input_row = first + row;
-      copies.rows[row] = {int64_t(full[input_row]) + hits[input_row],
-                          suffix[input_row],
-                          int64_t(suffix[input_row + 1]) - suffix[input_row]};
-      maximum = std::max(maximum, copies.rows[row].count);
-    }
-    const auto blocks = std::min<int64_t>((3 * maximum + threads - 1) / threads, 65535);
-    gather_prefix_inputs<<<dim3(count, blocks), threads, 0, stream>>>(copies);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-  }
+  gather_input_spans(copies, hits.size(), stream, [&](size_t row) {
+    return TokenCopySpan{
+        int64_t(full[row]) + hits[row], suffix[row], int64_t(suffix[row + 1]) - suffix[row]};
+  });
   return result;
 }
+
+PrefixInputs expand_block_inputs(const at::Tensor& compact,
+                                 int64_t tokens,
+                                 std::span<const TokenCopySpan> spans) {
+  TORCH_CHECK(compact.is_cuda() && compact.scalar_type() == at::kLong && compact.dim() == 2 &&
+                  compact.size(0) == 3 && compact.is_contiguous() && !spans.empty(),
+              "Invalid compact block token upload");
+  const auto width = compact.size(1);
+  int64_t written = 0;
+  for (const auto& span : spans) {
+    TORCH_CHECK(span.count > 0 && span.output == written && span.count <= tokens - written &&
+                    span.input >= 0 && span.count <= width - span.input,
+                "Invalid block token expansion span");
+    written += span.count;
+  }
+  TORCH_CHECK(written == tokens, "Incomplete block token expansion");
+  c10::cuda::CUDAGuard guard(compact.device());
+  auto owned = at::empty({3, tokens}, compact.options());
+  InputCopies copies;
+  for (int32_t field = 0; field < 3; ++field) {
+    copies.source[field] = compact.const_data_ptr<int64_t>() + field * width;
+    copies.target[field] = owned.mutable_data_ptr<int64_t>() + field * tokens;
+  }
+  gather_input_spans(copies,
+                     spans.size(),
+                     at::cuda::getCurrentCUDAStream(compact.get_device()),
+                     [&](size_t row) { return spans[row]; });
+  return {owned.select(0, 0), owned.select(0, 1), owned.select(0, 2)};
+}
+
 }

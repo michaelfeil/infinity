@@ -9,6 +9,9 @@
 #include "helpers/fp8_linear.h"
 #include "batching/radix.h"
 #include "batching/block_prefix.h"
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+#include "kernels/prefix_input.h"
+#endif
 #include "batching/output.h"
 #include "helpers/workspace_admission.h"
 #include "models/model.h"
@@ -582,6 +585,45 @@ struct SynchronousStreamGuard {
   }
 };
 
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+/// Upload unique text prefixes and all suffixes, then rebuild the logical tensors on device.
+infinity::PrefixInputs upload_block_tokens(const at::Tensor& ids,
+                                           const at::Tensor& positions,
+                                           const at::Tensor& types,
+                                           const at::Device& device,
+                                           const int32_t* offsets,
+                                           std::span<const int64_t> lengths,
+                                           std::span<const int64_t> sources,
+                                           int64_t saved) {
+  const auto tokens = ids.numel();
+  const auto width = tokens - saved;
+  auto compact = at::empty({3, width}, ids.options());
+  const std::array<const at::Tensor*, 3> fields{&ids, &positions, &types};
+  std::vector<int64_t> prefixes(sources.size());
+  std::vector<infinity::TokenCopySpan> spans;
+  spans.reserve(2 * sources.size());
+  int64_t cursor = 0;
+  for (size_t row = 0; row < sources.size(); ++row) {
+    const auto start = int64_t(offsets[row]), count = int64_t(offsets[row + 1]) - start;
+    const bool shared = sources[row] != int64_t(row);
+    const auto skip = shared ? lengths[row] : 0;
+    if (shared)
+      spans.push_back({prefixes[sources[row]], start, skip});
+    else
+      prefixes[row] = cursor;
+    if (count > skip) {
+      spans.push_back({cursor, start + skip, count - skip});
+      for (size_t field = 0; field < fields.size(); ++field)
+        std::copy_n(fields[field]->const_data_ptr<int64_t>() + start + skip,
+                    count - skip,
+                    compact.mutable_data_ptr<int64_t>() + field * width + cursor);
+      cursor += count - skip;
+    }
+  }
+  return infinity::expand_block_inputs(compact.to(device), tokens, spans);
+}
+#endif
+
 /// Validate host descriptors and construct packed token/media tensors for one submission.
 /// Deferred token uploads use completion-owned pins.
 infinity::PackedInput packed_input(Engine& model,
@@ -594,7 +636,10 @@ infinity::PackedInput packed_input(Engine& model,
                                    size_t image_count,
                                    const InfinityTorchAudio* audios,
                                    size_t audio_count,
-                                   infinity::OutputLease* completion = nullptr) {
+                                   infinity::OutputLease* completion = nullptr,
+                                   std::span<const int64_t> block_lengths = {},
+                                   std::span<const int64_t> block_sources = {},
+                                   size_t block_scratch_limit = 0) {
   const auto family = model.options.string("model_type");
   const bool gemma_image =
       family == "gemma4" || family == "gemma4_text" || family == "embedding_gemma2";
@@ -631,13 +676,43 @@ infinity::PackedInput packed_input(Engine& model,
   auto cu =
       upload(at::from_blob(const_cast<int32_t*>(cumulative), {batch + 1}, options.dtype(at::kInt)));
   at::Tensor host_ids, host_types, host_positions;
-  infinity::PackedInput packed{input(inputs.ids, host_ids),
-                               input(inputs.types, host_types),
-                               input(inputs.positions, host_positions),
-                               cu,
-                               cumulative,
-                               batch,
-                               max_sequence};
+  at::Tensor ids, positions, types;
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+  if (!block_sources.empty() && model.device.is_cuda() && !image_count && !media_positions) {
+    int64_t saved = 0;
+    for (size_t row = 0; row < block_sources.size(); ++row)
+      if (block_sources[row] != int64_t(row))
+        saved += block_lengths[row];
+    // Compaction adds a host copy and a GPU launch. Leave small transfers on the direct path.
+    const auto extra_bytes =
+        size_t(tokens - saved) * 6 * sizeof(int64_t) +
+        block_sources.size() * (sizeof(int64_t) + 2 * sizeof(infinity::TokenCopySpan));
+    if (saved >= 4096 && saved >= tokens / 2 && extra_bytes <= block_scratch_limit) {
+      TORCH_INTERNAL_ASSERT(!completion && !inputs.narrow);
+      host_ids = at::from_blob(const_cast<void*>(inputs.ids), {tokens}, options);
+      host_positions = at::from_blob(const_cast<void*>(inputs.positions), {tokens}, options);
+      host_types = at::from_blob(const_cast<void*>(inputs.types), {tokens}, options);
+      auto expanded = upload_block_tokens(host_ids,
+                                          host_positions,
+                                          host_types,
+                                          model.device,
+                                          cumulative,
+                                          block_lengths,
+                                          block_sources,
+                                          saved);
+      ids = std::move(expanded.ids);
+      positions = std::move(expanded.positions);
+      types = std::move(expanded.types);
+    }
+  }
+#endif
+  if (!ids.defined()) {
+    ids = input(inputs.ids, host_ids);
+    types = input(inputs.types, host_types);
+    positions = input(inputs.positions, host_positions);
+  }
+  infinity::PackedInput packed{
+      std::move(ids), std::move(types), std::move(positions), cu, cumulative, batch, max_sequence};
   packed.host_ids = std::move(host_ids);
   packed.host_types = std::move(host_types);
   packed.host_positions = std::move(host_positions);
@@ -1200,8 +1275,9 @@ int32_t infinity_torch_decide_radix(void* handle,
     TORCH_CHECK(!blocks || !image_count || media_positions,
                 "OneJev block images require mRoPE coordinates");
     TORCH_CHECK(engine.decision && batch > 0, "Model was not loaded for typed decisions");
-    infinity::validate_decision_metadata_budget(
-        requests, batch, input_upload_limit(engine), input_bytes);
+    const auto upload_limit = input_upload_limit(engine);
+    const auto decision_bytes =
+        infinity::validate_decision_metadata_budget(requests, batch, upload_limit, input_bytes);
     auto converted = decision_requests(requests, batch);
     size_t expected = 0;
     for (const auto& request : converted) {
@@ -1211,28 +1287,10 @@ int32_t infinity_torch_decide_radix(void* handle,
       expected += count;
     }
     TORCH_CHECK((logits || !expected) && actions, "Missing decision output buffer");
-    SynchronousStreamGuard stream_guard(engine);
-    auto packed = packed_input(engine,
-                               {ids, types, positions},
-                               cumulative,
-                               batch,
-                               max_sequence,
-                               media_positions,
-                               images,
-                               image_count,
-                               audios,
-                               audio_count);
-    attach_radix(engine,
-                 packed,
-                 cumulative,
-                 batch,
-                 max_sequence,
-                 media_positions,
-                 images,
-                 image_count,
-                 audio_count,
-                 radix);
+    std::vector<int64_t> block_lengths, block_sources;
     if (blocks) {
+      block_lengths.reserve(batch);
+      block_sources.reserve(batch);
       TORCH_CHECK(!audio_count && !radix,
                   "OneJev block attention does not support audio or radix folding");
       for (int64_t row = 0; row < batch; ++row) {
@@ -1243,7 +1301,7 @@ int32_t infinity_torch_decide_radix(void* handle,
                     "OneJev block attention requires an explicit valid prefix boundary");
         int64_t source = row;
         for (int64_t prev = 0; prev < row; ++prev)
-          if (packed.block_prefix_lengths[prev] == boundary &&
+          if (block_sources[prev] == prev && block_lengths[prev] == boundary &&
               infinity::same_block_prefix(row,
                                           prev,
                                           boundary,
@@ -1255,16 +1313,43 @@ int32_t infinity_torch_decide_radix(void* handle,
                                           cumulative,
                                           images,
                                           image_count)) {
-            source = packed.block_prefix_sources[prev];
+            source = block_sources[prev];
             break;
           }
-        packed.block_prefix_lengths.push_back(boundary);
-        packed.block_prefix_sources.push_back(source);
+        block_lengths.push_back(boundary);
+        block_sources.push_back(source);
       }
     } else
       for (int64_t row = 0; row < batch; ++row)
         TORCH_CHECK(requests[row].kind != 4,
                     "Block decision metadata requires a block-attention checkpoint");
+    SynchronousStreamGuard stream_guard(engine);
+    auto packed = packed_input(engine,
+                               {ids, types, positions},
+                               cumulative,
+                               batch,
+                               max_sequence,
+                               media_positions,
+                               images,
+                               image_count,
+                               audios,
+                               audio_count,
+                               nullptr,
+                               block_lengths,
+                               block_sources,
+                               upload_limit - decision_bytes);
+    attach_radix(engine,
+                 packed,
+                 cumulative,
+                 batch,
+                 max_sequence,
+                 media_positions,
+                 images,
+                 image_count,
+                 audio_count,
+                 radix);
+    packed.block_prefix_lengths = std::move(block_lengths);
+    packed.block_prefix_sources = std::move(block_sources);
     const bool cached = !blocks && !engine.prefix_probe.load(std::memory_order_relaxed) &&
                         engine.prefix && engine.model->supports_prefix_cache(0) &&
                         std::none_of(converted.begin(), converted.end(), [](const auto& request) {
