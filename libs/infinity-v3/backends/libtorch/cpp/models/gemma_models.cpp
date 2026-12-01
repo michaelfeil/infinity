@@ -971,7 +971,8 @@ class Gemma final : public Model {
                                   const at::Tensor& k,
                                   const at::Tensor& v,
                                   const PackedInput& input,
-                                  double scale) const {
+                                  double scale,
+                                  bool compact = false) const {
     TORCH_CHECK(input.block_layout, "Missing Gemma block layout");
     const auto& layout = *input.block_layout;
     if (!device.is_cuda()) {
@@ -1008,7 +1009,10 @@ class Gemma final : public Model {
     TORCH_CHECK(!shared ||
                     (layout.unique_prefix_cumulative.defined() && layout.prefix_unfold.defined()),
                 "Missing unique Gemma block prefix gathers");
-    const auto& prefix_rows = shared ? layout.unique_prefix_rows : layout.prefix_rows;
+    const auto& representative_rows = shared ? layout.unique_prefix_rows : layout.prefix_rows;
+    const auto& prefix_rows = compact ? layout.compact_prefix_rows : representative_rows;
+    const auto& suffix_rows = compact ? layout.compact_suffix_rows : layout.suffix_rows;
+    const auto& suffix_kv_rows = compact ? layout.compact_suffix_kv_rows : layout.suffix_kv_rows;
     const auto& cumulative = shared ? layout.unique_prefix_cumulative : layout.prefix_cumulative;
     auto prefix = packed_cuda_attention(q.index_select(0, prefix_rows),
                                         k.index_select(0, prefix_rows),
@@ -1022,12 +1026,13 @@ class Gemma final : public Model {
                                         -1,
                                         -1,
                                         true);
-    output.index_copy_(
-        0, layout.prefix_rows, shared ? prefix.index_select(0, layout.prefix_unfold) : prefix);
-    if (layout.suffix_rows.numel() > 0) {
-      auto suffix = packed_cuda_attention(q.index_select(0, layout.suffix_rows),
-                                          k.index_select(0, layout.suffix_kv_rows),
-                                          v.index_select(0, layout.suffix_kv_rows),
+    output.index_copy_(0,
+                       compact ? prefix_rows : layout.prefix_rows,
+                       shared && !compact ? prefix.index_select(0, layout.prefix_unfold) : prefix);
+    if (suffix_rows.numel() > 0) {
+      auto suffix = packed_cuda_attention(q.index_select(0, suffix_rows),
+                                          k.index_select(0, suffix_kv_rows),
+                                          v.index_select(0, suffix_kv_rows),
                                           layout.suffix_cumulative,
                                           layout.kv_cumulative,
                                           layout.max_suffix,
@@ -1037,7 +1042,7 @@ class Gemma final : public Model {
                                           -1,
                                           -1,
                                           true);
-      output.index_copy_(0, layout.suffix_rows, suffix);
+      output.index_copy_(0, suffix_rows, suffix);
     }
     return output;
   }
@@ -1441,6 +1446,18 @@ class Gemma final : public Model {
     input.compact_types = input.types.index_select(0, gather);
     input.scatter_unfold = at::tensor(scatter, index_options);
     input.fold_gather = std::move(gather);
+    if (device.is_cuda() && std::any_of(stack.begin(), stack.end(), [](const Layer& layer) {
+          return !layer.sliding;
+        })) {
+      // Keep the mask's original logical boundaries. Only the row locations
+      // change, so each prefix group still has its own noncausal attention.
+      auto remap = [&](const at::Tensor& rows) {
+        return input.scatter_unfold.index_select(0, rows);
+      };
+      layout.compact_prefix_rows = remap(layout.unique_prefix_rows);
+      layout.compact_suffix_rows = remap(layout.suffix_rows);
+      layout.compact_suffix_kv_rows = remap(layout.suffix_kv_rows);
+    }
     if (prepare_sliding) {
       compact_starts.push_back(fold.size());
       prepare_compact_sliding_window(input, compact_starts, sliding->window, layout.sliding);
@@ -2239,8 +2256,8 @@ public:
       }
     }
 
-    // Index zero holds global-attention K/V and index one holds sliding-attention K/V. Both tensors
-    // use full logical token order; producer indices identify the matching retained prefix layer.
+    // Index zero holds global-attention K/V and index one holds sliding-attention K/V. Each uses
+    // the row order of its attention path; producer indices identify the retained prefix layer.
     std::array<std::pair<at::Tensor, at::Tensor>, 2> shared;
     std::array<int64_t, 2> producers{-1, -1};
     // Request-local gathers reuse identical shared RoPE tables across layers.
@@ -2250,6 +2267,9 @@ public:
       const auto& layer = stack[i];
       const bool compact_sliding =
           internal_compaction && layer.sliding && input.block_layout->sliding.kv_rows.defined();
+      const bool compact_full = internal_compaction && !layer.sliding &&
+                                input.block_layout->compact_prefix_rows.defined();
+      const bool compact_attention = compact_sliding || compact_full;
       auto p = layer.p;
       auto normalized = norm(states, p + "input_layernorm");
 
@@ -2338,7 +2358,7 @@ public:
       if (layer.shared) {
         if (!fused_qk_rotary)
           q = rotate(q, layer, positions);
-        if (!compact_sliding)
+        if (!compact_attention)
           q = radix_unfold(q, input);
         k = shared[layer.sliding].first;
         v = shared[layer.sliding].second;
@@ -2375,7 +2395,7 @@ public:
         }
         if (!legacy && !fused_qkv_norm)
           v = norm(v, "", true);
-        if (!compact_sliding) {
+        if (!compact_attention) {
           auto full = radix_unfold_qkv(q, k, v, input);
           q = full[0];
           k = full[1];
@@ -2412,6 +2432,8 @@ public:
                                          layer.window - 1,
                                          0,
                                          true);
+      } else if (compact_full) {
+        output = block_full_attention(q, k, v, input, 1.0, true);
       } else {
         output = radix_fold(
             attention(
