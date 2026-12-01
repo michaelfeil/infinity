@@ -2220,9 +2220,11 @@ dependencies = [
 name = "infinity-v3-backend-python"
 version = "3.0.2-beta.3"
 dependencies = [
+ "bytemuck",
  "bytes",
  "iceoryx2",
  "infinity_v3-backend-core",
+ "libc",
  "numpy",
  "pyo3",
  "rmp-serde",

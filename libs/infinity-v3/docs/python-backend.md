@@ -83,10 +83,12 @@ before exec. The existing router device selection indexes the concatenated
 groups in order. The example maps global replicas 0 and 1 to child 0 and
 global replica 2 to child 1.
 
-The prototype sends bounded MessagePack frames through iceoryx2. The local
-copy and polling costs should be measured on representative deployments.
-If a child exits, its replicas leave the serving pool and the remaining
-replicas continue serving. An exited child is reaped without a restart.
+The router and worker block on iceoryx2 event notifications. Inference
+uses bounded binary frames with contiguous token and float arrays written
+directly into shared-memory loans. The receiver copies arrays into owned
+Rust buffers for the existing executor and result APIs. Startup metadata
+and typed errors use MessagePack. If a child exits, the router reaps it and
+removes its replicas from the serving pool. Surviving replicas continue serving.
 Other operating systems use the in-process Python backend.
 
 ## Plugin contract

@@ -60,9 +60,10 @@ class Executor:
             while (self.test_root / "pause-inference").exists():
                 sleep(.01)
         if route == "embed":
-            result = np.array([[float(ids[i, 0]), 1.0] for i in payload["pooled_indices"]],
-                              dtype=np.float32)
-            response.set_result(result)
+            rows = [[ids[i, 0], 1.0] for i in payload["pooled_indices"]]
+            for i in payload["raw_indices"]:
+                rows.extend([token, 1.0] for token in ids[i, :payload["lengths"][i]])
+            response.set_result(np.asarray(rows, dtype=np.float32))
         else:
             logits = np.zeros((len(ids), 2), dtype=np.float32)
             for i, row in enumerate(ids):
@@ -205,6 +206,9 @@ class ProcessRouterTests(unittest.TestCase):
             assert {device for _, device in warmed} == {0, 1}
             status, payload = _embed(port, ["world", "hello"])
             assert (status, payload) == (200, [[2.0, 1.0], [1.0, 1.0]])
+            assert _request(port, "embed_all", {"inputs": ["world hello", "hello"]}) == (
+                200, [[[2.0, 1.0], [1.0, 1.0]], [[1.0, 1.0]]],
+            )
         for pid in pids:
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)

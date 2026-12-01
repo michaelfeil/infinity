@@ -17,7 +17,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bytemuck = "1"
 iceoryx2 = "0.10"
+libc = "0.2"
 rmp-serde = "1.3"
 serde = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
