@@ -1,4 +1,4 @@
-//! Typed response serialization and Accept negotiation shared by every HTTP route.
+//! Typed request and response serialization and Accept negotiation for HTTP routes.
 #[cfg(test)]
 use axum::body::to_bytes;
 use axum::{
@@ -9,6 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{de::DeserializeOwned, Serialize};
+use utoipa::openapi::{
+    path::{Operation, ParameterBuilder, ParameterIn},
+    schema::{ObjectBuilder, SchemaType},
+    Required,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Format {
@@ -397,10 +402,40 @@ pub(crate) async fn negotiate(request: Request, next: Next) -> Response {
     }
 }
 
+fn document_request_body(operation: &mut Operation) {
+    let Some(body) = &mut operation.request_body else {
+        return;
+    };
+    let Some(json) = body.content.get("application/json").cloned() else {
+        return;
+    };
+    body.content.insert("application/msgpack".into(), json);
+
+    let compression = ParameterBuilder::new()
+        .name("Content-Encoding")
+        .parameter_in(ParameterIn::Header)
+        .required(Required::False)
+        .description(Some(
+            "Request body compression. Omit this header for an uncompressed body.",
+        ))
+        .schema(Some(
+            ObjectBuilder::new()
+                .schema_type(SchemaType::String)
+                .enum_values(Some(["identity", "zstd", "br"]))
+                .build(),
+        ))
+        .build();
+    operation
+        .parameters
+        .get_or_insert_with(Vec::new)
+        .push(compression);
+}
+
 pub(crate) fn document(doc: &mut utoipa::openapi::OpenApi) {
     super::tensor::document(doc);
     for (name, path) in &mut doc.paths.paths {
         for operation in path.operations.values_mut() {
+            document_request_body(operation);
             for response in operation.responses.responses.values_mut() {
                 let utoipa::openapi::RefOr::T(response) = response else {
                     continue;

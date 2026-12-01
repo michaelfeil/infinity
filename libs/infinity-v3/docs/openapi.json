@@ -19,9 +19,30 @@
         ],
         "summary": "Decode input ids",
         "operationId": "decode",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecodeRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/DecodeRequest"
               }
@@ -112,9 +133,30 @@
         ],
         "summary": "Get Embeddings. Returns a 424 status code if the model is not an embedding model.",
         "operationId": "embed",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbedRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/EmbedRequest"
               }
@@ -244,9 +286,30 @@
         "summary": "Get all Embeddings without Pooling.",
         "description": "Returns a 424 status code if the model is not an embedding model.",
         "operationId": "embed_all",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbedAllRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/EmbedAllRequest"
               }
@@ -375,9 +438,30 @@
         ],
         "summary": "Get Sparse Embeddings. Returns a 424 status code if the model is not an embedding model with SPLADE pooling.",
         "operationId": "embed_sparse",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmbedSparseRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/EmbedSparseRequest"
               }
@@ -641,9 +725,30 @@
         ],
         "summary": "Deprecated: use /v1/classify. This route retains the legacy label/score response.",
         "operationId": "predict",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PredictRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/PredictRequest"
               }
@@ -774,9 +879,30 @@
         "summary": "Get Ranks. Returns a 424 status code if the model is not a Sequence Classification model with",
         "description": "a single class.",
         "operationId": "rerank",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RerankRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/RerankRequest"
               }
@@ -905,9 +1031,30 @@
         ],
         "summary": "Get Sentence Similarity. Returns a 424 status code if the model is not an embedding model.",
         "operationId": "similarity",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimilarityRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/SimilarityRequest"
               }
@@ -1036,9 +1183,30 @@
         ],
         "summary": "Tokenize inputs",
         "operationId": "tokenize",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenizeRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/TokenizeRequest"
               }
@@ -1129,9 +1297,30 @@
         ],
         "summary": "OpenAI compatible route. Returns a 424 status code if the model is not an embedding model.",
         "operationId": "openai_embed",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenAICompatRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/OpenAICompatRequest"
               }
@@ -1259,9 +1448,30 @@
           "infinity_v3"
         ],
         "operationId": "classify",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClassifyRequest"
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/ClassifyRequest"
               }
@@ -1394,9 +1604,79 @@
           "super::systemone"
         ],
         "operationId": "systemone",
+        "parameters": [
+          {
+            "name": "Content-Encoding",
+            "in": "header",
+            "description": "Request body compression. Omit this header for an uncompressed body.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "identity",
+                "zstd",
+                "br"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SystemOneRequestBody"
+              },
+              "examples": {
+                "joint_image": {
+                  "summary": "Perplexity joint v1.2: shared top-level image",
+                  "value": {
+                    "model": "perplexity-ai/pplx-decider-flash-v1.2",
+                    "state": "Inspect this delivery.",
+                    "images": [
+                      "https://bucket.s3.amazonaws.com/photo.jpg"
+                    ],
+                    "questions": {
+                      "damaged": {
+                        "type": "noul",
+                        "instructions": "Is the package damaged?"
+                      }
+                    }
+                  }
+                },
+                "onejev_image": {
+                  "summary": "OneJev: image inside state.messages",
+                  "value": {
+                    "model": "decision-models/baseten-elephant-9b-latest",
+                    "state": {
+                      "messages": [
+                        {
+                          "role": "user",
+                          "content": [
+                            {
+                              "type": "text",
+                              "text": "Inspect this delivery."
+                            },
+                            {
+                              "type": "image_url",
+                              "image_url": {
+                                "url": "https://bucket.s3.amazonaws.com/photo.jpg"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "questions": {
+                      "damaged": {
+                        "type": "noul",
+                        "instructions": "Is the package damaged?"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "application/msgpack": {
               "schema": {
                 "$ref": "#/components/schemas/SystemOneRequestBody"
               },
