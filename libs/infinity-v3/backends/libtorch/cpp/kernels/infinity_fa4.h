@@ -12,7 +12,7 @@ int infinity_fa4_modes(const at::Tensor& reference);
 /// Advertised paged-profile bits. Zero when the bundle predates paged support.
 int infinity_fa4_paged_modes(const at::Tensor& reference);
 /// Whether the loaded bundle exposes a paged profile for this Q geometry.
-bool infinity_fa4_paged_supported(const at::Tensor& q, int64_t kv_heads);
+bool infinity_fa4_paged_supported(const at::Tensor& q, int64_t kv_heads, int64_t window_left = -1);
 // Undefined means this layout/mask has no exported kernel. A failed supported
 // launch raises an error; it must never silently retry another implementation.
 /// Consume [tokens, heads, head_dim] Q/K/V and device int32 cumulative Q/K boundaries. Unsupported
@@ -43,7 +43,8 @@ at::Tensor infinity_fa4_paged(const at::Tensor& q,
                               const at::Tensor& seqused_k,
                               const at::Tensor& page_table,
                               int64_t max_q,
-                              double scale);
+                              double scale,
+                              int64_t window_left = -1);
 bool infinity_fa4_deberta_supported(const at::Tensor& reference, int64_t head_dim = 64);
 /// Evaluate packed disentangled attention using scaled keys,
 /// relative projections, and signed buckets.

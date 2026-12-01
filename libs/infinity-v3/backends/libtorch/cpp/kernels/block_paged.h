@@ -18,7 +18,19 @@ struct BlockPages {
 BlockPages prepare_block_pages(const std::vector<int32_t>& prefixes,
                                const std::vector<int32_t>& suffixes,
                                const std::vector<int64_t>& sources,
-                               const at::TensorOptions& options);
+                               const at::TensorOptions& options,
+                               const std::vector<int64_t>& input_rows = {});
+// Local paged FA4 expects K/V in the planner's input row order and returns
+// undefined when the bundle cannot run this geometry.
+at::Tensor block_paged_sliding_attention(const at::Tensor& q,
+                                         const at::Tensor& k,
+                                         const at::Tensor& v,
+                                         const at::Tensor& cu_q,
+                                         const at::Tensor& cu_k,
+                                         const BlockPages& pages,
+                                         int64_t max_q,
+                                         double scale,
+                                         int64_t left);
 bool block_paged_supported(const at::Tensor& q);
 at::Tensor block_paged_attention(const at::Tensor& q,
                                  const at::Tensor& k,

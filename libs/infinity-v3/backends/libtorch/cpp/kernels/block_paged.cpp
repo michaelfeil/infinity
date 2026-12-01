@@ -11,7 +11,8 @@ namespace infinity {
 BlockPages prepare_block_pages(const std::vector<int32_t>& prefixes,
                                const std::vector<int32_t>& suffixes,
                                const std::vector<int64_t>& sources,
-                               const at::TensorOptions& options) {
+                               const at::TensorOptions& options,
+                               const std::vector<int64_t>& input_rows) {
   TORCH_CHECK(prefixes.size() > 1 && prefixes.front() == 0 &&
                   suffixes.size() == sources.size() + 1 && suffixes.front() == 0,
               "Invalid block page boundaries");
@@ -23,7 +24,7 @@ BlockPages prepare_block_pages(const std::vector<int32_t>& prefixes,
   for (size_t row = 0; row < sources.size(); ++row) {
     const auto source = sources[row];
     TORCH_CHECK(source >= 0 && size_t(source + 1) < prefixes.size() &&
-                    prefixes[source + 1] > prefixes[source] && suffixes[row + 1] > suffixes[row],
+                    prefixes[source + 1] > prefixes[source] && suffixes[row + 1] >= suffixes[row],
                 "Invalid block page source or length");
     const int64_t start = prefixes[source], length = prefixes[source + 1] - start;
     const auto full = length / page * page;
@@ -53,6 +54,12 @@ BlockPages prepare_block_pages(const std::vector<int32_t>& prefixes,
   // Small/unshared layouts are cheaper through the existing packed path.
   if (gather.size() >= size_t(expanded))
     return {};
+  if (!input_rows.empty()) {
+    TORCH_CHECK(input_rows.size() == size_t(int64_t(prefixes.back()) + suffixes.back()),
+                "Invalid block page row remapping");
+    for (auto& row : gather)
+      row = input_rows[row];
+  }
   std::vector<int32_t> table(rows.size() * columns, 0);
   for (size_t row = 0; row < rows.size(); ++row)
     std::copy(rows[row].begin(), rows[row].end(), table.begin() + row * columns);
@@ -83,6 +90,55 @@ bool block_paged_supported(const at::Tensor& q) {
 #endif
 }
 
+namespace {
+at::Tensor block_fa4(const at::Tensor& q,
+                     const at::Tensor& packed_k,
+                     const at::Tensor& packed_v,
+                     const at::Tensor& cu_q,
+                     const at::Tensor& cu_k,
+                     const BlockPages& pages,
+                     int64_t max_q,
+                     double scale,
+                     int64_t left) {
+  TORCH_CHECK(pages.max_k <= pages.subpage_table.size(1) * BlockPages::fa4_page_size,
+              "FA4 paged table does not cover the block KV length");
+  const auto batch = cu_q.numel() - 1;
+  auto seqused = (cu_k.narrow(0, 1, batch) - cu_k.narrow(0, 0, batch)).contiguous();
+  return infinity_fa4_paged(
+      q,
+      packed_k.view({-1, BlockPages::fa4_page_size, packed_k.size(1), packed_k.size(2)}),
+      packed_v.view({-1, BlockPages::fa4_page_size, packed_v.size(1), packed_v.size(2)}),
+      cu_q,
+      seqused,
+      pages.subpage_table,
+      max_q,
+      scale,
+      left);
+}
+} // namespace
+
+at::Tensor block_paged_sliding_attention(const at::Tensor& q,
+                                         const at::Tensor& k,
+                                         const at::Tensor& v,
+                                         const at::Tensor& cu_q,
+                                         const at::Tensor& cu_k,
+                                         const BlockPages& pages,
+                                         int64_t max_q,
+                                         double scale,
+                                         int64_t left) {
+  if (!pages.gather.defined() || !infinity_fa4_paged_supported(q, k.size(1), left))
+    return {};
+  return block_fa4(q,
+                   k.index_select(0, pages.gather),
+                   v.index_select(0, pages.gather),
+                   cu_q,
+                   cu_k,
+                   pages,
+                   max_q,
+                   scale,
+                   left);
+}
+
 at::Tensor block_paged_attention(const at::Tensor& q,
                                  const at::Tensor& k,
                                  const at::Tensor& v,
@@ -107,19 +163,7 @@ at::Tensor block_paged_attention(const at::Tensor& q,
   if (pages.subpage_table.defined() && cu_q.numel() > 1 && cu_k.numel() == cu_q.numel() &&
       cu_q.scalar_type() == at::kInt && cu_k.scalar_type() == at::kInt && cu_q.is_cuda() &&
       cu_k.is_cuda() && infinity_fa4_paged_supported(q, k.size(1))) {
-    TORCH_CHECK(pages.max_k <= pages.subpage_table.size(1) * BlockPages::fa4_page_size,
-                "FA4 paged table does not cover the block KV length");
-    const auto batch = cu_q.numel() - 1;
-    auto seqused = (cu_k.narrow(0, 1, batch) - cu_k.narrow(0, 0, batch)).contiguous();
-    auto fa4 =
-        infinity_fa4_paged(q,
-                           packed_k.view({-1, BlockPages::fa4_page_size, k.size(1), k.size(2)}),
-                           packed_v.view({-1, BlockPages::fa4_page_size, v.size(1), v.size(2)}),
-                           cu_q,
-                           seqused,
-                           pages.subpage_table,
-                           max_q,
-                           scale);
+    auto fa4 = block_fa4(q, packed_k, packed_v, cu_q, cu_k, pages, max_q, scale, -1);
     if (fa4.defined())
       return fa4;
   }

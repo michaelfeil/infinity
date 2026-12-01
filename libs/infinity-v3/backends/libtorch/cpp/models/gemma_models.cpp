@@ -1316,6 +1316,44 @@ class Gemma final : public Model {
     return fallback;
   }
 
+  /// Express compact rows in the shared block page planner's prefix-then-suffix order.
+  /// Whole prefix pages can feed every suffix in their group with one K/V copy.
+  void prepare_sliding_pages(const PackedInput& input,
+                             const std::vector<int64_t>& compact_starts,
+                             BlockSlidingWindow& sliding) const {
+    std::vector<int32_t> prefixes{0}, suffixes{0}, kv{0};
+    std::vector<int64_t> indices(input.batch, -1), sources, prefix_rows, suffix_rows;
+    for (int64_t row = 0; row < input.batch; ++row) {
+      const auto source = input.block_prefix_sources[row];
+      const auto prefix = input.block_prefix_lengths[row];
+      const auto start = compact_starts[row], end = compact_starts[row + 1];
+      auto suffix_start = start;
+      if (source == row) {
+        indices[row] = prefixes.size() - 1;
+        prefixes.push_back(prefixes.back() + prefix);
+        suffix_start += prefix;
+        for (auto token = start; token < suffix_start; ++token)
+          prefix_rows.push_back(token);
+      }
+      // Alias rows with no suffix have no queries. Keep prefix-only source
+      // rows in the page plan because their prefix queries still run.
+      if (start == end)
+        continue;
+      const auto suffix = end - suffix_start;
+      suffixes.push_back(suffixes.back() + suffix);
+      kv.push_back(kv.back() + prefix + suffix);
+      sources.push_back(indices[source]);
+      for (auto token = suffix_start; token < end; ++token)
+        suffix_rows.push_back(token);
+    }
+    prefix_rows.insert(prefix_rows.end(), suffix_rows.begin(), suffix_rows.end());
+    auto pages = prepare_block_pages(prefixes, suffixes, sources, input.ids.options(), prefix_rows);
+    if (pages.gather.defined() && pages.gather.numel() < sliding.kv_rows.numel()) {
+      sliding.paged_kv_cumulative = at::tensor(kv, input.cumulative.options());
+      sliding.pages = std::move(pages);
+    }
+  }
+
   /// Keep each source row intact. A non-source row contributes only its suffix queries and
   /// the visible tail of its source prefix, aligned by bottom-right causal attention.
   void prepare_compact_sliding_window(const PackedInput& input,
@@ -1406,6 +1444,10 @@ class Gemma final : public Model {
     if (prepare_sliding) {
       compact_starts.push_back(fold.size());
       prepare_compact_sliding_window(input, compact_starts, sliding->window, layout.sliding);
+      if (sliding->window == 1024 && std::any_of(sliding, stack.end(), [&](const Layer& layer) {
+            return layer.sliding && layer.dim == 256 && heads == 2 * layer.kv;
+          }))
+        prepare_sliding_pages(input, compact_starts, layout.sliding);
     }
     return true;
   }
@@ -2348,18 +2390,28 @@ public:
       at::Tensor output;
       if (compact_sliding) {
         const auto& window = input.block_layout->sliding;
-        output = packed_cuda_attention(q,
-                                       k.index_select(0, window.kv_rows),
-                                       v.index_select(0, window.kv_rows),
-                                       window.query_cumulative,
-                                       window.kv_cumulative,
-                                       window.max_query,
-                                       window.max_kv,
-                                       1.0,
-                                       true,
-                                       layer.window - 1,
-                                       0,
-                                       true);
+        output = block_paged_sliding_attention(q,
+                                               k,
+                                               v,
+                                               window.query_cumulative,
+                                               window.paged_kv_cumulative,
+                                               window.pages,
+                                               window.max_query,
+                                               1.0,
+                                               layer.window - 1);
+        if (!output.defined())
+          output = packed_cuda_attention(q,
+                                         k.index_select(0, window.kv_rows),
+                                         v.index_select(0, window.kv_rows),
+                                         window.query_cumulative,
+                                         window.kv_cumulative,
+                                         window.max_query,
+                                         window.max_kv,
+                                         1.0,
+                                         true,
+                                         layer.window - 1,
+                                         0,
+                                         true);
       } else {
         output = radix_fold(
             attention(
