@@ -182,6 +182,8 @@ struct AudioInput {
 // only the visible shared history ahead of each non-source suffix.
 struct BlockSlidingWindow {
   at::Tensor query_cumulative, kv_cumulative, kv_rows;
+  at::Tensor paged_kv_cumulative;
+  BlockPages pages;
   int64_t max_query = 0, max_kv = 0;
 };
 

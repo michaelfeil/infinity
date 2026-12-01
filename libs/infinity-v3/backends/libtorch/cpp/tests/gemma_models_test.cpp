@@ -1314,9 +1314,8 @@ void gemma_block_attention_test(const c10::Device& device, at::ScalarType dtype)
               .item<float>() > 1e-5,
       "Shared-KV block suffix ignored its prefix");
 
-  // Use the d256 GQA2 geometry and 1024-token window used by Gemma's FA4
-  // sliding export. Exercise a shared prefix longer than the window, a
-  // prefix-only alias, and a short independent row in the same batch.
+  // Exercise two independent prefix groups, a prefix-only source and alias,
+  // and a prefix longer than Gemma's sliding window in one paged FA4 batch.
   if (!cpu) {
     Fixture wide("gemma4", 256, 2, 1);
     wide.cfg.values["layer_types.0"] = "sliding_attention";
@@ -1329,25 +1328,55 @@ void gemma_block_attention_test(const c10::Device& device, at::ScalarType dtype)
     auto wide_block = create_gemma(wide.cfg, wide_weights, device, dtype);
     wide_block->ready();
 
-    constexpr int32_t prefix_length = 1050;
-    std::vector<int64_t> prefix(prefix_length);
-    for (int32_t token = 0; token < prefix_length; ++token)
-      prefix[token] = 1 + token % 53;
-    auto wide_ids = prefix;
-    wide_ids.insert(wide_ids.end(), {54, 55, 56});
-    wide_ids.insert(wide_ids.end(), prefix.begin(), prefix.end());
-    wide_ids.insert(wide_ids.end(), {57, 58});
-    wide_ids.insert(wide_ids.end(), prefix.begin(), prefix.end());
-    wide_ids.insert(wide_ids.end(), {59, 60, 61, 62});
-    const std::vector<int32_t> wide_offsets{
-        0, prefix_length + 3, 2 * prefix_length + 5, 3 * prefix_length + 5, 3 * prefix_length + 9};
+    std::vector<int64_t> first(1050), second(811), wide_ids;
+    for (size_t token = 0; token < first.size(); ++token)
+      first[token] = 1 + token % 25;
+    for (size_t token = 0; token < second.size(); ++token)
+      second[token] = 26 + token % 25;
+    std::vector<int32_t> wide_offsets{0};
+    auto append = [&](const auto& prefix, std::initializer_list<int64_t> suffix) {
+      wide_ids.insert(wide_ids.end(), prefix.begin(), prefix.end());
+      wide_ids.insert(wide_ids.end(), suffix);
+      wide_offsets.push_back(wide_ids.size());
+    };
+    append(first, {54, 55, 56});
+    append(second, {});
+    append(first, {57, 58});
+    append(second, {59, 60, 61});
+    append(first, {});
     auto wide_input = on_device(input(wide_ids, wide_offsets));
-    wide_input.block_prefix_lengths = {prefix_length, prefix_length, prefix_length, 2};
-    wide_input.block_prefix_sources = {0, 0, 0, 3};
-    auto compact = wide_block->forward(wide_input);
-    wide_input.block_prefix_sources = {0, 1, 2, 3};
-    TORCH_CHECK(at::allclose(compact, wide_block->forward(wide_input), cross_shape, cross_shape),
-                "Gemma d256 compact sliding attention diverged from independent rows");
+    const int64_t a = first.size(), b = second.size();
+    wide_input.block_prefix_lengths = {a, b, a, b, a};
+    wide_input.block_prefix_sources = {0, 1, 0, 1, 0};
+    auto prepared = wide_input;
+    wide_block->prepare_input(prepared);
+    const auto& window = prepared.block_layout->sliding;
+    TORCH_CHECK(window.pages.gather.defined() &&
+                    window.pages.gather.numel() < window.kv_rows.numel(),
+                "Gemma multi-prefix input did not reduce K/V storage with pages");
+    const auto paged = wide_block->forward(prepared);
+    auto unpacked_layout = std::make_shared<BlockLayout>(*prepared.block_layout);
+    unpacked_layout->sliding.pages = {};
+    prepared.block_layout = std::move(unpacked_layout);
+    // Trimming the oldest K/V rows in the varlen path can change FA4 tile
+    // boundaries and therefore BF16 rounding through the two transformer layers.
+    constexpr double wide_tolerance = 3e-2;
+    TORCH_CHECK(at::allclose(paged, wide_block->forward(prepared), cross_shape, wide_tolerance),
+                "Gemma paged sliding attention diverged from compact varlen");
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+    CudaGraphCache paged_graphs(2, 8192, 1);
+    const auto pooled = wide_block->forward_pooled(wide_input, true);
+    for (int replay = 0; replay < 2; ++replay)
+      TORCH_CHECK(
+          at::allclose(
+              pooled, paged_graphs.forward(*wide_block, wide_input, 3), cross_shape, cross_shape),
+          "Gemma paged sliding attention diverged under CUDA graph replay");
+    TORCH_CHECK(paged_graphs.stats().captures == 1,
+                "Gemma paged sliding attention did not capture its graph");
+#endif
+    wide_input.block_prefix_sources = {0, 1, 2, 3, 4};
+    TORCH_CHECK(at::allclose(paged, wide_block->forward(wide_input), cross_shape, wide_tolerance),
+                "Gemma paged sliding attention diverged from independent rows");
   }
 
   // All-sliding block mode must stay exactly causal.

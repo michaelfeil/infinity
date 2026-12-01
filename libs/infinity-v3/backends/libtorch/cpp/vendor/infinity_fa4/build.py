@@ -74,7 +74,10 @@ if not a.link_only:
                 if line.startswith(macro + "("):
                     name, *fields = line.removeprefix(macro + "(").removesuffix(")").split(",")
                     h, hk, d, causal, local = map(int, fields)
-                    window = (64, 0) if causal and local else (64, 64) if local else (None, None)
+                    if macro == "FA4_PAGED_PROFILE":
+                        window = (local, 0) if local >= 0 else (None, None)
+                    else:
+                        window = (64, 0) if causal and local else (64, 64) if local else (None, None)
                     profiles.append((name.strip(), h, hk, d, bool(causal), window))
             return profiles
 
@@ -123,8 +126,8 @@ if not a.link_only:
                 page_size, num_pages, pages_per_seq = 128, 8, 3
                 for name, h, hk, d, causal, window in load_profiles("paged_profiles.inc",
                                                                    "FA4_PAGED_PROFILE"):
-                    if causal or window != (None, None):
-                        raise RuntimeError(f"Paged export requires noncausal global {name}")
+                    local_plan = (dict(tile_mn=(128, 64), num_splits=1, pack_gqa=False)
+                                  if capability == 100 and window[0] is not None else {})
                     q = torch.zeros((256, h, d), device="cuda", dtype=dtype)
                     kv = torch.zeros((num_pages, page_size, hk, d), device="cuda", dtype=dtype)
                     seqused = torch.tensor([200, 250], device="cuda", dtype=torch.int32)
@@ -135,7 +138,9 @@ if not a.link_only:
                                               max_seqlen_q=129,
                                               max_seqlen_k=pages_per_seq * page_size,
                                               softmax_scale=1. / (d ** .5),
-                                              causal=False, disable_scheduler_metadata=True)
+                                              causal=causal, window_size_left=window[0],
+                                              window_size_right=window[1],
+                                              disable_scheduler_metadata=True, **local_plan)
                     fresh = set(interface._flash_attn_fwd.compile_cache.cache) - previous
                     if len(fresh) != 1:
                         raise RuntimeError(f"Unexpected paged compilation count for {name}: "
@@ -146,7 +151,7 @@ if not a.link_only:
                     export_portable(compiled, obj, symbol)
                     objects.append(str(obj))
                     kernels.append(dict(symbol=symbol, heads=h, kv_heads=hk, d=d,
-                                        causal=False, window=[None, None], dtype=dtype_name,
+                                        causal=causal, window=window, dtype=dtype_name,
                                         paged=True, page_size=page_size))
         if a.deberta:
             # SM90 varlen scheduling derives its grid from runtime tensor sizes and

@@ -178,21 +178,22 @@ void check_offsets(const at::Tensor& q, const at::Tensor& cu) {
 }
 
 struct PagedProfile {
-  int width, group;
+  int width, group, left;
 };
 
 constexpr PagedProfile paged_profiles[] = {
-#define FA4_PAGED_PROFILE(name, h, hk, d, causal, local) {d, h / hk},
+#define FA4_PAGED_PROFILE(name, h, hk, d, causal, left) {d, h / hk, left},
 #include "vendor/infinity_fa4/paged_profiles.inc"
 #undef FA4_PAGED_PROFILE
 };
 
-int paged_mode(const at::Tensor& q, int64_t kv_heads) {
+int paged_mode(const at::Tensor& q, int64_t kv_heads, int64_t window_left) {
   if (q.dim() != 3 || q.size(1) <= 0 || q.size(2) <= 0 || kv_heads <= 0)
     return -1;
   for (size_t index = 0; index < std::size(paged_profiles); ++index) {
     const auto& profile = paged_profiles[index];
-    if (q.size(2) == profile.width && q.size(1) == profile.group * kv_heads)
+    if (q.size(2) == profile.width && q.size(1) == profile.group * kv_heads &&
+        window_left == profile.left)
       return static_cast<int>(index);
   }
   return -1;
@@ -209,10 +210,10 @@ int infinity_fa4_paged_modes(const at::Tensor& reference) {
   return native ? native->paged_modes : 0;
 }
 
-bool infinity_fa4_paged_supported(const at::Tensor& q, int64_t kv_heads) {
+bool infinity_fa4_paged_supported(const at::Tensor& q, int64_t kv_heads, int64_t window_left) {
   if (!layout(q))
     return false;
-  const int mode = paged_mode(q, kv_heads);
+  const int mode = paged_mode(q, kv_heads, window_left);
   if (mode < 0)
     return false;
   auto* native = bundle(q);
@@ -326,7 +327,8 @@ at::Tensor infinity_fa4_paged(const at::Tensor& query,
                               const at::Tensor& seqused_k,
                               const at::Tensor& page_table,
                               int64_t max_q,
-                              double scale) {
+                              double scale,
+                              int64_t window_left) {
   constexpr int64_t page_size = 128;
   if (query.dim() != 3 || key.dim() != 4 || value.dim() != 4 || query.size(0) <= 0 ||
       query.size(1) <= 0 || query.size(2) <= 0 || key.size(0) <= 0 || key.size(1) != page_size ||
@@ -348,7 +350,7 @@ at::Tensor infinity_fa4_paged(const at::Tensor& query,
       page_table.device() != query.device())
     return {};
 
-  const int mode = paged_mode(query, key.size(2));
+  const int mode = paged_mode(query, key.size(2), window_left);
   if (mode < 0)
     return {};
   auto* native = bundle(query);
@@ -461,7 +463,7 @@ int infinity_fa4_paged_modes(const at::Tensor&) {
   return 0;
 }
 
-bool infinity_fa4_paged_supported(const at::Tensor&, int64_t) {
+bool infinity_fa4_paged_supported(const at::Tensor&, int64_t, int64_t) {
   return false;
 }
 
@@ -486,7 +488,8 @@ at::Tensor infinity_fa4_paged(const at::Tensor&,
                               const at::Tensor&,
                               const at::Tensor&,
                               int64_t,
-                              double) {
+                              double,
+                              int64_t) {
   return {};
 }
 

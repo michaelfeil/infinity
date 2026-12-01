@@ -30,8 +30,9 @@ constexpr Profile profiles[] = {
 #undef FA4_PROFILE
 };
 constexpr int attention_modes = sizeof(profiles) / sizeof(profiles[0]);
-constexpr Profile paged_profiles[] = {
-#define FA4_PAGED_PROFILE(name, h, hk, d, causal, local) {d, h / hk, bool(causal), bool(local)},
+struct PagedProfile { int width, group, left; };
+constexpr PagedProfile paged_profiles[] = {
+#define FA4_PAGED_PROFILE(name, h, hk, d, causal, left) {d, h / hk, left},
 #include "paged_profiles.inc"
 #undef FA4_PAGED_PROFILE
 };
@@ -167,7 +168,7 @@ extern "C" int infinity_fa4_paged_forward_v1(int mode,int dtype,int device,void*
     }
   };
   const auto& profile = paged_profiles[mode];
-  if(h!=profile.group*hk||profile.causal||profile.local||!std::isfinite(scale)||scale<=0)
+  if(h!=profile.group*hk||!std::isfinite(scale)||scale<=0)
     throw std::runtime_error("unsupported paged attention parameters");
   auto& fn=functions[dtype][mode];
   DLDataType data_type{static_cast<uint8_t>(dtype==0?kDLFloat:kDLBfloat),16,1};
@@ -184,16 +185,18 @@ extern "C" int infinity_fa4_paged_forward_v1(int mode,int dtype,int device,void*
            pt=tensor(page_table,2,ps,pst,{kDLInt,32,1});
   tvm::ffi::Array<tvm::ffi::Any> aux{nullptr,nullptr};
   StreamScope scope(device,stream);
+  tvm::ffi::Any lb=profile.left>=0?tvm::ffi::Any(int64_t(profile.left)):tvm::ffi::Any(nullptr);
+  tvm::ffi::Any rb=profile.left>=0?tvm::ffi::Any(int64_t(0)):tvm::ffi::Any(nullptr);
   invoke_export(2 * attention_modes + 2 + dtype * paged_mode_count + mode, [&] {
 #if FA4_COMPUTE_CAPABILITY == 100
-  if (profile.width == 256)
-    fn(&qt,&kt,&vt,&ot,nullptr,scale,&ct,nullptr,nullptr,&st,&pt,nullptr,nullptr,nullptr,
+  if (profile.width == 256 && profile.left < 0)
+    fn(&qt,&kt,&vt,&ot,nullptr,scale,&ct,nullptr,nullptr,&st,&pt,lb,rb,nullptr,
        nullptr,nullptr,aux,int64_t(max_q));
   else
-    fn(&qt,&kt,&vt,&ot,nullptr,scale,&ct,nullptr,nullptr,&st,&pt,nullptr,nullptr,nullptr,
+    fn(&qt,&kt,&vt,&ot,nullptr,scale,&ct,nullptr,nullptr,&st,&pt,lb,rb,nullptr,
        nullptr,nullptr,aux,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,int64_t(max_q));
 #else
-  fn(&qt,&kt,&vt,&ot,nullptr,scale,&ct,nullptr,nullptr,&st,&pt,nullptr,nullptr,nullptr,
+  fn(&qt,&kt,&vt,&ot,nullptr,scale,&ct,nullptr,nullptr,&st,&pt,lb,rb,nullptr,
      nullptr,aux,nullptr,nullptr);
 #endif
   });
