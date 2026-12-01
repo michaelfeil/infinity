@@ -603,6 +603,8 @@ void dynamic_quant_all(const c10::Device& device,
     quantized_weights[name] = value.to(device, at::kBFloat16);
   f.cfg.values["_dynamic_quantization"] = format;
   f.cfg.values["_dynamic_quantization_scope"] = "all";
+  if (family == "gemma4" && mxfp8)
+    f.cfg.values["_gemma4_packed_mxfp8_qkv"] = "false";
   auto quantized = create_gemma(f.cfg, quantized_weights, device, at::kBFloat16);
   quantized->ready();
   for (int64_t i = 0; i < 4; ++i) {
@@ -626,7 +628,7 @@ void dynamic_quant_all(const c10::Device& device,
     for (const auto& [name, value] : f.weights)
       packed_qkv_weights[name] = value.to(device, at::kBFloat16);
     auto packed_cfg = f.cfg;
-    packed_cfg.values["_gemma4_packed_mxfp8_qkv"] = "true";
+    packed_cfg.values.erase("_gemma4_packed_mxfp8_qkv");
     auto prototype = create_gemma(packed_cfg, packed_qkv_weights, device, at::kBFloat16);
     prototype->ready();
     const auto packed_output = prototype->forward(packed).to(at::kFloat);
@@ -641,11 +643,16 @@ void dynamic_quant_all(const c10::Device& device,
       block_weights[name] = weight;
       packed_block_weights[name] = weight;
     }
+    // Keep a biased layer on the shared-quantization fallback.
+    const auto q_bias =
+        at::full({256}, .125, at::TensorOptions().device(device).dtype(at::kBFloat16));
+    block_weights["layers.0.self_attn.q_proj.bias"] = q_bias;
+    packed_block_weights["layers.0.self_attn.q_proj.bias"] = q_bias;
     auto block_cfg = f.cfg;
     block_cfg.values["_decision_attention_mode"] = "block_bidirectional";
     auto block = create_gemma(block_cfg, block_weights, device, at::kBFloat16);
     block->ready();
-    block_cfg.values["_gemma4_packed_mxfp8_qkv"] = "true";
+    block_cfg.values.erase("_gemma4_packed_mxfp8_qkv");
     auto packed_block = create_gemma(block_cfg, packed_block_weights, device, at::kBFloat16);
     packed_block->ready();
     const std::vector<int32_t> block_offsets{0, 4, 8, 11, 14};

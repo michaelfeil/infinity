@@ -60,14 +60,18 @@ struct AttentionProjection {
   }
 };
 
+bool mxfp8_attention_geometry_supported(const c10::Device& device, int64_t width, int64_t input) {
+  return mxfp8_geometry_supported(device, 1, width, input) &&
+         mxfp8_geometry_supported(device, 128, width, input);
+}
+
 std::unique_ptr<AttentionProjection> make_attention_projection(Quantization format,
                                                                const at::Tensor& weight) {
   auto projection = std::make_unique<AttentionProjection>();
   if (format == Quantization::Fp8)
     projection->fp8 = std::make_unique<Fp8Linear>(weight);
   else if (format == Quantization::Mxfp8) {
-    TORCH_CHECK(mxfp8_geometry_supported(weight.device(), 1, weight.size(0), weight.size(1)) &&
-                    mxfp8_geometry_supported(weight.device(), 128, weight.size(0), weight.size(1)),
+    TORCH_CHECK(mxfp8_attention_geometry_supported(weight.device(), weight.size(0), weight.size(1)),
                 "MXFP8 attention projection geometry is unsupported: N=",
                 weight.size(0),
                 " K=",
@@ -1723,7 +1727,7 @@ public:
         quantization != Quantization::None && scope == QuantizationScope::All;
     const bool pack_mxfp8_qkv = quantize_attention && quantization == Quantization::Mxfp8 &&
                                 !legacy && !embedding2 &&
-                                cfg.boolean("_gemma4_packed_mxfp8_qkv", false);
+                                cfg.boolean("_gemma4_packed_mxfp8_qkv", true);
     if (quantization != Quantization::None) {
       TORCH_CHECK(device.is_cuda() && (dtype == at::kHalf || dtype == at::kBFloat16),
                   quantization_name(quantization),
@@ -2016,7 +2020,11 @@ public:
               weights.erase(prefix + layer.p + "self_attn." + projection + ".weight");
           } else if (pack_mxfp8_qkv && !layer.shared && !has(layer.p + "self_attn.q_proj.bias") &&
                      !has(layer.p + "self_attn.k_proj.bias") &&
-                     (layer.k_equals_v || !has(layer.p + "self_attn.v_proj.bias"))) {
+                     (layer.k_equals_v || !has(layer.p + "self_attn.v_proj.bias")) &&
+                     mxfp8_attention_geometry_supported(
+                         device,
+                         (heads + (layer.k_equals_v ? 1 : 2) * layer.kv) * layer.dim,
+                         hidden)) {
             const auto attention = layer.p + "self_attn.";
             const auto& query = w(attention + "q_proj.weight");
             const auto& key = w(attention + "k_proj.weight");
@@ -2028,7 +2036,8 @@ public:
               TORCH_CHECK(value.size(0) == layer.kv * layer.dim, "Invalid packed Gemma4 V width");
               parts.push_back(value);
             }
-            layer.qkv_proj = make_attention_projection(quantization, at::cat(parts, 0));
+            layer.qkv_proj = std::make_unique<AttentionProjection>();
+            layer.qkv_proj->mxfp8 = std::make_unique<Mxfp8Linear>(at::cat(parts, 0));
             for (const auto* name : {"q_proj", "k_proj", "v_proj"})
               weights.erase(prefix + attention + name + ".weight");
           } else {

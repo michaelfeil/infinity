@@ -462,6 +462,10 @@ void benchmark_packed_qkv(const at::TensorOptions& options) {
   c10::cuda::CUDAStreamGuard stream_guard(stream);
   std::puts("model,layout,tokens,separate_us,packed_us,speedup,max_abs,relative_l2,mismatch_pct");
   for (const auto& g : geometries) {
+    const auto width = g.query + g.key + g.value;
+    for (int64_t rows : {1, 128})
+      TORCH_CHECK(infinity::mxfp8_geometry_supported(stream.device(), rows, width, g.input),
+                  "Packed Gemma MXFP8 geometry did not qualify for the default path");
     std::vector<at::Tensor> weights;
     std::vector<infinity::Mxfp8Linear> separate;
     for (auto width : {g.query, g.key, g.value}) {
