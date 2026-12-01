@@ -872,8 +872,12 @@ class Gemma final : public Model {
   /// Keep cache row mappings and checkpoint bias. Quantized GEMMs use the actual input row count.
   at::Tensor attention_projection(const at::Tensor& x,
                                   const std::string& name,
-                                  const AttentionProjection& projection) const {
-    return projection.forward(x, has(name + ".bias") ? w(name + ".bias") : at::Tensor());
+                                  const AttentionProjection& projection,
+                                  const Mxfp8Quantized& shared_rows = {}) const {
+    auto bias = has(name + ".bias") ? w(name + ".bias") : at::Tensor();
+    if (shared_rows.values.defined())
+      return projection.mxfp8->forward_quantized(shared_rows.values, shared_rows.scales, bias);
+    return projection.forward(x, bias);
   }
 
   /// Normalize the final dimension with prepared affine scales, or a unit scale when requested.
@@ -2289,12 +2293,21 @@ public:
         k = qkv.narrow(1, heads, layer.kv);
         v = qkv.narrow(1, heads + layer.kv, layer.kv);
       } else {
-        q = (layer.q_proj ? attention_projection(normalized, p + "self_attn.q_proj", *layer.q_proj)
+        Mxfp8Quantized shared_rows;
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+        // Q/K/V use the same normalized rows and MXFP8 block scales. A layer
+        // consuming an earlier K/V producer has only one projection to run.
+        if (!layer.shared && layer.q_proj && layer.q_proj->mxfp8 && tokens > 0)
+          shared_rows = mxfp8_quantize_rows(normalized);
+#endif
+        q = (layer.q_proj ? attention_projection(
+                                normalized, p + "self_attn.q_proj", *layer.q_proj, shared_rows)
                           : prefix_projection(normalized, p + "self_attn.q_proj", input))
                 .view({tokens, heads, layer.dim});
         if (!layer.shared) {
           k = (layer.k_proj
-                   ? attention_projection(normalized, p + "self_attn.k_proj", *layer.k_proj)
+                   ? attention_projection(
+                         normalized, p + "self_attn.k_proj", *layer.k_proj, shared_rows)
                    : (radix_enabled(input) && layer.dim == 512 && layer.kv == 2
                           ? linear_radix_projection(normalized, p + "self_attn.k_proj", input)
                           : prefix_projection(normalized, p + "self_attn.k_proj", input)))
@@ -2304,7 +2317,8 @@ public:
           v = layer.k_equals_v
                   ? k
                   : (layer.v_proj
-                         ? attention_projection(normalized, p + "self_attn.v_proj", *layer.v_proj)
+                         ? attention_projection(
+                               normalized, p + "self_attn.v_proj", *layer.v_proj, shared_rows)
                          : prefix_projection(normalized, p + "self_attn.v_proj", input))
                         .view({tokens, layer.kv, layer.dim});
         }
