@@ -255,18 +255,23 @@ fn select(headers: &HeaderMap, native: Option<&str>) -> Option<Format> {
     if !headers.contains_key(header::ACCEPT) {
         return Some(Format::Native);
     }
-    // Prefer the native representation on ties. Binary conversion requires a
-    // higher quality or a more specific match than the native/JSON fallback.
+    let native_media_type = native.unwrap_or("application/json");
+    // An explicit MessagePack match wins a tie with JSON. Wildcards and ties
+    // involving other native representations retain the native preference.
     let mut selected = None;
-    let mut best = (0, 0);
+    let mut best = (0, 0, false);
     for (format, media_type) in [
-        (Format::Native, native.unwrap_or("application/json")),
+        (Format::Native, native_media_type),
         (Format::Json, "application/json"),
         (Format::MessagePack, "application/msgpack"),
         (Format::LegacyMessagePack, "application/x-msgpack"),
     ] {
-        if let Some(rank) = preference(headers, media_type) {
-            if rank.0 > 0 && rank > best {
+        if let Some((quality, specificity)) = preference(headers, media_type) {
+            let prefer_messagepack = specificity == 3
+                && matches!(format, Format::MessagePack | Format::LegacyMessagePack)
+                && native_media_type.eq_ignore_ascii_case("application/json");
+            let rank = (quality, specificity, prefer_messagepack);
+            if quality > 0 && rank > best {
                 best = rank;
                 selected = Some(format);
             }
@@ -507,6 +512,22 @@ mod tests {
             ("*/*", Some(Format::Native)),
             ("application/*", Some(Format::Native)),
             (
+                "application/json, application/msgpack",
+                Some(Format::MessagePack),
+            ),
+            (
+                "application/msgpack;q=0.8, application/json;q=0.8",
+                Some(Format::MessagePack),
+            ),
+            (
+                "application/json, application/x-msgpack",
+                Some(Format::LegacyMessagePack),
+            ),
+            (
+                "application/json;q=0.1, application/msgpack",
+                Some(Format::MessagePack),
+            ),
+            (
                 "application/json,application/msgpack;q=0.1",
                 Some(Format::Native),
             ),
@@ -605,7 +626,7 @@ mod tests {
     async fn typed_responses_preserve_numeric_types_and_request_isolation() {
         let (json, msgpack, alias) = tokio::join!(
             call("/info", None),
-            call("/info", Some("application/json;q=0.1,application/msgpack")),
+            call("/info", Some("application/json, application/msgpack")),
             call("/info", Some("application/x-msgpack"))
         );
         assert_eq!(json.headers()[header::CONTENT_TYPE], "application/json");
