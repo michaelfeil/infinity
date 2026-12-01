@@ -8,13 +8,17 @@
 #include <ATen/ATen.h>
 #include <ATen/Context.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
+#include <ATen/cuda/CUDAGraph.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace {
 constexpr int64_t kBlock = 32;
@@ -437,6 +441,108 @@ void check_k_padding() {
                 "K-padding MXFP8 MLP changed actual rows or produced nonfinite output");
   }
 }
+
+// Benchmark #954's one quantization plus separate GEMMs against an actual
+// packed GEMM. Time graph replay so host launch overhead doesn't hide kernel cost.
+void benchmark_packed_qkv(const at::TensorOptions& options) {
+  struct Geometry {
+    const char* model;
+    const char* layout;
+    int64_t input, query, key, value;
+  };
+
+  constexpr Geometry geometries[] = {
+      {"26B-A4B", "QKV", 2816, 4096, 2048, 2048},
+      {"26B-A4B", "QK", 2816, 8192, 1024, 0},
+      {"31B", "QKV", 5376, 8192, 4096, 4096},
+      {"31B", "QK", 5376, 16384, 2048, 0},
+  };
+  at::manual_seed(370);
+  const auto stream = c10::cuda::getStreamFromPool();
+  c10::cuda::CUDAStreamGuard stream_guard(stream);
+  std::puts("model,layout,tokens,separate_us,packed_us,speedup,max_abs,relative_l2,mismatch_pct");
+  for (const auto& g : geometries) {
+    std::vector<at::Tensor> weights;
+    std::vector<infinity::Mxfp8Linear> separate;
+    for (auto width : {g.query, g.key, g.value}) {
+      if (width == 0)
+        continue;
+      weights.push_back(at::randn({width, g.input}, options) * .02);
+      separate.emplace_back(weights.back());
+    }
+    infinity::Mxfp8Linear packed(at::cat(weights, 0));
+    for (int64_t rows : {1, 32, 128, 1024, 4096, 16384}) {
+      auto x = at::randn({rows, g.input}, options) * .25;
+      auto run_separate = [&] {
+        auto input = infinity::mxfp8_quantize_rows(x);
+        std::vector<at::Tensor> outputs;
+        for (const auto& linear : separate)
+          outputs.push_back(linear.forward_quantized(input.values, input.scales));
+        return outputs;
+      };
+      auto run_packed = [&] { return packed.forward(x); };
+
+      auto reference = at::cat(run_separate(), 1);
+      auto actual = run_packed();
+      const auto difference = (actual.to(at::kFloat) - reference.to(at::kFloat)).abs();
+      const auto max_abs = difference.max().item<float>();
+      const auto error =
+          difference.norm().item<float>() / reference.to(at::kFloat).norm().item<float>();
+      const auto mismatch = actual.ne(reference).to(at::kFloat).mean().item<float>() * 100;
+      TORCH_CHECK(at::isfinite(actual).all().item<bool>() && error < 1e-3,
+                  "Packed MXFP8 projection accuracy regression");
+
+      constexpr int calls_per_graph = 8;
+      constexpr int replays = 24;
+      auto capture = [&](auto&& run, at::cuda::CUDAGraph& graph) {
+        for (int i = 0; i < 12; ++i)
+          run();
+        stream.synchronize();
+        graph.capture_begin();
+        for (int i = 0; i < calls_per_graph; ++i)
+          run();
+        graph.capture_end();
+        graph.replay();
+      };
+      at::cuda::CUDAGraph separate_graph, packed_graph;
+      capture(run_separate, separate_graph);
+      capture(run_packed, packed_graph);
+      auto time = [&](at::cuda::CUDAGraph& graph) {
+        at::cuda::CUDAEvent begin(cudaEventDefault), end(cudaEventDefault);
+        begin.record(stream);
+        for (int i = 0; i < replays; ++i)
+          graph.replay();
+        end.record(stream);
+        end.synchronize();
+        return begin.elapsed_time(end) * 1000 / (calls_per_graph * replays);
+      };
+      std::array<float, 7> separate_us, packed_us;
+      for (size_t i = 0; i < separate_us.size(); ++i) {
+        if (i % 2 == 0) {
+          separate_us[i] = time(separate_graph);
+          packed_us[i] = time(packed_graph);
+        } else {
+          packed_us[i] = time(packed_graph);
+          separate_us[i] = time(separate_graph);
+        }
+      }
+      std::sort(separate_us.begin(), separate_us.end());
+      std::sort(packed_us.begin(), packed_us.end());
+      const auto s = separate_us[separate_us.size() / 2], p = packed_us[packed_us.size() / 2];
+      std::printf("%s,%s,%lld,%.3f,%.3f,%.3f,%.7g,%.7g,%.5g\n",
+                  g.model,
+                  g.layout,
+                  static_cast<long long>(rows),
+                  s,
+                  p,
+                  s / p,
+                  max_abs,
+                  error,
+                  mismatch);
+      std::fflush(stdout);
+    }
+  }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -454,6 +560,10 @@ int main(int argc, char** argv) {
     return 77;
   }
   auto options = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  if (argc > 1 && std::strcmp(argv[1], "--gemma-packed-qkv") == 0) {
+    benchmark_packed_qkv(options);
+    return 0;
+  }
   if (large_probe) {
     const int64_t rows = 700000, cols = 2560;
     auto large = at::randn({rows, cols}, options);
