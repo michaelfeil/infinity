@@ -7,6 +7,7 @@
 #include <ATen/ATen.h>
 #include <utility>
 #include <memory>
+#include <optional>
 
 namespace infinity {
 /// Whether this native build and GPU support FP8 projections.
@@ -47,6 +48,11 @@ public:
   at::Tensor forward(const at::Tensor& input, const at::Tensor& weight) const;
 };
 
+// Reproduce a column-first scaling epilogue for the selected output columns.
+struct Fp8ScaleOrder {
+  int64_t column_first_begin = 0, column_first_end = 0;
+};
+
 // Checkpoint weights are quantized once, activations once per invocation.
 // Attention, normalization, bias and output heads retain their model dtype.
 class Fp8Linear {
@@ -69,7 +75,8 @@ public:
   // Accept the identical rowwise recipe from a fused activation producer.
   at::Tensor forward_quantized(const at::Tensor& input,
                                const at::Tensor& scales,
-                               const at::Tensor& bias = {}) const;
+                               const at::Tensor& bias = {},
+                               std::optional<Fp8ScaleOrder> scale_order = std::nullopt) const;
   /// Fuse the projection's FP8 output scaling, one rounded gated activation, and row FP8
   /// quantization without materializing the model-dtype gate/up intermediate. `input` is either
   /// model-dtype rows (quantized once here, matching forward) or prequantized E4M3 rows with

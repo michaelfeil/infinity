@@ -233,6 +233,31 @@ void check_precise_gated_quantize(const at::Tensor& gate_up, const char* label) 
 }
 }
 
+// The separate 4096-wide Q/gate and 512-wide K/V projections use opposite
+// scale orders on this provider. The difference is visible at BF16 rounding.
+void check_packed_qkv_scale_order() {
+#if TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR == 14 && TORCH_VERSION_PATCH == 1
+  const auto* props = at::cuda::getDeviceProperties(0);
+  if (props->major != 10 || props->minor != 0)
+    return;
+  constexpr int64_t query = 4096, kv = 512, hidden = 1024, rows = 4618;
+  const auto options = at::TensorOptions().device(at::kCUDA, 0).dtype(at::kBFloat16);
+  auto q_weight = at::randn({query, hidden}, options) * .02;
+  auto k_weight = at::randn({kv, hidden}, options) * .02;
+  auto v_weight = at::randn({kv, hidden}, options) * .02;
+  infinity::Fp8Linear q(q_weight), k(k_weight), v(v_weight);
+  infinity::Fp8Linear packed(at::cat({q_weight, k_weight, v_weight}, 0));
+  auto [values, scales] = infinity::fp8_quantize_rows(at::randn({rows, hidden}, options));
+  auto expected = at::cat({q.forward_quantized(values, scales),
+                           k.forward_quantized(values, scales),
+                           v.forward_quantized(values, scales)},
+                          1);
+  auto actual =
+      packed.forward_quantized(values, scales, {}, infinity::Fp8ScaleOrder{query, query + 2 * kv});
+  TORCH_CHECK(at::equal(actual, expected), "Packed FP8 QKV changed separate projection rounding");
+#endif
+}
+
 int main() {
   // Match the original independently implemented recipe's workspace budget.
   setenv("CUBLASLT_WORKSPACE_SIZE", "32768", 1);
@@ -1421,4 +1446,5 @@ int main() {
     }
     TORCH_CHECK(rejected, "Unsupported FP8 projection width silently padded");
   }
+  check_packed_qkv_scale_order();
 }

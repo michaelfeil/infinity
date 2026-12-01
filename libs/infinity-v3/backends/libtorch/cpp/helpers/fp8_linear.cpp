@@ -667,7 +667,8 @@ at::Tensor Fp8Linear::unscaled_product(const at::Tensor& input) const {
 /// model-dtype rounding. Bias is added after GEMM rounding, matching the unfused checkpoint recipe.
 at::Tensor Fp8Linear::forward_quantized(const at::Tensor& input,
                                         const at::Tensor& row_scales,
-                                        const at::Tensor& bias) const {
+                                        const at::Tensor& bias,
+                                        std::optional<Fp8ScaleOrder> scale_order) const {
   TORCH_CHECK(input.dim() == 2 && input.device() == matrix_.device() &&
                   input.scalar_type() == at::kFloat8_e4m3fn && input.is_contiguous() &&
                   input.size(1) == input_width(),
@@ -689,7 +690,18 @@ at::Tensor Fp8Linear::forward_quantized(const at::Tensor& input,
   if (rowwise_ && !fast_accum_ && reinterpret_cast<uintptr_t>(input.const_data_ptr()) % 16 != 0)
     TORCH_CHECK(false, "Blackwell row-scaled FP8 projections require 16-byte aligned activations");
   at::Tensor output;
-  if (rowwise_) {
+  if (scale_order) {
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+    output = fp8_scale_output(unscaled_product(input),
+                              row_scales,
+                              scales_,
+                              dtype_,
+                              scale_order->column_first_begin,
+                              scale_order->column_first_end);
+#else
+    TORCH_CHECK(false, "Explicit FP8 scale order requires CUDA");
+#endif
+  } else if (rowwise_) {
     if (fast_accum_) {
 #if defined(INFINITY_TORCH_CUDA_KERNELS) && CUDA_VERSION >= 12090
       output = scaled_mm_cached(input, matrix_, row_scales, scales_, dtype_);

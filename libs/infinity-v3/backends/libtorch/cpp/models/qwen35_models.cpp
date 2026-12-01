@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <string_view>
+#include <torch/version.h>
 #include "batching/radix.h"
 #include <array>
 #include <map>
@@ -37,6 +38,24 @@
 
 namespace infinity {
 namespace {
+// PyTorch 2.14.1 RowwiseScaledMM.cu swaps the operands and thus the scale
+// multiplication order on SM100. These are the cases for 256-aligned output widths.
+bool rowwise_fp8_column_first(int64_t rows, int64_t width) {
+  rows = (rows + 63) / 64 * 64;
+  return !(rows == 64 && width >= 3072) && !(rows >= 4096 && width >= 4096 && rows >= width);
+}
+
+bool packed_fp8_supported(const c10::Device& device, int64_t query, int64_t kv) {
+#if defined(INFINITY_TORCH_CUDA_KERNELS) && TORCH_VERSION_MAJOR == 2 &&                            \
+    TORCH_VERSION_MINOR == 14 && TORCH_VERSION_PATCH == 1
+  if (device.is_cuda() && query % 256 == 0 && kv % 256 == 0) {
+    const auto* props = at::cuda::getDeviceProperties(device.index());
+    return props->major == 10 && props->minor == 0;
+  }
+#endif
+  return false;
+}
+
 // Adapted from Candle qwen3_vl/vision.rs; upstream Apache-2.0 notices retained.
 class Qwen35 final : public Model {
   /// Packed attention/history boundaries shared by cached Qwen3.5 block execution.
@@ -499,13 +518,26 @@ class Qwen35 final : public Model {
       return {project(p + "in_proj_qkv").contiguous(),
               project(p + "in_proj_z").contiguous(),
               at::cat({project(p + "in_proj_a"), project(p + "in_proj_b")}, -1).contiguous()};
-    if (auto packed = weights.find(prefix + p + "qkv_proj.weight"); packed != weights.end()) {
-      auto projected = prefix_linear(x, packed->second, {}, input);
-      const auto query = 2 * heads * dim, kv = kv_heads * dim;
+    const auto query = 2 * heads * dim, kv = kv_heads * dim;
+    at::Tensor projected;
+    if (auto qkv = fp8_projections.find(p + "qkv_proj"); qkv != fp8_projections.end()) {
+      if (!quantized.first.defined())
+        quantized = fp8_quantize_rows(x.contiguous());
+      const auto rows = quantized.first.size(0), width = query + 2 * kv;
+      const bool q_first = rowwise_fp8_column_first(rows, query);
+      const bool kv_first = rowwise_fp8_column_first(rows, kv);
+      // Use the normal packed kernel when its epilogue agrees with every
+      // slice. Otherwise preserve the separate rounding in one scaling pass.
+      std::optional<Fp8ScaleOrder> order;
+      if (q_first != kv_first || q_first != rowwise_fp8_column_first(rows, width))
+        order = Fp8ScaleOrder{q_first ? 0 : query, kv_first ? width : query};
+      projected = qkv->second->forward_quantized(quantized.first, quantized.second, {}, order);
+    } else if (auto packed = weights.find(prefix + p + "qkv_proj.weight"); packed != weights.end())
+      projected = prefix_linear(x, packed->second, {}, input);
+    if (projected.defined())
       return {projected.narrow(1, 0, query),
               projected.narrow(1, query, kv),
               projected.narrow(1, query + kv, kv)};
-    }
     return {project(p + "q_proj"), project(p + "k_proj"), project(p + "v_proj")};
   }
 
@@ -1189,6 +1221,9 @@ public:
     delta_prefill = device.is_cuda() && quantization == Quantization::None;
     const bool quantized = quantization != Quantization::None;
     const bool quantize_attention = quantized && scope == QuantizationScope::All;
+    const bool pack_attention =
+        !quantize_attention || packed_fp8_supported(device, 2 * heads * dim, kv_heads * dim);
+
     TORCH_CHECK(scope != QuantizationScope::All || quantized,
                 "All-linear quantization requires a quantization format");
     if (quantized) {
@@ -1320,9 +1355,8 @@ public:
       // exclusively through mlps; keep all attention/embedding/vision/head keys.
       for (const auto& name : consumed)
         weights.erase(prefix + name);
-      // The wider FP8 GEMM can change rounding at large token counts.
-      // Keep the separate Q/K/V GEMMs when attention is quantized.
-      if (kind != "linear_attention" && !quantize_attention) {
+      const bool pack_qkv = kind != "linear_attention" && pack_attention;
+      if (pack_qkv) {
         const auto attention = p + "self_attn.";
         const auto& q = w(attention + "q_proj.weight");
         const auto& k = w(attention + "k_proj.weight");
@@ -1342,10 +1376,11 @@ public:
             kind == "linear_attention" ? std::vector<std::string>{"linear_attn.in_proj_qkv",
                                                                   "linear_attn.in_proj_z",
                                                                   "linear_attn.out_proj"}
-                                       : std::vector<std::string>{"self_attn.q_proj",
-                                                                  "self_attn.k_proj",
-                                                                  "self_attn.v_proj",
-                                                                  "self_attn.o_proj"};
+            : pack_qkv ? std::vector<std::string>{"self_attn.qkv_proj", "self_attn.o_proj"}
+                       : std::vector<std::string>{"self_attn.q_proj",
+                                                  "self_attn.k_proj",
+                                                  "self_attn.v_proj",
+                                                  "self_attn.o_proj"};
         for (const auto& projection : projections) {
           const auto name = p + projection;
           fp8_projections.emplace(name, std::make_unique<Fp8Linear>(w(name + ".weight")));

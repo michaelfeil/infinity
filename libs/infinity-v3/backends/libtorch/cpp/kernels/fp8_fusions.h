@@ -12,7 +12,9 @@ inline constexpr int64_t fp8_scaled_swiglu_max_width = 20480;
 at::Tensor fp8_scale_output(const at::Tensor& values,
                             const at::Tensor& row_scales,
                             const at::Tensor& column_scales,
-                            at::ScalarType dtype);
+                            at::ScalarType dtype,
+                            int64_t column_first_begin = 0,
+                            int64_t column_first_end = 0);
 // Apply one rounded gated activation followed by dynamic per-row E4M3 quantization.
 // RoundedSilu matches the original Candle SiLU staging, including BF16 gate-first aligned pairs.
 // RoundedGelu matches the original native gated GELU staging: aligned vector rows use the native
