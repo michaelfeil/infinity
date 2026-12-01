@@ -384,14 +384,17 @@ int main(int argc, char** argv) {
                                        expected_indexed.narrow(1, 4, 2),
                                        cosine.squeeze(1).index_select(0, positions).unsqueeze(1),
                                        sine.squeeze(1).index_select(0, positions).unsqueeze(1));
-      infinity::encoder_rotary_indexed_inplace(actual_indexed.narrow(1, 0, 4),
-                                               actual_indexed.narrow(1, 4, 2),
-                                               cosine.squeeze(1),
-                                               sine.squeeze(1),
-                                               positions);
-      TORCH_CHECK(
-          at::equal(actual_indexed.view(at::kByte), expected_indexed.view(at::kByte)),
-          "Indexed rotary differs IEEE bits on repeated/irregular positions or overwrites V");
+      for (auto position_dtype : {at::kInt, at::kLong}) {
+        actual_indexed.copy_(qkv);
+        infinity::encoder_rotary_indexed_inplace(actual_indexed.narrow(1, 0, 4),
+                                                 actual_indexed.narrow(1, 4, 2),
+                                                 cosine.squeeze(1),
+                                                 sine.squeeze(1),
+                                                 positions.to(position_dtype));
+        TORCH_CHECK(
+            at::equal(actual_indexed.view(at::kByte), expected_indexed.view(at::kByte)),
+            "Indexed rotary differs IEEE bits on repeated/irregular positions or overwrites V");
+      }
       // Pitched GQA heads, incomplete launch blocks and partial-rotary fallback.
       // An even token pitch does not imply an even head pitch. Odd-width heads
       // must preserve their unrotated tail and every subsequent head's origin.

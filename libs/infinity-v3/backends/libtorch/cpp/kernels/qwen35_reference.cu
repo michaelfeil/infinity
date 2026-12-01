@@ -1,3 +1,4 @@
+#include "helpers/token_dtype.h"
 #include "batching/prefix_cache.h"
 // SPDX-License-Identifier: MIT
 // Adapted from original Candle qwen35_gdn.cu and Candle fast_sum at
@@ -55,15 +56,19 @@ template <int V> struct alignas(V * 2) NormValues {
   __nv_bfloat16 values[V];
 };
 
-struct NormRotary {
+template <typename Token> struct NormRotary {
   const __nv_bfloat16* cos;
   const __nv_bfloat16* sin;
-  const int64_t* positions;
+  const Token* positions;
   int rotary;
   int table_rows;
 };
 
-template <int V, bool Residual = false, bool Quantize = false, bool Rotary = false>
+template <int V,
+          bool Residual = false,
+          bool Quantize = false,
+          bool Rotary = false,
+          typename Token = int32_t>
 __global__ void norm_tree(const __nv_bfloat16* x,
                           const __nv_bfloat16* gamma,
                           __nv_bfloat16* out,
@@ -77,7 +82,7 @@ __global__ void norm_tree(const __nv_bfloat16* x,
                           __nv_bfloat16* updated,
                           __nv_fp8_e4m3* quantized,
                           float* scales,
-                          NormRotary rope) {
+                          NormRotary<Token> rope) {
   __shared__ float sums[1024];
   // Quantized launches stage the rounded source row in dynamic shared memory, then overwrite it
   // with the rounded norm row. Each element stays with the thread that produced it, so one
@@ -269,7 +274,7 @@ at::Tensor qwen35_reference_norm_cuda(const at::Tensor& x, const at::Tensor& gam
         nullptr,
         nullptr,
         nullptr,
-        NormRotary{});
+        NormRotary<int32_t>{});
   else
     norm_tree<1><<<rows, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
@@ -285,7 +290,7 @@ at::Tensor qwen35_reference_norm_cuda(const at::Tensor& x, const at::Tensor& gam
         nullptr,
         nullptr,
         nullptr,
-        NormRotary{});
+        NormRotary<int32_t>{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -312,10 +317,10 @@ at::Tensor qwen35_reference_norm_rope_cuda(const at::Tensor& x,
   TORCH_CHECK(cos.is_cuda() && sin.is_cuda() && positions.is_cuda() && cos.device() == x.device() &&
                   sin.device() == x.device() && positions.device() == x.device() &&
                   cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16 &&
-                  positions.scalar_type() == at::kLong && cos.dim() == 2 && cos.size(1) == half &&
-                  cos.sizes() == sin.sizes() && cos.is_contiguous() && sin.is_contiguous() &&
-                  positions.is_contiguous() && positions.dim() == 1 &&
-                  positions.numel() == tokens && cos.size(0) > 0,
+                  (positions.scalar_type() == at::kInt || positions.scalar_type() == at::kLong) &&
+                  cos.dim() == 2 && cos.size(1) == half && cos.sizes() == sin.sizes() &&
+                  cos.is_contiguous() && sin.is_contiguous() && positions.is_contiguous() &&
+                  positions.dim() == 1 && positions.numel() == tokens && cos.size(0) > 0,
               "Invalid Qwen3.5 norm+rope tables/positions");
   int threads = 1;
   while (threads < width && threads < 1024)
@@ -325,31 +330,34 @@ at::Tensor qwen35_reference_norm_rope_cuda(const at::Tensor& x,
   const bool vector = width % 4 == 0 && x.stride(0) % 4 == 0 && x.stride(1) % 4 == 0 &&
                       reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 8 == 0 &&
                       reinterpret_cast<uintptr_t>(gamma.const_data_ptr()) % 8 == 0;
-  auto launch = [&]<int V>() {
-    norm_tree<V, false, false, true><<<rows, threads / V, 0, at::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(gamma.const_data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()),
-        rows,
-        width,
-        heads,
-        x.stride(0),
-        x.stride(1),
-        static_cast<float>(eps),
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        NormRotary{reinterpret_cast<const __nv_bfloat16*>(cos.const_data_ptr()),
-                   reinterpret_cast<const __nv_bfloat16*>(sin.const_data_ptr()),
-                   positions.const_data_ptr<int64_t>(),
-                   int(rotary),
-                   int(cos.size(0))});
-  };
-  if (vector)
-    launch.template operator()<4>();
-  else
-    launch.template operator()<1>();
+  dispatch_token_dtype(positions.scalar_type(), [&]<typename Token>() {
+    auto launch = [&]<int V>() {
+      norm_tree<V, false, false, true, Token>
+          <<<rows, threads / V, 0, at::cuda::getCurrentCUDAStream()>>>(
+              reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr()),
+              reinterpret_cast<const __nv_bfloat16*>(gamma.const_data_ptr()),
+              reinterpret_cast<__nv_bfloat16*>(out.mutable_data_ptr()),
+              rows,
+              width,
+              heads,
+              x.stride(0),
+              x.stride(1),
+              static_cast<float>(eps),
+              nullptr,
+              nullptr,
+              nullptr,
+              nullptr,
+              NormRotary<Token>{reinterpret_cast<const __nv_bfloat16*>(cos.const_data_ptr()),
+                                reinterpret_cast<const __nv_bfloat16*>(sin.const_data_ptr()),
+                                positions.const_data_ptr<Token>(),
+                                int(rotary),
+                                int(cos.size(0))});
+    };
+    if (vector)
+      launch.template operator()<4>();
+    else
+      launch.template operator()<1>();
+  });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
@@ -401,7 +409,7 @@ qwen35_reference_residual_norm_cuda(const at::Tensor& x,
         reinterpret_cast<__nv_bfloat16*>(updated.mutable_data_ptr()),
         quantized ? reinterpret_cast<__nv_fp8_e4m3*>(quantized->first.mutable_data_ptr()) : nullptr,
         quantized ? quantized->second.mutable_data_ptr<float>() : nullptr,
-        NormRotary{});
+        NormRotary<int32_t>{});
   };
   const bool vector = width % 4 == 0 && reinterpret_cast<uintptr_t>(x.const_data_ptr()) % 8 == 0 &&
                       reinterpret_cast<uintptr_t>(addition.const_data_ptr()) % 8 == 0 &&

@@ -3,6 +3,7 @@
 /// Includes encoder attention, ColBERT query-key selection, and native linear paths.
 
 #pragma once
+#include "helpers/token_dtype.h"
 #include "bridge.h"
 #include "models/model.h"
 #include "helpers/options.h"
@@ -627,16 +628,18 @@ struct Bert : infinity::Model {
     const auto mask_token = options.integer("_colbert_mask_token", -1);
     if (options.boolean("_multi_vector", false) && query_marker >= 0 && mask_token >= 0 &&
         input.host_ids.defined()) {
-      const auto* host = input.host_ids.const_data_ptr<int64_t>();
-      for (int64_t row = 0; row < input.batch; ++row) {
-        const auto begin = input.offsets[row], end = input.offsets[row + 1];
-        const bool query = end - begin > 1 && host[begin + 1] == query_marker;
-        for (int64_t token = begin; token < end; ++token)
-          if (!query || host[token] != mask_token)
-            selected_keys.push_back(token);
-        max_keys = std::max(max_keys, int64_t(selected_keys.size()) - key_offsets.back());
-        key_offsets.push_back(selected_keys.size());
-      }
+      ::infinity::dispatch_token_dtype(input.host_ids.scalar_type(), [&]<typename Token>() {
+        const auto* host = input.host_ids.const_data_ptr<Token>();
+        for (int64_t row = 0; row < input.batch; ++row) {
+          const auto begin = input.offsets[row], end = input.offsets[row + 1];
+          const bool query = end - begin > 1 && host[begin + 1] == query_marker;
+          for (int64_t token = begin; token < end; ++token)
+            if (!query || host[token] != mask_token)
+              selected_keys.push_back(token);
+          max_keys = std::max(max_keys, int64_t(selected_keys.size()) - key_offsets.back());
+          key_offsets.push_back(selected_keys.size());
+        }
+      });
       if (selected_keys.size() != static_cast<size_t>(tokens)) {
         key_indices = at::tensor(selected_keys, at::TensorOptions().dtype(at::kLong)).to(device);
         key_cumulative = at::tensor(key_offsets, at::TensorOptions().dtype(at::kInt)).to(device);

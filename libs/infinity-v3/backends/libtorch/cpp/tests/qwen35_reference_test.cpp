@@ -432,21 +432,23 @@ void norm_rope_fixture(c10::Device device) {
         c.rotary == c.width
             ? rotated
             : at::cat({rotated, normalized.narrow(-1, c.rotary, c.width - c.rotary)}, -1);
-    auto actual =
-        infinity::qwen35_reference_norm_rope_cuda(x, gamma, cos, sin, positions, c.rotary, 1e-6);
-    TORCH_CHECK(at::equal(actual, expected) && actual.is_contiguous() &&
-                    actual.sizes() == expected.sizes() && at::equal(x, frozen_x) &&
-                    at::equal(gamma, frozen_gamma),
-                "Fused Qwen norm+rope changed bits width=",
-                c.width,
-                " rotary=",
-                c.rotary,
-                " tokens=",
-                c.tokens,
-                " heads=",
-                c.heads,
-                " unaligned=",
-                c.unaligned);
+    for (auto position_dtype : {at::kInt, at::kLong}) {
+      auto actual = infinity::qwen35_reference_norm_rope_cuda(
+          x, gamma, cos, sin, positions.to(position_dtype), c.rotary, 1e-6);
+      TORCH_CHECK(at::equal(actual, expected) && actual.is_contiguous() &&
+                      actual.sizes() == expected.sizes() && at::equal(x, frozen_x) &&
+                      at::equal(gamma, frozen_gamma),
+                  "Fused Qwen norm+rope changed bits width=",
+                  c.width,
+                  " rotary=",
+                  c.rotary,
+                  " tokens=",
+                  c.tokens,
+                  " heads=",
+                  c.heads,
+                  " unaligned=",
+                  c.unaligned);
+    }
   }
   std::cout << "Fused Qwen norm+partial-RoPE matches norm then rotary bit for bit\n";
 }

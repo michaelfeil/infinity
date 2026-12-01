@@ -32,9 +32,9 @@ struct InfinityTorchAudio {
 
 /// Borrowed compact token rows and maps between compact and logical token layouts.
 struct InfinityTorchRadix {
-  const int64_t* ids;
-  const int64_t* types;
-  const int64_t* positions;
+  const int32_t* ids;
+  const int32_t* types;
+  const int32_t* positions;
   const int64_t* scatter;
   const int64_t* fold;
   int64_t compact_tokens;
@@ -123,9 +123,9 @@ infinity_torch_decision_counts(void*, const InfinityTorchDecision*, size_t count
 /// Synchronously write concatenated request logits and one action probability per sequence.
 /// Capacity counts logit floats; inputs and output buffers remain valid throughout the call.
 int32_t infinity_torch_decide(void*,
-                              const int64_t* ids,
-                              const int64_t* types,
-                              const int64_t* positions,
+                              const int32_t* ids,
+                              const int32_t* types,
+                              const int32_t* positions,
                               const int32_t* cumulative,
                               int64_t batch,
                               int64_t max_sequence,
@@ -141,9 +141,9 @@ int32_t infinity_torch_decide(void*,
 /// Perform synchronous decisions with optional compact
 /// causal-prefix maps; null maps disable sharing.
 int32_t infinity_torch_decide_radix(void*,
-                                    const int64_t* ids,
-                                    const int64_t* types,
-                                    const int64_t* positions,
+                                    const int32_t* ids,
+                                    const int32_t* types,
+                                    const int32_t* positions,
                                     const int32_t* cumulative,
                                     int64_t batch,
                                     int64_t max_sequence,
@@ -161,9 +161,9 @@ int32_t infinity_torch_decide_radix(void*,
 /// Capacity counts float elements, including repetitions; input
 /// boundaries delimit unpadded sequences.
 int32_t infinity_torch_forward(void*,
-                               const int64_t* ids,
-                               const int64_t* types,
-                               const int64_t* positions,
+                               const int32_t* ids,
+                               const int32_t* types,
+                               const int32_t* positions,
                                const int32_t* cumulative,
                                int64_t batch,
                                int64_t max_sequence,
@@ -182,9 +182,9 @@ int32_t infinity_torch_forward(void*,
 // A separate entry point preserves the existing packed C ABI for callers that
 // do not provide radix maps. Maps never contain padded or unused compact rows.
 int32_t infinity_torch_forward_radix(void*,
-                                     const int64_t* ids,
-                                     const int64_t* types,
-                                     const int64_t* positions,
+                                     const int32_t* ids,
+                                     const int32_t* types,
+                                     const int32_t* positions,
                                      const int32_t* cumulative,
                                      int64_t batch,
                                      int64_t max_sequence,
@@ -205,9 +205,9 @@ int32_t infinity_torch_forward_radix(void*,
 // Inputs are staged during this call; caller storage can be released on return.
 // Wait before reading results, then destroy the lease after copying them out.
 void* infinity_torch_forward_submit(void* handle,
-                                    const int64_t* ids,
-                                    const int64_t* types,
-                                    const int64_t* positions,
+                                    const int32_t* ids,
+                                    const int32_t* types,
+                                    const int32_t* positions,
                                     const int32_t* cumulative,
                                     int64_t batch,
                                     int64_t max_sequence,

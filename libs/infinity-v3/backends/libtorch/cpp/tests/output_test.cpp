@@ -78,10 +78,11 @@ void native_allocator_error_test(const at::Device& device, int pressure = 0) {
     weight(root + "mlp.down_proj.weight", {16, 24});
   }
   if (bounded_staging)
-    TORCH_CHECK(infinity_torch_option(engine.get(), "_output_staging_max_bytes", "256") == 0,
+    TORCH_CHECK(infinity_torch_option(engine.get(), "_output_staging_max_bytes", "200") == 0,
                 infinity_torch_error());
   TORCH_CHECK(infinity_torch_ready(engine.get()) == 0, infinity_torch_error());
-  int64_t ids[] = {3, 4, 5, 6}, types[4]{}, positions[] = {0, 1, 2, 3}, row = 0;
+  int32_t ids[] = {3, 4, 5, 6}, types[4]{}, positions[] = {0, 1, 2, 3};
+  int64_t row = 0;
   int32_t offsets[] = {0, 4};
   auto valid = [&] {
     std::unique_ptr<void, decltype(&infinity_torch_output_destroy)> output(
@@ -149,7 +150,7 @@ void native_allocator_error_test(const at::Device& device, int pressure = 0) {
     const auto sequences = infinity::pinned_host_page_size() / (4 * 16 * sizeof(float)) + 1;
     TORCH_CHECK(sequences <= static_cast<size_t>(std::numeric_limits<int32_t>::max() / 4),
                 "Host page geometry is unrepresentable");
-    std::vector<int64_t> packed_ids(4 * sequences), packed_types(4 * sequences),
+    std::vector<int32_t> packed_ids(4 * sequences), packed_types(4 * sequences),
         packed_positions(4 * sequences);
     std::vector<int32_t> packed_offsets(sequences + 1);
     std::vector<int64_t> raw_rows(sequences);
@@ -228,8 +229,8 @@ void native_allocator_error_test(const at::Device& device, int pressure = 0) {
     TORCH_CHECK(before, infinity_torch_error());
     std::array<float, 16> saved;
     std::copy_n(before, 16, saved.begin());
-    // A retains128 output+112 input bytes. B's empty result needs8 bytes;
-    // its first32-byte input pin cannot fit until the held result is released.
+    // A retains 128 output + 56 input bytes. B's empty result needs 8 bytes;
+    // its first 16-byte input pin cannot fit until the held result is released.
     auto rejected = infinity_torch_forward_submit(engine.get(),
                                                   ids,
                                                   types,
@@ -272,7 +273,7 @@ void native_allocator_error_test(const at::Device& device, int pressure = 0) {
                                                      device.index());
   try {
     int32_t huge[] = {0, 4000000};
-    std::vector<int64_t> real_input(4000000, 0);
+    std::vector<int32_t> real_input(4000000, 0);
     std::unique_ptr<void, decltype(&infinity_torch_output_destroy)> rejected(
         infinity_torch_forward_submit(engine.get(),
                                       real_input.data(),

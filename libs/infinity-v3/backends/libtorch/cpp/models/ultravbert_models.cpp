@@ -162,8 +162,9 @@ public:
     for (const auto& image : input.images) {
       auto value = vision(image);
       TORCH_CHECK(image.token_count == value.size(0), "UltraVBERT image token count mismatch");
-      indices.push_back(at::arange(
-          image.token_start, image.token_start + image.token_count, input.ids.options()));
+      indices.push_back(at::arange(image.token_start,
+                                   image.token_start + image.token_count,
+                                   input.ids.options().dtype(at::kLong)));
       features.push_back(value);
     }
     return decoder_visual_forward(*text, input, at::cat(indices), at::cat(features));

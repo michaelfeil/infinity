@@ -1421,9 +1421,10 @@ public:
     layout->suffix_cumulative = at::tensor(suffixes, input.cumulative.options());
     layout->kv_cumulative = at::tensor(kv, input.cumulative.options());
     layout->history_cumulative = at::tensor(layout->history_offsets, input.cumulative.options());
-    layout->cache_sources = at::tensor(sources, input.ids.options());
+    layout->cache_sources = at::tensor(sources, input.ids.options().dtype(at::kLong));
     if (block_paged && device.is_cuda() && !sources.empty())
-      layout->pages = prepare_block_pages(prefixes, suffixes, sources, input.ids.options());
+      layout->pages =
+          prepare_block_pages(prefixes, suffixes, sources, input.ids.options().dtype(at::kLong));
     input.block_layout = std::move(layout);
   }
 

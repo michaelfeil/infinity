@@ -29,7 +29,7 @@ using namespace infinity;
 
 namespace {
 void input_descriptor_test() {
-  int64_t data[64]{};
+  int32_t data[64]{};
   int32_t offsets[] = {0, 32, 64};
   float payload = 0;
   uint8_t mask = 1;
@@ -347,7 +347,8 @@ void output_capacity_bridge_test() {
   TORCH_CHECK(infinity_torch_ready(handle) == 0, infinity_torch_error());
   // Legacy estimate options must not reject valid requests or alter their results.
   // A one-byte cap rejected this same forward before the heuristic was removed.
-  int64_t ids[] = {3, 4, 5, 6}, types[4]{}, positions[] = {0, 1, 0, 1}, pooled = 0;
+  int32_t ids[] = {3, 4, 5, 6}, types[4]{}, positions[] = {0, 1, 0, 1};
+  int64_t pooled = 0;
   int32_t cumulative[] = {0, 2, 4};
   // Preserve subset order, duplicate selections, mean pooling and mixed raw output.
   auto readout = [&](int pool, std::vector<int64_t> selected, std::vector<int64_t> raw) {
@@ -581,11 +582,12 @@ void output_capacity_bridge_test() {
                                       0,
                                       &huge_audio,
                                       1));
-  TORCH_CHECK(infinity_torch_option(handle, "_input_upload_max_bytes", "108") == 0,
+  TORCH_CHECK(infinity_torch_option(handle, "_input_upload_max_bytes", "60") == 0,
               infinity_torch_error());
   auto fake_indices = reinterpret_cast<const int64_t*>(uintptr_t(1));
+  auto fake_tokens = reinterpret_cast<const int32_t*>(uintptr_t(1));
   InfinityTorchRadix fake_radix{
-      fake_indices, fake_indices, fake_indices, fake_indices, fake_indices, 4};
+      fake_tokens, fake_tokens, fake_tokens, fake_indices, fake_indices, 4};
   budget_error(infinity_torch_forward_radix(handle,
                                             ids,
                                             types,
@@ -2090,7 +2092,7 @@ void native_engine_stream_test(const c10::Device& device) {
                                           0) == 0,
                     infinity_torch_error());
       TORCH_CHECK(infinity_torch_ready(handle) == 0, infinity_torch_error());
-      std::array<int64_t, 4> a = {3, 4, 5, 6}, b = {7, 4, 5, 8}, types{}, positions = {0, 1, 2, 3};
+      std::array<int32_t, 4> a = {3, 4, 5, 6}, b = {7, 4, 5, 8}, types{}, positions = {0, 1, 2, 3};
       int32_t ends[] = {0, 4};
       int64_t selected[] = {0};
       auto submit = [&](const auto& ids) {
@@ -2555,8 +2557,8 @@ void native_reconfigure_test(const c10::Device& device) {
               infinity_torch_error());
   upload();
   TORCH_CHECK(infinity_torch_ready(handle) == 0, infinity_torch_error());
-  int64_t ids[] = {3, 4, 5, 6}, types[] = {0, 0, 0, 0}, positions[] = {0, 1, 2, 3},
-          selected[] = {0};
+  int32_t ids[] = {3, 4, 5, 6}, types[] = {0, 0, 0, 0}, positions[] = {0, 1, 2, 3};
+  int64_t selected[] = {0};
   int32_t ends[] = {0, 4};
   float output[16];
   auto forward = [&] {
@@ -2653,7 +2655,8 @@ void probe_cache_test() {
                                       0) == 0,
                 infinity_torch_error());
   TORCH_CHECK(infinity_torch_ready(handle) == 0, infinity_torch_error());
-  int64_t ids[] = {1, 2, 3}, types[] = {0, 0, 0}, positions[] = {0, 1, 2}, selection[] = {0};
+  int32_t ids[] = {1, 2, 3}, types[] = {0, 0, 0}, positions[] = {0, 1, 2};
+  int64_t selection[] = {0};
   int32_t cumulative[] = {0, 3};
   float result[16];
   auto forward = [&] {
