@@ -268,8 +268,9 @@ at::Tensor infinity_fa4(const at::Tensor& query,
   auto* native = bundle(q, operand_dtype);
   if (!native || !(native->modes & (1 << mode)))
     return {};
-  // Blackwell's dedicated d256 kernel derives K/V offsets from Q boundaries.
-  if (d == 256 && at::cuda::getDeviceProperties(q.get_device())->major == 10 &&
+  // Blackwell's dedicated non-local d256 kernel derives K/V offsets from Q boundaries.
+  if (d == 256 && !profiles[mode].local &&
+      at::cuda::getDeviceProperties(q.get_device())->major == 10 &&
       (q.size(0) != k.size(0) || cu_q.const_data_ptr() != cu_k.const_data_ptr()))
     return {};
   c10::cuda::CUDAGuard guard(q.device());

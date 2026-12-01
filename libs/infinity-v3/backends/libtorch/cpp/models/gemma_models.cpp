@@ -1316,21 +1316,62 @@ class Gemma final : public Model {
     return fallback;
   }
 
+  /// Keep each source row intact. A non-source row contributes only its suffix queries and
+  /// the visible tail of its source prefix, aligned by bottom-right causal attention.
+  void prepare_compact_sliding_window(const PackedInput& input,
+                                      const std::vector<int64_t>& compact_starts,
+                                      int64_t window,
+                                      BlockSlidingWindow& sliding) const {
+    std::vector<int32_t> queries{0}, keys{0};
+    std::vector<int64_t> kv_rows;
+    for (int64_t row = 0; row < input.batch; ++row) {
+      const auto source = input.block_prefix_sources[row];
+      const auto start = compact_starts[row];
+      const auto length = compact_starts[row + 1] - start;
+      if (length == 0)
+        continue;
+      const auto prefix = input.block_prefix_lengths[row];
+      const auto history = source == row ? 0 : std::min(prefix, window - 1);
+      const auto history_end = compact_starts[source] + prefix;
+      for (auto token = history_end - history; token < history_end; ++token)
+        kv_rows.push_back(token);
+      for (auto token = start; token < start + length; ++token)
+        kv_rows.push_back(token);
+      // Every key segment is at most as long as its original logical row.
+      queries.push_back(queries.back() + length);
+      keys.push_back(keys.back() + history + length);
+      sliding.max_query = std::max(sliding.max_query, length);
+      sliding.max_kv = std::max(sliding.max_kv, history + length);
+    }
+    sliding.query_cumulative = at::tensor(queries, input.cumulative.options());
+    sliding.kv_cumulative = at::tensor(keys, input.cumulative.options());
+    sliding.kv_rows = at::tensor(kv_rows, input.ids.options().dtype(at::kLong));
+  }
+
   /// Publish request-local compact projection rows for text-only blocks whose validated sources
-  /// share a prefix. Sources select representatives, suffixes always stay independent, and the
-  /// attention row gathers prepared by the caller remain in full logical order.
-  bool compact_block_prefixes(PackedInput& input) const {
+  /// share a prefix. Sources select representatives, suffixes stay independent, and full-attention
+  /// row gathers remain in logical order.
+  bool compact_block_prefixes(PackedInput& input, BlockLayout& layout) const {
     if (!input.images.empty() || !input.audios.empty() || input.multimodal_positions.defined() ||
         input.block_prefix_sources.size() != size_t(input.batch))
       return false;
     // prepare_block_layout derives unique prefix gathers only for shared validated sources; that
     // layout replaces the second source scan as the compaction eligibility signal.
-    if (!input.block_layout || !input.block_layout->unique_prefix_rows.defined())
+    if (!layout.unique_prefix_rows.defined())
       return false;
     const auto tokens = input.ids.numel();
     std::vector<int64_t> scatter(tokens, -1), fold;
     fold.reserve(tokens);
+    // All sliding layers use the model's configured window.
+    const auto sliding =
+        std::find_if(stack.begin(), stack.end(), [](const Layer& layer) { return layer.sliding; });
+    const bool prepare_sliding = device.is_cuda() && sliding != stack.end();
+    std::vector<int64_t> compact_starts;
+    if (prepare_sliding)
+      compact_starts.reserve(input.batch + 1);
     for (int64_t row = 0; row < input.batch; ++row) {
+      if (prepare_sliding)
+        compact_starts.push_back(fold.size());
       const int64_t start = input.offsets[row], length = input.offsets[row + 1] - start,
                     prefix = input.block_prefix_lengths[row],
                     source = input.block_prefix_sources[row];
@@ -1362,6 +1403,10 @@ class Gemma final : public Model {
     input.compact_types = input.types.index_select(0, gather);
     input.scatter_unfold = at::tensor(scatter, index_options);
     input.fold_gather = std::move(gather);
+    if (prepare_sliding) {
+      compact_starts.push_back(fold.size());
+      prepare_compact_sliding_window(input, compact_starts, sliding->window, layout.sliding);
+    }
     return true;
   }
 
@@ -1471,8 +1516,9 @@ class Gemma final : public Model {
       layout->unique_prefix_cumulative = at::tensor(unique_cumulative, input.cumulative.options());
       layout->prefix_unfold = at::tensor(unfold, input.ids.options().dtype(at::kLong));
     }
+    const bool compacted = compact_block_prefixes(input, *layout);
     input.block_layout = std::move(layout);
-    return compact_block_prefixes(input);
+    return compacted;
   }
 
 public:
@@ -2160,6 +2206,8 @@ public:
     bool pooled_rows_selected = false;
     for (int64_t i = 0; i < layers; ++i) {
       const auto& layer = stack[i];
+      const bool compact_sliding =
+          internal_compaction && layer.sliding && input.block_layout->sliding.kv_rows.defined();
       auto p = layer.p;
       auto normalized = norm(states, p + "input_layernorm");
 
@@ -2243,11 +2291,13 @@ public:
 #endif
       if (!fused_qk_rotary)
         q = norm(q, p + "self_attn.q_norm");
-      // Shared layers project their own queries but reuse the preceding producer's complete logical
-      // K/V for the same sliding/global category. Preserve that producer
-      // layer index for prefix lookup.
+      // Shared layers reuse their producer's K/V in the same compact or logical row order.
+      // Preserve that producer layer index for prefix lookup.
       if (layer.shared) {
-        q = radix_unfold(fused_qk_rotary ? q : rotate(q, layer, positions), input);
+        if (!fused_qk_rotary)
+          q = rotate(q, layer, positions);
+        if (!compact_sliding)
+          q = radix_unfold(q, input);
         k = shared[layer.sliding].first;
         v = shared[layer.sliding].second;
         TORCH_CHECK(k.defined(), "Missing shared Gemma KV states at layer ", i);
@@ -2283,24 +2333,40 @@ public:
         }
         if (!legacy && !fused_qkv_norm)
           v = norm(v, "", true);
-        auto full = radix_unfold_qkv(q, k, v, input);
-        q = full[0];
-        k = full[1];
-        v = full[2];
-        // Publish unfolded K/V only after per-head transforms. Later shared layers require logical
-        // token rows even if this layer projected compact representatives.
+        if (!compact_sliding) {
+          auto full = radix_unfold_qkv(q, k, v, input);
+          q = full[0];
+          k = full[1];
+          v = full[2];
+        }
         if (layer.store) {
           shared[layer.sliding] = {k, v};
           producers[layer.sliding] = i;
         }
       }
 
-      auto output =
-          radix_fold(
-              attention(
-                  q, k, v, input, layer, is_causal, layer.shared ? producers[layer.sliding] : i),
-              input)
-              .reshape({tokens, heads * layer.dim});
+      at::Tensor output;
+      if (compact_sliding) {
+        const auto& window = input.block_layout->sliding;
+        output = packed_cuda_attention(q,
+                                       k.index_select(0, window.kv_rows),
+                                       v.index_select(0, window.kv_rows),
+                                       window.query_cumulative,
+                                       window.kv_cumulative,
+                                       window.max_query,
+                                       window.max_kv,
+                                       1.0,
+                                       true,
+                                       layer.window - 1,
+                                       0,
+                                       true);
+      } else {
+        output = radix_fold(
+            attention(
+                q, k, v, input, layer, is_causal, layer.shared ? producers[layer.sliding] : i),
+            input);
+      }
+      output = output.reshape({tokens, heads * layer.dim});
 
       if (output_rows.defined() && i + 1 == layers && !radix_enabled(input)) {
         output = output.index_select(0, output_rows);
