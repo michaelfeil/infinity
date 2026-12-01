@@ -506,6 +506,8 @@ int main(int argc, char** argv) {
   auto bias = (at::randn({192}, options) * 0.05).to(at::kBFloat16);
   TORCH_CHECK(at::equal(linear.forward(input, bias), output + bias),
               "MXFP8 bias must be added after model-dtype GEMM rounding");
+  TORCH_CHECK(at::equal(linear.forward_quantized(qi.values, qi.scales, bias), output + bias),
+              "Reusing MXFP8 rows changed projection or bias rounding");
 
   auto rowwise = infinity::fp8_quantize_rows(input);
   bool rejected = false;
