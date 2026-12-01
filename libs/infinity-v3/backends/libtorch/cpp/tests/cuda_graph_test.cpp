@@ -56,34 +56,6 @@ void prefix_input_test() {
   }
 }
 
-void block_input_expansion_test() {
-  const auto options = at::TensorOptions().device(at::kCUDA).dtype(at::kLong);
-  const auto compact = at::arange(90, options).reshape({3, 30});
-  std::vector<TokenCopySpan> spans;
-  std::vector<int64_t> indices;
-  // Cross the launch chunk boundary with unequal span lengths and repeated sources.
-  for (int64_t row = 0; row < 70; ++row) {
-    const auto start = row % 7, count = row % 23 + 1;
-    spans.push_back({start, int64_t(indices.size()), count});
-    for (int64_t token = start; token < start + count; ++token)
-      indices.push_back(token);
-  }
-  const auto expected = compact.index_select(1, at::tensor(indices, options));
-  const auto expanded = expand_block_inputs(compact, indices.size(), spans);
-  TORCH_CHECK(at::equal(expanded.ids, expected.select(0, 0)) &&
-                  at::equal(expanded.positions, expected.select(0, 1)) &&
-                  at::equal(expanded.types, expected.select(0, 2)),
-              "Block token expansion changed fields or repeated prefix order");
-  ++spans.back().output;
-  bool rejected = false;
-  try {
-    expand_block_inputs(compact, indices.size(), spans);
-  } catch (const c10::Error&) {
-    rejected = true;
-  }
-  TORCH_CHECK(rejected, "Block token expansion accepted a gap");
-}
-
 void prefix_state_copy_test() {
   std::vector<at::Tensor> targets, sources, expected;
   const at::ScalarType types[] = {at::kByte, at::kShort, at::kFloat, at::kDouble};
@@ -963,7 +935,6 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::string(argv[1]) == "prefix-input") {
     prefix_input_test();
-    block_input_expansion_test();
     return 0;
   }
   prefix_state_copy_test();

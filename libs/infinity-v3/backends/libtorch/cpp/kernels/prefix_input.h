@@ -22,13 +22,4 @@ PrefixInputs pack_prefix_inputs(const at::Tensor& ids,
                                 std::span<const int32_t> full,
                                 std::span<const int32_t> suffix,
                                 std::span<const int64_t> hits);
-
-/// Copy a span of each token field from a compact upload to logical token order.
-struct TokenCopySpan {
-  int64_t input = 0, output = 0, count = 0;
-};
-
-PrefixInputs expand_block_inputs(const at::Tensor& compact,
-                                 int64_t tokens,
-                                 std::span<const TokenCopySpan> spans);
 }
