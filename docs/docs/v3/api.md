@@ -12,6 +12,6 @@ See [supported models and configuration](docs/supported-models.md),
 [decision inputs](docs/cli.md#structured-decision-inputs) and
 [embedding response formats](docs/embedding-tensors.md).
 
-HTTP responses of at least 96 KiB use zstd level 1 when the client advertises
+HTTP responses of at least 48 KiB use zstd level 1 when the client advertises
 `Accept-Encoding: zstd`. Set `INFINITY_DISABLE_RESPONSE_COMPRESSION=1` before
 starting the server to opt out. Responses with an unknown size stream as-is.

@@ -5,7 +5,7 @@ use tower_http::compression::{CompressionLayer, CompressionLevel, Predicate};
 
 const DISABLE_RESPONSE_COMPRESSION: &str =
     infinity_v3_config::infinity_env!("DISABLE_RESPONSE_COMPRESSION");
-const MIN_RESPONSE_BYTES: u64 = 96 * 1024;
+const MIN_RESPONSE_BYTES: u64 = 48 * 1024;
 
 pub(super) fn apply(router: Router) -> Router {
     let disable = std::env::var(DISABLE_RESPONSE_COMPRESSION);
