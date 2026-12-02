@@ -57,7 +57,7 @@ bool compact_moe_router_enabled() {
   static const bool enabled = [] {
     const auto* setting = std::getenv(INFINITY_ENV("TORCH_COMPACT_MOE_ROUTER"));
     if (!setting)
-      return false;
+      return true;
     const std::string_view value(setting);
     TORCH_CHECK(value == "0" || value == "1", "TORCH_COMPACT_MOE_ROUTER must be 0 or 1");
     return value == "1";
@@ -437,14 +437,11 @@ class Gemma final : public Model {
       auto root = at::scalar_tensor(1. / std::sqrt(double(hidden)), residual.options());
       routing = ((norm(residual, "", true) * root) * w(p + "router.scale")).to(at::kFloat);
     }
-    // Preserve original FP32 accumulation with the logical-shape plan while
-    // computing only actual compact router rows. Unsupported plans retain
-    // the original logical-row ATen projection through the helper fallback.
     const auto& router_matrix = weight(router_f32, prefix + p + "router.proj.weight");
-    // Shared prefixes already have compact activations. Project them once in
-    // FP32 even if the selected attention provider uses packed K/V.
+    // OneJev shared-prefix activations are already compact. Route those rows
+    // directly in FP32. The logical-shape path remains available for rollback.
     const bool compact_router =
-        packed.block_layout && packed.block_layout->compact_moe_router && radix_enabled(packed);
+        packed.block_layout && radix_enabled(packed) && compact_moe_router_enabled();
     auto logits = !compact_router && (radix_enabled(packed) || packed.prefix)
                       ? linear_radix_projection(routing, p + "router.proj", packed, router_matrix)
                       : at::linear(routing, router_matrix);
@@ -1597,7 +1594,6 @@ class Gemma final : public Model {
                              return !layer.sliding && layer.dim == 512;
                            });
     layout->wide_gqa = wide_text && wide_gqa_enabled();
-    layout->compact_moe_router = wide_text && compact_moe_router_enabled();
     std::vector<int32_t> prefixes{0}, suffixes{0}, kv{0};
     std::vector<int64_t> prefix_rows, suffix_rows;
     for (int64_t row = 0; row < input.batch; ++row) {
