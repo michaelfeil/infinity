@@ -69,9 +69,5 @@ text-only Gemma 4 OneJev requests on SM100 with shared prefixes. Standard
 attention handles requests without compatible pages or a paged bundle.
 Set `INFINITY_TORCH_WIDE_GQA512=0` to roll back to standard attention.
 
-Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` if you also want the
-bundle's packed kernel for eligible requests without pages. With that setting,
-`INFINITY_TORCH_WIDE_GQA512_FP8=1` enables E4M3 Q/K/V for eligible layers.
-
 The initial wide GQA exports and FP8 kernel adaptations are from
 [Baseten BEIv3 #43](https://github.com/basetenlabs/BEIv3/pull/43).

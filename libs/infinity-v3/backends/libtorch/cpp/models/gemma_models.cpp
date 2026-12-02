@@ -120,8 +120,6 @@ class Gemma final : public Model {
     /// reuse. k_equals_v ties projections before key normalization/rotary transforms.
     bool sliding, shared, store, k_equals_v;
     at::Tensor cos, sin;
-    std::array<float, 3> wide_inverse_scales{};
-    at::Tensor wide_descales;
   };
 
   std::vector<Layer> stack;
@@ -1060,6 +1058,11 @@ class Gemma final : public Model {
     return at::cat({a * cos - b * sin, b * cos + a * sin}, -1).to(x.scalar_type());
   }
 
+  bool supports_paged_global(const Layer& layer) const {
+    return !layer.sliding && layer.dim == 512 && dtype == at::kBFloat16 &&
+           wide_gqa_paged_available(device, heads, layer.kv);
+  }
+
   /// Full-attention block mask: prefix queries attend only their row's prefix; suffix queries
   /// attend the row's prefix and suffix; both are noncausal. CPU evaluates rows directly; CUDA
   /// uses two packed varlen noncausal calls over request-local row gathers.
@@ -1072,12 +1075,7 @@ class Gemma final : public Model {
                                   bool compact = false) const {
     TORCH_CHECK(input.block_layout, "Missing Gemma block layout");
     const auto& layout = *input.block_layout;
-    const auto provider = select_wide_gqa_provider(q,
-                                                   k,
-                                                   layout.wide_gqa,
-                                                   compact && layout.wide_pages.gather.defined(),
-                                                   layer.wide_descales.defined());
-    if (provider == WideGqaProvider::Paged) {
+    if (compact && layout.wide_pages.gather.defined() && supports_paged_global(layer)) {
       return wide_gqa_paged(q,
                             k,
                             v,
@@ -1087,7 +1085,6 @@ class Gemma final : public Model {
                             layout.wide_pages.subpage_table,
                             scale);
     }
-    const bool use_gqa = provider == WideGqaProvider::Packed;
     if (!device.is_cuda()) {
       std::vector<at::Tensor> outputs;
       outputs.reserve(input.batch);
@@ -1127,22 +1124,15 @@ class Gemma final : public Model {
     const auto& suffix_rows = compact ? layout.compact_suffix_rows : layout.suffix_rows;
     const auto& suffix_kv_rows = compact ? layout.compact_suffix_kv_rows : layout.suffix_kv_rows;
     const auto& cumulative = shared ? layout.unique_prefix_cumulative : layout.prefix_cumulative;
-    const auto descales = use_gqa ? layer.wide_descales : at::Tensor{};
-    const bool fp8 = descales.defined();
-    const auto q_rows = fp8 ? wide_gqa_quantize(q, layer.wide_inverse_scales[0]) : q;
-    const auto k_rows = fp8 ? wide_gqa_quantize(k, layer.wide_inverse_scales[1]) : k;
-    const auto v_rows = fp8 ? wide_gqa_quantize(v, layer.wide_inverse_scales[2]) : v;
     auto attend = [&](const at::Tensor& query_rows,
                       const at::Tensor& key_rows,
                       const at::Tensor& cu_q,
                       const at::Tensor& cu_k,
                       int64_t max_q,
                       int64_t max_k) {
-      auto queries = q_rows.index_select(0, query_rows);
-      auto keys = k_rows.index_select(0, key_rows);
-      auto values = v_rows.index_select(0, key_rows);
-      if (use_gqa)
-        return wide_gqa(queries, keys, values, cu_q, cu_k, scale, descales);
+      auto queries = q.index_select(0, query_rows);
+      auto keys = k.index_select(0, key_rows);
+      auto values = v.index_select(0, key_rows);
       return packed_cuda_attention(
           queries, keys, values, cu_q, cu_k, max_q, max_k, scale, false, -1, -1, true);
     };
@@ -1614,9 +1604,8 @@ class Gemma final : public Model {
       };
       layout.compact_prefix_rows = remap(layout.unique_prefix_rows);
       layout.compact_suffix_rows = remap(layout.suffix_rows);
-      if (layout.wide_gqa && std::any_of(stack.begin(), stack.end(), [&](const Layer& layer) {
-            return !layer.sliding && layer.dim == 512 && !layer.wide_descales.defined() &&
-                   wide_gqa_paged_available(device, heads, layer.kv);
+      if (std::any_of(stack.begin(), stack.end(), [&](const Layer& layer) {
+            return supports_paged_global(layer);
           }))
         prepare_wide_pages(input, scatter, layout);
     }
@@ -1658,12 +1647,6 @@ class Gemma final : public Model {
                     input.block_prefix_sources.size() == size_t(input.batch),
                 "Invalid OneJev block prefix sources");
     auto layout = std::make_shared<BlockLayout>();
-    const bool wide_text = device.is_cuda() && dtype == at::kBFloat16 && input.images.empty() &&
-                           input.audios.empty() && !input.multimodal_positions.defined() &&
-                           std::any_of(stack.begin(), stack.end(), [](const Layer& layer) {
-                             return !layer.sliding && layer.dim == 512;
-                           });
-    layout->wide_gqa = wide_text && wide_gqa_enabled();
     std::vector<int32_t> prefixes{0}, suffixes{0}, kv{0};
     std::vector<int64_t> prefix_rows, suffix_rows;
     for (int64_t row = 0; row < input.batch; ++row) {
@@ -1744,8 +1727,7 @@ class Gemma final : public Model {
     const bool all_full_layers_paged =
         layout->wide_pages.gather.defined() &&
         std::all_of(stack.begin(), stack.end(), [&](const Layer& layer) {
-          return layer.sliding || (layer.dim == 512 && !layer.wide_descales.defined() &&
-                                   wide_gqa_paged_available(device, heads, layer.kv));
+          return layer.sliding || supports_paged_global(layer);
         });
     if (!all_full_layers_paged) {
       std::vector<int64_t> rows;
@@ -2317,24 +2299,6 @@ public:
         layer.cos = angles.cos().to(dtype);
         layer.sin = angles.sin().to(dtype);
       }
-      if (block_bidirectional && !layer.sliding && !layer.shared && layer.dim == 512 &&
-          device.is_cuda() && dtype == at::kBFloat16 &&
-          ((heads == 16 && layer.kv == 2) || (heads == 32 && layer.kv == 4)) &&
-          wide_gqa_packed_enabled() && wide_gqa_fp8_enabled(device)) {
-        // RMS normalization bounds a component by sqrt(d). RoPE combines two
-        // components, so sqrt(2d) bounds a rotated Q/K component before E4M3.
-        const auto rotated_bound = std::sqrt(2.f * layer.dim);
-        const auto scale_bound = [&](const char* name) {
-          return std::max(1e-6f,
-                          weight(norm_scales, prefix + attention + name).abs().max().item<float>());
-        };
-        const auto q_descale = scale_bound("q_norm.weight") * rotated_bound / 448.f;
-        const auto k_descale = scale_bound("k_norm.weight") * rotated_bound / 448.f;
-        const auto v_descale = std::sqrt(float(layer.dim)) / 448.f;
-        layer.wide_inverse_scales = {1.f / q_descale, 1.f / k_descale, 1.f / v_descale};
-        layer.wide_descales = at::tensor({q_descale, k_descale, v_descale},
-                                         at::TensorOptions().dtype(at::kFloat).device(device));
-      }
       stack.push_back(std::move(layer));
     }
   }
@@ -2689,13 +2653,8 @@ public:
       if (compact_readout) {
         const auto& layout = *input.block_layout;
         const auto rows = input.scatter_unfold.index_select(0, output_rows);
-        const auto provider = select_wide_gqa_provider(q,
-                                                       k,
-                                                       layout.wide_gqa,
-                                                       layout.wide_readout_segments.defined(),
-                                                       layer.wide_descales.defined());
         const auto offsets = at::arange(input.batch + 1, layout.suffix_cumulative.options());
-        if (provider == WideGqaProvider::Paged) {
+        if (layout.wide_readout_segments.defined() && supports_paged_global(layer)) {
           const auto& segments = layout.wide_readout_segments;
           output = wide_gqa_paged(q.index_select(0, rows),
                                   k,
@@ -2705,20 +2664,6 @@ public:
                                   layout.wide_pages,
                                   layout.wide_pages.subpage_table.index_select(0, segments),
                                   1.0);
-        } else if (provider == WideGqaProvider::Packed) {
-          const bool fp8 = layer.wide_descales.defined();
-          auto queries = q.index_select(0, rows);
-          if (fp8)
-            queries = wide_gqa_quantize(queries, layer.wide_inverse_scales[0]);
-          auto keys = fp8 ? wide_gqa_quantize(k, layer.wide_inverse_scales[1]) : k;
-          auto values = fp8 ? wide_gqa_quantize(v, layer.wide_inverse_scales[2]) : v;
-          output = wide_gqa(queries,
-                            keys.index_select(0, layout.compact_suffix_kv_rows),
-                            values.index_select(0, layout.compact_suffix_kv_rows),
-                            offsets,
-                            layout.kv_cumulative,
-                            1.0,
-                            layer.wide_descales);
         } else {
           output = packed_cuda_attention(q.index_select(0, rows),
                                          k.index_select(0, layout.compact_suffix_kv_rows),

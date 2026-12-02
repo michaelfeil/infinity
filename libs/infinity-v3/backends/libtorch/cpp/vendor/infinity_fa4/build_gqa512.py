@@ -38,14 +38,7 @@ def load_kernel_sources(hashes: dict[str, str]) -> None:
         sys.modules[package] = module
 
 
-PROFILES_512_BF16 = [
-    ("h32_kv4_sepv", 32, 4, True),
-    ("h16_kv2_sepv", 16, 2, True),
-    ("h32_kv4_keqv", 32, 4, False),
-    ("h16_kv2_keqv", 16, 2, False),
-]
-
-PROFILES_512_FP8 = [
+PAGED_PROFILES = [
     ("h32_kv4_sepv", 32, 4),
     ("h16_kv2_sepv", 16, 2),
 ]
@@ -73,170 +66,16 @@ def export_all(output: pathlib.Path, arch: str, compile_only: bool = False):
     ctx = FakeTensorMode() if compile_only else contextlib.nullcontext()
     with ctx:
         return _export_all_body(
-            output, arch, cutlass, cute, cuda, torch, to_cute_tensor,
+            output, cutlass, cute, cuda, torch, to_cute_tensor,
             FlashAttentionMLAForwardSm100, objects, device, fake_stream,
         )
 
 
 def _export_all_body(
-    output, arch, cutlass, cute, cuda, torch, to_cute_tensor,
+    output, cutlass, cute, cuda, torch, to_cute_tensor,
     FlashAttentionMLAForwardSm100, objects, device, fake_stream,
 ):
-
-    # 1. d=512 BF16 GQA (with 2-CTA varlen CLC)
-    for suffix, hq, hkv, sep_v in PROFILES_512_BF16:
-        q = torch.zeros((256, hq, 512), device=device, dtype=torch.bfloat16)
-        k = torch.zeros((256, hkv, 512), device=device, dtype=torch.bfloat16)
-        v = torch.zeros((256, hkv, 512), device=device, dtype=torch.bfloat16)
-        o = torch.zeros((256, hq, 512), device=device, dtype=torch.bfloat16)
-        cu_q = torch.tensor([0, 128, 256], device=device, dtype=torch.int32)
-        cu_k = torch.tensor([0, 128, 256], device=device, dtype=torch.int32)
-        seq_q = torch.tensor([128, 128], device=device, dtype=torch.int32)
-        seq_k = torch.tensor([128, 128], device=device, dtype=torch.int32)
-
-        kernel = FlashAttentionMLAForwardSm100(
-            is_causal=False,
-            use_cpasync_load_KV=False,
-            is_topk_gather=False,
-            pack_gqa=True,
-            qhead_per_kvhead=hq // hkv,
-            nheads_kv=hkv,
-            is_varlen_q=True,
-            use_clc_scheduler=True,
-            has_qk=False,
-        )
-
-        if sep_v:
-            @cute.jit
-            def entry(
-                mQ: cute.Tensor,
-                mK: cute.Tensor,
-                mValue: cute.Tensor,
-                mO: cute.Tensor,
-                softmax_scale: cutlass.Float32,
-                mCuSeqlensQ: cute.Tensor,
-                mCuSeqlensK: cute.Tensor,
-                mSeqUsedQ: cute.Tensor,
-                mSeqUsedK: cute.Tensor,
-                stream: cuda.CUstream = None,
-            ):
-                kernel(
-                    None, mQ, None, mK, mO, None, softmax_scale,
-                    mCuSeqlensQ=mCuSeqlensQ,
-                    mCuSeqlensK=mCuSeqlensK,
-                    mSeqUsedQ=mSeqUsedQ,
-                    mSeqUsedK=mSeqUsedK,
-                    mValue=mValue,
-                    stream=stream,
-                )
-
-            raw_args = (q, k, v, o, 1.0, cu_q, cu_k, seq_q, seq_k)
-        else:
-            @cute.jit
-            def entry(
-                mQ: cute.Tensor,
-                mK: cute.Tensor,
-                mO: cute.Tensor,
-                softmax_scale: cutlass.Float32,
-                mCuSeqlensQ: cute.Tensor,
-                mCuSeqlensK: cute.Tensor,
-                mSeqUsedQ: cute.Tensor,
-                mSeqUsedK: cute.Tensor,
-                stream: cuda.CUstream = None,
-            ):
-                kernel(
-                    None, mQ, None, mK, mO, None, softmax_scale,
-                    mCuSeqlensQ=mCuSeqlensQ,
-                    mCuSeqlensK=mCuSeqlensK,
-                    mSeqUsedQ=mSeqUsedQ,
-                    mSeqUsedK=mSeqUsedK,
-                    mValue=None,
-                    stream=stream,
-                )
-
-            raw_args = (q, k, o, 1.0, cu_q, cu_k, seq_q, seq_k)
-
-        compile_args = [
-            to_cute_tensor(t, assumed_align=4 if t.dtype == torch.int32 else 16)
-            if isinstance(t, torch.Tensor)
-            else t
-            for t in raw_args
-        ]
-        compiled = cute.compile(entry, *compile_args, stream=fake_stream, options="--enable-tvm-ffi")
-        symbol = f"gqa512_{suffix}_bf16"
-        obj = output / f"{symbol}.o"
-        export_portable(compiled, obj, symbol)
-        validate_host_object(obj)
-        objects.append(obj)
-        print(f"Exported {obj.name}", flush=True)
-
-    # 2. d=512 FP8 (e4m3fn) GQA with 2-CTA varlen CLC and BF16 output
-    for suffix, hq, hkv in PROFILES_512_FP8:
-        q = torch.zeros((256, hq, 512), device=device, dtype=torch.float8_e4m3fn)
-        k = torch.zeros((256, hkv, 512), device=device, dtype=torch.float8_e4m3fn)
-        v = torch.zeros((256, hkv, 512), device=device, dtype=torch.float8_e4m3fn)
-        o = torch.zeros((256, hq, 512), device=device, dtype=torch.bfloat16)
-        cu_q = torch.tensor([0, 128, 256], device=device, dtype=torch.int32)
-        cu_k = torch.tensor([0, 128, 256], device=device, dtype=torch.int32)
-        seq_q = torch.tensor([128, 128], device=device, dtype=torch.int32)
-        seq_k = torch.tensor([128, 128], device=device, dtype=torch.int32)
-        desc = torch.ones((3,), device=device, dtype=torch.float32)
-
-        kernel = FlashAttentionMLAForwardSm100(
-            is_causal=False,
-            use_cpasync_load_KV=False,
-            is_topk_gather=False,
-            pack_gqa=True,
-            qhead_per_kvhead=hq // hkv,
-            nheads_kv=hkv,
-            is_varlen_q=True,
-            use_clc_scheduler=True,
-            has_qk=False,
-        )
-        kernel.num_stages_P = 2
-        kernel.num_stages_V = 6
-
-        @cute.jit
-        def entry_fp8(
-            mQ: cute.Tensor,
-            mK: cute.Tensor,
-            mValue: cute.Tensor,
-            mO: cute.Tensor,
-            softmax_scale: cutlass.Float32,
-            mCuSeqlensQ: cute.Tensor,
-            mCuSeqlensK: cute.Tensor,
-            mSeqUsedQ: cute.Tensor,
-            mSeqUsedK: cute.Tensor,
-            mDescale: cute.Tensor,
-            stream: cuda.CUstream = None,
-        ):
-            kernel(
-                None, mQ, None, mK, mO, None, softmax_scale,
-                mCuSeqlensQ=mCuSeqlensQ,
-                mCuSeqlensK=mCuSeqlensK,
-                mSeqUsedQ=mSeqUsedQ,
-                mSeqUsedK=mSeqUsedK,
-                mValue=mValue,
-                mDescale=mDescale,
-                stream=stream,
-            )
-
-        raw_args = (q, k, v, o, 1.0, cu_q, cu_k, seq_q, seq_k, desc)
-        compile_args = [
-            to_cute_tensor(t, assumed_align=4 if t.dtype in (torch.int32, torch.float32) else 16)
-            if isinstance(t, torch.Tensor)
-            else t
-            for t in raw_args
-        ]
-        compiled = cute.compile(entry_fp8, *compile_args, stream=fake_stream, options="--enable-tvm-ffi")
-        symbol = f"gqa512_{suffix}_fp8"
-        obj = output / f"{symbol}.o"
-        export_portable(compiled, obj, symbol)
-        validate_host_object(obj)
-        objects.append(obj)
-        print(f"Exported {obj.name}", flush=True)
-
-    for suffix, hq, hkv in PROFILES_512_FP8:
+    for suffix, hq, hkv in PAGED_PROFILES:
         q = torch.zeros((256, hq, 512), device=device, dtype=torch.bfloat16)
         k = torch.zeros((5, 128, hkv, 512), device=device, dtype=torch.bfloat16)
         v = torch.zeros_like(k)
