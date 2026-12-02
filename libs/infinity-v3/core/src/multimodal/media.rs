@@ -43,13 +43,10 @@ impl MediaBudget {
     }
 
     pub(crate) fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
-        Ok(self
-            .semaphore
-            .clone()
-            .try_acquire_many_owned(self.units_for(bytes)?)?)
+        self.reserve_additional(bytes, 0)
     }
 
-    fn units_for(&self, bytes: usize) -> Result<u32> {
+    fn reserve_additional(&self, bytes: usize, held_units: usize) -> Result<OwnedSemaphorePermit> {
         let units = u32::try_from(bytes.div_ceil(1024))
             .map_err(|_| invalid("Image allocation is too large"))?;
         if units > self.units {
@@ -57,16 +54,8 @@ impl MediaBudget {
                 "Image allocation exceeds the configured memory budget".into(),
             ));
         }
-        Ok(units)
-    }
-
-    fn grow(&self, permit: &mut OwnedSemaphorePermit, bytes: usize) -> Result<()> {
-        let units = self.units_for(bytes)? as usize;
-        if units > permit.num_permits() {
-            let additional = (units - permit.num_permits()) as u32;
-            permit.merge(self.semaphore.clone().try_acquire_many_owned(additional)?);
-        }
-        Ok(())
+        let additional = (units as usize).saturating_sub(held_units) as u32;
+        Ok(self.semaphore.clone().try_acquire_many_owned(additional)?)
     }
 }
 
@@ -301,7 +290,10 @@ impl MediaResolver {
         let bytes = length
             .checked_mul(2)
             .ok_or_else(|| invalid("Image allocation is too large"))?;
-        self.budget.grow(&mut image.reservation, bytes)?;
+        image.reservation.merge(
+            self.budget
+                .reserve_additional(bytes, image.reservation.num_permits())?,
+        );
         image.bytes.try_reserve_exact(chunk.len()).map_err(|_| {
             TextEmbeddingsError::Overloaded(tokio::sync::TryAcquireError::NoPermits)
         })?;
@@ -478,14 +470,9 @@ mod tests {
     #[test]
     fn remote_images_share_budget_based_on_received_bytes() {
         let budget = MediaBudget::new(32 * 1024).unwrap();
-        let resolver = MediaResolver::new(
-            vec![],
-            budget.clone(),
-            20 * 1024 * 1024,
-            2,
-            Duration::from_secs(1),
-        )
-        .unwrap();
+        let mut resolver = resolver();
+        resolver.max_bytes = 20 * 1024 * 1024;
+        resolver.budget = budget.clone();
         let images: Vec<_> = (0..16)
             .map(|_| {
                 let mut image = ResolvedImage {
@@ -508,9 +495,9 @@ mod tests {
 
     #[test]
     fn remote_image_chunks_enforce_download_and_memory_limits() {
-        let budget = MediaBudget::new(4096).unwrap();
-        let resolver =
-            MediaResolver::new(vec![], budget.clone(), 2048, 2, Duration::from_secs(1)).unwrap();
+        let mut resolver = resolver();
+        resolver.max_bytes = 2048;
+        let budget = &resolver.budget;
         let mut image = ResolvedImage {
             bytes: Vec::new(),
             reservation: budget.reserve(0).unwrap(),
