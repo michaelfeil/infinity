@@ -37,16 +37,18 @@ through the existing capability mask.
 ## Optional SM100 wide global attention
 
 The GQA512 bundle adds noncausal 512-wide attention for the 16/2 and 32/4
-query/KV-head profiles on SM100. The source is pinned to SGLang
-`842b4738315fed2246b04a6fbe92fd6bb311ac25`. Use the FA4 build requirements
+query/KV-head profiles on SM100. The build stages the pinned SGLang attention
+files and notices listed in `gqa512-sources.json`, verifies their SHA-256
+hashes, and applies the local kernel patch. Use the FA4 build requirements
 in a CUDA LibTorch/PyTorch 2.14.1 environment, then run:
 
 ```sh
-git clone https://github.com/sgl-project/sglang.git
-git -C sglang checkout 842b4738315fed2246b04a6fbe92fd6bb311ac25
-python build_gqa512.py /path/to/gqa512 --sglang-source sglang \
+python build_gqa512.py /path/to/gqa512 \
   --runtime-dir /path/to/cutlass-runtime --ffi-root /path/to/tvm_ffi --compile-only
 ```
+
+For an offline build, pass `--source-dir` with a local copy of the files listed
+in `gqa512-sources.json`. The same hash verification applies.
 
 This produces the native library, its runtime dependencies, licenses, and a
 manifest covering the source and libraries. Pass `-DINFINITY_GQA512_ROOT=/path/to/gqa512`

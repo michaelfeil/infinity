@@ -13,31 +13,38 @@ import subprocess
 import sys
 import tempfile
 import types
+import urllib.request
 
 from portable_host import export_portable, validate_host_object
 
 
-SGLANG_REVISION = "842b4738315fed2246b04a6fbe92fd6bb311ac25"
+VENDOR_DIR = pathlib.Path(__file__).resolve().parent
 
 
-def load_kernel_sources(checkout: pathlib.Path):
-    # SGLang's server initialization is unrelated to AOT exports. Expose only
-    # the kernel package and load its ordinary modules without starting it.
-    revision = subprocess.check_output(
-        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
-    if revision != SGLANG_REVISION:
-        raise RuntimeError(f"expected SGLang {SGLANG_REVISION}, got {revision}")
+def stage_wide_sources(source: dict, staging: pathlib.Path, local: pathlib.Path | None) -> None:
+    base_url = f"{source['raw_repository']}/{source['revision']}/{source['source_path']}"
+    for name, expected_hash in source["sha256"].items():
+        if local is None:
+            with urllib.request.urlopen(f"{base_url}/{name}", timeout=30) as response:
+                data = response.read()
+        else:
+            data = (local / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected_hash:
+            raise RuntimeError(f"SHA-256 mismatch for pinned GQA512 source {name}")
+        (staging / name).write_bytes(data)
+
+    for name in ("tile_scheduler", "flash_fwd_mla_sm100"):
+        (staging / f"{name}.py").rename(staging / f"{name}_wide.py")
+    subprocess.run(["git", "apply", str(VENDOR_DIR / "gqa512-sglang.patch")],
+                   cwd=staging, check=True)
+
+    # Resolve the original imports within the staged kernel files.
     package = ""
-    directory = checkout / "python"
     for name in ("sglang", "kernels", "ops", "attention", "flash_attn", "cute"):
         package = f"{package}.{name}" if package else name
-        directory /= name
-        if not directory.is_dir():
-            raise RuntimeError(f"SGLang kernel sources missing: {directory}")
         module = types.ModuleType(package)
-        module.__path__ = [str(directory)]
+        module.__path__ = [str(staging)] if name == "cute" else []
         sys.modules[package] = module
-    return directory
 
 
 PROFILES_512_BF16 = [
@@ -51,14 +58,6 @@ PROFILES_512_FP8 = [
     ("h32_kv4_sepv", 32, 4),
     ("h16_kv2_sepv", 16, 2),
 ]
-
-
-def stage_wide_sources(kernel_sources: pathlib.Path, staging: pathlib.Path) -> None:
-    for name in ("tile_scheduler", "flash_fwd_mla_sm100"):
-        shutil.copy2(kernel_sources / f"{name}.py", staging / f"{name}_wide.py")
-    patch = pathlib.Path(__file__).with_name("gqa512-sglang.patch")
-    subprocess.run(["git", "apply", str(patch.resolve())], cwd=staging, check=True)
-    sys.modules["sglang.kernels.ops.attention.flash_attn.cute"].__path__.insert(0, str(staging))
 
 
 def export_all(output: pathlib.Path, arch: str, compile_only: bool = False):
@@ -252,8 +251,8 @@ def _export_all_body(
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=pathlib.Path)
-    p.add_argument("--sglang-source", type=pathlib.Path, required=True,
-                   help="Pinned SGLang checkout used to build the wide kernel")
+    p.add_argument("--source-dir", type=pathlib.Path,
+                   help="Read the pinned kernel files and notices from this directory instead of downloading them")
     p.add_argument("--runtime-dir", type=pathlib.Path, required=True)
     p.add_argument("--ffi-root", type=pathlib.Path, required=True)
     p.add_argument("--cxx", default="g++")
@@ -266,13 +265,14 @@ def main():
     def digest(path: pathlib.Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    kernel_sources = load_kernel_sources(a.sglang_source.resolve())
+    source = json.loads((VENDOR_DIR / "gqa512-sources.json").read_text())
     with tempfile.TemporaryDirectory(prefix="infinity-gqa512-") as staged:
         staging = pathlib.Path(staged)
-        stage_wide_sources(kernel_sources, staging)
+        stage_wide_sources(source, staging, a.source_dir)
         objects = export_all(a.output, a.arch, compile_only=a.compile_only)
-        patched_sources = {path.name: digest(path) for path in sorted(staging.glob("*.py"))}
-    bridge = pathlib.Path(__file__).with_name("bridge_gqa512.cpp")
+        patched_sources = {path.name: digest(path) for path in sorted(staging.glob("*_wide.py"))}
+        sglang_notices = {name: (staging / name).read_bytes() for name in ("AUTHORS", "LICENSE")}
+    bridge = VENDOR_DIR / "bridge_gqa512.cpp"
     so_path = a.output / "libgqa512_sm100.so"
     subprocess.run(
         [
@@ -294,8 +294,8 @@ def main():
         "name": "InfinityGQA512",
         "native_abi_version": 1,
         "architecture": a.arch,
-        "sglang_revision": SGLANG_REVISION,
-        "source_sha256": {path.name: digest(path) for path in sorted(kernel_sources.glob("*.py"))},
+        "sglang_revision": source["revision"],
+        "source_sha256": source["sha256"],
         "patched_source_sha256": patched_sources,
         "exported_profiles": [obj.stem for obj in objects],
         "bridge_source_sha256": digest(bridge),
@@ -306,8 +306,8 @@ def main():
     (a.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     notices = a.output / "licenses"
     notices.mkdir(exist_ok=True)
-    for name in ("AUTHORS", "LICENSE"):
-        shutil.copy2(kernel_sources / name, notices / f"SGLang-FA4-{name}")
+    for name, data in sglang_notices.items():
+        (notices / f"SGLang-FA4-{name}").write_bytes(data)
     for site in {a.ffi_root.parent, a.runtime_dir.resolve().parents[2]}:
         for distribution in site.glob("*.dist-info"):
             if not distribution.name.startswith(("nvidia_cutlass_dsl", "apache_tvm_ffi")):
