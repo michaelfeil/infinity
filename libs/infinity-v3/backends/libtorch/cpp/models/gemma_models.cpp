@@ -3,7 +3,6 @@
 
 #include "helpers/vision_batch.h"
 #include "helpers/attention.h"
-#include "env_config.h"
 // Native adaptations of backends/candle/src/models/{gemma3,gemma4,embedding_gemma2}.rs.
 // Upstream Apache-2.0 notices remain in LICENSE and NOTICE.
 #include "models/gemma_models.h"
@@ -31,7 +30,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <string_view>
 #include <array>
 #include <limits>
@@ -53,18 +51,6 @@
 
 namespace infinity {
 namespace {
-bool compact_moe_router_enabled() {
-  static const bool enabled = [] {
-    const auto* setting = std::getenv(INFINITY_ENV("TORCH_COMPACT_MOE_ROUTER"));
-    if (!setting)
-      return true;
-    const std::string_view value(setting);
-    TORCH_CHECK(value == "0" || value == "1", "TORCH_COMPACT_MOE_ROUTER must be 0 or 1");
-    return value == "1";
-  }();
-  return enabled;
-}
-
 /// Cached attention projection in the requested dynamic-quantization format.
 struct AttentionProjection {
   std::unique_ptr<Fp8Linear> fp8;
@@ -149,6 +135,19 @@ class Gemma final : public Model {
   std::unordered_map<int64_t, at::Tensor> norm_ones;
   std::unordered_map<std::string, std::array<double, 4>> audio_bounds;
   std::unordered_map<std::string, DenseMlp> media_mlps;
+  using Clip = std::optional<std::array<double, 2>>;
+
+  struct MediaQkv {
+    at::Tensor weight;
+    Clip input_clip;
+    std::array<Clip, 3> output_clip;
+    std::array<at::Tensor, 3> bias;
+    std::array<int64_t, 3> widths;
+    bool audio;
+  };
+
+  std::unordered_map<std::string, MediaQkv> media_qkv;
+
   // Choose the same accumulation tree as the original logical-row GEMM,
   // using descriptors only. Execute on actual compact rows, with no padding.
 #ifdef INFINITY_TORCH_CUDA_KERNELS
@@ -438,11 +437,10 @@ class Gemma final : public Model {
       routing = ((norm(residual, "", true) * root) * w(p + "router.scale")).to(at::kFloat);
     }
     const auto& router_matrix = weight(router_f32, prefix + p + "router.proj.weight");
-    // OneJev shared-prefix activations are already compact. Route those rows
-    // directly in FP32. The logical-shape path remains available for rollback.
-    const bool compact_router =
-        packed.block_layout && radix_enabled(packed) && compact_moe_router_enabled();
-    auto logits = !compact_router && (radix_enabled(packed) || packed.prefix)
+    // Shared-prefix OneJev activations are already compact. Route each physical
+    // row once and send the compact logits directly to the experts.
+    const bool compact_block = packed.block_layout && radix_enabled(packed);
+    auto logits = !compact_block && (radix_enabled(packed) || packed.prefix)
                       ? linear_radix_projection(routing, p + "router.proj", packed, router_matrix)
                       : at::linear(routing, router_matrix);
     auto count = integer("num_experts", 0), top = integer("top_k_experts", 8);
@@ -498,6 +496,78 @@ class Gemma final : public Model {
     auto output = decoder_moe_dispatch(input, gate_up, down, ids, probability, activation);
     return norm(dense, p + "post_feedforward_layernorm_1") +
            norm(output.to(dtype), p + "post_feedforward_layernorm_2");
+  }
+
+  void prepare_media_qkv(const std::string& base, bool audio) {
+    MediaQkv packed{};
+    packed.audio = audio;
+    const std::array names{base + "q_proj", base + "k_proj", base + "v_proj"};
+    std::array<std::string, 3> keys;
+    std::vector<at::Tensor> parts;
+    for (size_t i = 0; i < names.size(); ++i) {
+      keys[i] = names[i] + ".weight";
+      auto found = weights.find(keys[i]);
+      if (found == weights.end()) {
+        keys[i] = names[i] + ".linear.weight";
+        found = weights.find(keys[i]);
+      }
+      if (found == weights.end() || found->second.dim() != 2 ||
+          (!parts.empty() && (found->second.scalar_type() != parts.front().scalar_type() ||
+                              found->second.size(1) != parts.front().size(1))))
+        return;
+      const auto bounds =
+          (audio || vision_clipped) ? audio_bounds.find(names[i]) : audio_bounds.end();
+      Clip input_clip;
+      if (bounds != audio_bounds.end()) {
+        input_clip = std::array{bounds->second[0], bounds->second[1]};
+        packed.output_clip[i] = std::array{bounds->second[2], bounds->second[3]};
+      }
+      // Distinct input clamps require distinct GEMM inputs.
+      if (i != 0 && packed.input_clip != input_clip)
+        return;
+      packed.input_clip = input_clip;
+      if (auto bias = weights.find(names[i] + ".bias"); audio && bias != weights.end())
+        packed.bias[i] = bias->second;
+      parts.push_back(found->second);
+      packed.widths[i] = found->second.size(0);
+    }
+    packed.weight = at::cat(parts, 0);
+    int64_t offset = 0;
+    for (size_t i = 0; i < parts.size(); ++i) {
+      weights.at(keys[i]) = packed.weight.narrow(0, offset, packed.widths[i]);
+      offset += packed.widths[i];
+    }
+    media_qkv.insert_or_assign(base, std::move(packed));
+  }
+
+  template <typename Project>
+  std::array<at::Tensor, 3> project_media_qkv(const at::Tensor& input,
+                                              const std::string& root,
+                                              const std::string& base,
+                                              const Project& project) const {
+    auto found = media_qkv.find(root + base);
+    if (found == media_qkv.end())
+      return {project(input, base + "q_proj"),
+              project(input, base + "k_proj"),
+              project(input, base + "v_proj")};
+    const auto& packed = found->second;
+    auto rows =
+        packed.input_clip ? input.clamp((*packed.input_clip)[0], (*packed.input_clip)[1]) : input;
+    if (packed.audio)
+      rows = rows.to(packed.weight.scalar_type());
+    auto projected = at::linear(rows, packed.weight);
+    std::array<at::Tensor, 3> result;
+    int64_t offset = 0;
+    for (size_t i = 0; i < result.size(); ++i) {
+      auto part = projected.narrow(-1, offset, packed.widths[i]);
+      offset += packed.widths[i];
+      if (packed.bias[i].defined())
+        part = part + packed.bias[i];
+      if (const auto& clip = packed.output_clip[i])
+        part = part.clamp((*clip)[0], (*clip)[1]);
+      result[i] = std::move(part);
+    }
+    return result;
   }
 
   /// Encode one audio span and select valid subsampled frames for its packed text marker rows.
@@ -599,9 +669,10 @@ class Gemma final : public Model {
       auto p = "audio_tower.layers." + std::to_string(layer) + ".";
       states = ff(states, p + "feed_forward1.");
       auto x = an(states.clamp(-clip, clip), p + "norm_pre_attn");
-      auto q = al(x, p + "self_attn.q_proj").to(at::kFloat).view({time, heads, dim});
-      auto k = al(x, p + "self_attn.k_proj").to(at::kFloat).view({time, heads, dim});
-      auto v = al(x, p + "self_attn.v_proj").to(at::kFloat).view({time, heads, dim});
+      auto projections = project_media_qkv(x, root, p + "self_attn.", al);
+      auto q = projections[0].to(at::kFloat).view({time, heads, dim});
+      auto k = projections[1].to(at::kFloat).view({time, heads, dim});
+      auto v = projections[2].to(at::kFloat).view({time, heads, dim});
       auto scale =
           at::softplus(aw(p + "self_attn.per_dim_scale").to(at::kFloat)).to(dtype).to(at::kFloat);
       q = q * (1. / std::sqrt(static_cast<double>(dim)) / std::log(2.)) * scale;
@@ -789,11 +860,10 @@ class Gemma final : public Model {
     for (int64_t i = 0; i < nlayer; ++i) {
       auto p = "vision_tower.encoder.layers." + std::to_string(i) + ".";
       auto normalized = vn(states, p + "input_layernorm");
-      auto q = rotate2d(vn(vl(normalized, p + "self_attn.q_proj").view({states.size(0), nh, dim}),
-                           p + "self_attn.q_norm"));
-      auto k = rotate2d(vn(vl(normalized, p + "self_attn.k_proj").view({states.size(0), nk, dim}),
-                           p + "self_attn.k_norm"));
-      auto v = vn(vl(normalized, p + "self_attn.v_proj").view({states.size(0), nk, dim}), "");
+      auto projections = project_media_qkv(normalized, root, p + "self_attn.", vl);
+      auto q = rotate2d(vn(projections[0].view({states.size(0), nh, dim}), p + "self_attn.q_norm"));
+      auto k = rotate2d(vn(projections[1].view({states.size(0), nk, dim}), p + "self_attn.k_norm"));
+      auto v = vn(projections[2].view({states.size(0), nk, dim}), "");
       at::Tensor attention_output;
 #ifdef INFINITY_TORCH_CUDA_KERNELS
       if (device.is_cuda() && dtype == at::kBFloat16 &&
@@ -1839,9 +1909,9 @@ public:
         quantize_attention ? quantized_attention_format : Quantization::None;
     const auto pack_option =
         std::string("_gemma4_packed_") + quantization_name(attention_format) + "_qkv";
-    const bool pack_qkv = !legacy && !embedding2 && device.is_cuda() &&
+    const bool pack_qkv = !legacy && device.is_cuda() &&
                           (dtype == at::kBFloat16 || dtype == at::kHalf) &&
-                          cfg.boolean(pack_option, true);
+                          (embedding2 || cfg.boolean(pack_option, true));
     if (quantization != Quantization::None) {
       TORCH_CHECK(device.is_cuda() && (dtype == at::kHalf || dtype == at::kBFloat16),
                   quantization_name(quantization),
@@ -1994,8 +2064,22 @@ public:
         weights.count("model.vision_tower.patch_embedder.input_proj.weight") ? "model." : "";
     const auto vision_layers =
         supports_images() ? cfg.integer("vision_config.num_hidden_layers", 0) : 0;
+    media_qkv.clear();
+    if (supports_audio()) {
+      const auto audio_layers = cfg.integer("audio_config.num_hidden_layers",
+                                            cfg.integer("audio_config.conf_num_hidden_layers", 12));
+      const auto audio_root =
+          weights.count("model.audio_tower.subsample_conv_projection.layer0.conv.weight")
+              ? std::string("model.")
+              : std::string();
+      for (int64_t i = 0; i < audio_layers; ++i)
+        prepare_media_qkv(audio_root + "audio_tower.layers." + std::to_string(i) + ".self_attn.",
+                          true);
+    }
     for (int64_t i = 0; i < vision_layers; ++i) {
-      const auto p = vision_root + "vision_tower.encoder.layers." + std::to_string(i) + ".mlp";
+      const auto layer = vision_root + "vision_tower.encoder.layers." + std::to_string(i) + ".";
+      prepare_media_qkv(layer + "self_attn.", false);
+      const auto p = layer + "mlp";
       auto activation = MlpActivationRecipe::numerical([this](const at::Tensor& gate) {
         const auto kind = cfg.string("vision_config.hidden_activation", "gelu_pytorch_tanh");
 #ifdef INFINITY_TORCH_CUDA_KERNELS

@@ -44,11 +44,10 @@ class UltraVbert final : public Model {
     for (int64_t i = 0; i < cfg.integer("vision_config.num_hidden_layers"); ++i) {
       auto p = "vision_model.encoder.layers." + std::to_string(i) + ".";
       auto h = norm(x, p + "layer_norm1");
-      auto projection = [&](const char* name) {
-        return linear(h, p + "self_attn." + name).view({tiles, 1024, 12, 64}).transpose(1, 2);
-      };
-      auto attended = at::scaled_dot_product_attention(
-                          projection("q_proj"), projection("k_proj"), projection("v_proj"))
+      auto qkv = linear(h, p + "self_attn.qkv").view({tiles, 1024, 3, 12, 64});
+      auto attended = at::scaled_dot_product_attention(qkv.select(2, 0).transpose(1, 2),
+                                                       qkv.select(2, 1).transpose(1, 2),
+                                                       qkv.select(2, 2).transpose(1, 2))
                           .transpose(1, 2)
                           .contiguous()
                           .view({tiles, 1024, 768});
@@ -102,6 +101,17 @@ public:
       for (const auto* name : {"q_proj", "k_proj", "v_proj", "out_proj"}) {
         check(p + "self_attn." + name + ".weight", {768, 768});
         check(p + "self_attn." + name + ".bias", {768});
+      }
+      const auto attention = p + "self_attn.";
+      for (const auto* suffix : {".weight", ".bias"}) {
+        const auto query = attention + "q_proj" + suffix;
+        const auto key = attention + "k_proj" + suffix;
+        const auto value = attention + "v_proj" + suffix;
+        weights.insert_or_assign(attention + "qkv" + suffix,
+                                 at::cat({w(query), w(key), w(value)}, 0));
+        weights.erase(query);
+        weights.erase(key);
+        weights.erase(value);
       }
       check(p + "mlp.fc1.weight", {3072, 768});
       check(p + "mlp.fc1.bias", {3072});

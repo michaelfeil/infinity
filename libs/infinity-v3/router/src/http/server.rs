@@ -2650,7 +2650,7 @@ fn build_router(
         routes = routes.layer(axum::middleware::from_fn(auth));
     }
 
-    Ok(Router::new()
+    let app = Router::new()
         .merge(SwaggerUi::new("/docs").url("/api-doc/openapi.json", doc))
         .merge(routes)
         .merge(public_routes)
@@ -2661,7 +2661,8 @@ fn build_router(
             logging::http::trace_context_middleware,
         ))
         .layer(DefaultBodyLimit::max(payload_limit))
-        .layer(axum::middleware::from_fn(super::response_format::negotiate))
+        .layer(axum::middleware::from_fn(super::response_format::negotiate));
+    Ok(super::response_compression::apply(app)
         .layer(axum::middleware::from_fn_with_state(
             admission,
             super::memory::response_budget,
@@ -3076,6 +3077,27 @@ mod classify_tests {
                 assert_eq!(item, &checked_in["paths"][path], "{path}");
             }
             for operation in item.as_object().unwrap().values() {
+                let request_content = &operation["requestBody"]["content"];
+                if !request_content["application/json"].is_null() {
+                    assert_eq!(
+                        request_content["application/msgpack"], request_content["application/json"],
+                        "{path}"
+                    );
+                    let compression = operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|parameter| {
+                            parameter["in"] == "header" && parameter["name"] == "Content-Encoding"
+                        })
+                        .unwrap();
+                    assert_eq!(compression["required"], false, "{path}");
+                    assert_eq!(
+                        compression["schema"]["enum"],
+                        serde_json::json!(["identity", "zstd", "br"]),
+                        "{path}"
+                    );
+                }
                 for response in operation["responses"].as_object().unwrap().values() {
                     let content = &response["content"];
                     if content["application/json"]["schema"].get("$ref").is_some() {
