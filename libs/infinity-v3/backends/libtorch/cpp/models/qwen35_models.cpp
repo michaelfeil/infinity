@@ -499,6 +499,13 @@ class Qwen35 final : public Model {
       return {project(p + "in_proj_qkv").contiguous(),
               project(p + "in_proj_z").contiguous(),
               at::cat({project(p + "in_proj_a"), project(p + "in_proj_b")}, -1).contiguous()};
+    if (auto packed = weights.find(prefix + p + "qkv_proj.weight"); packed != weights.end()) {
+      auto projected = prefix_linear(x, packed->second, {}, input);
+      const auto query = 2 * heads * dim, kv = kv_heads * dim;
+      return {projected.narrow(1, 0, query),
+              projected.narrow(1, query, kv),
+              projected.narrow(1, query + kv, kv)};
+    }
     return {project(p + "q_proj"), project(p + "k_proj"), project(p + "v_proj")};
   }
 
@@ -1181,6 +1188,7 @@ public:
     // Let the native provider select supported GPU families and GDN layouts.
     delta_prefill = device.is_cuda() && quantization == Quantization::None;
     const bool quantized = quantization != Quantization::None;
+    const bool quantize_attention = quantized && scope == QuantizationScope::All;
     TORCH_CHECK(scope != QuantizationScope::All || quantized,
                 "All-linear quantization requires a quantization format");
     if (quantized) {
@@ -1312,7 +1320,22 @@ public:
       // exclusively through mlps; keep all attention/embedding/vision/head keys.
       for (const auto& name : consumed)
         weights.erase(prefix + name);
-      if (quantized && scope == QuantizationScope::All) {
+      // The wider FP8 GEMM can change rounding at large token counts.
+      // Keep the separate Q/K/V GEMMs when attention is quantized.
+      if (kind != "linear_attention" && !quantize_attention) {
+        const auto attention = p + "self_attn.";
+        const auto& q = w(attention + "q_proj.weight");
+        const auto& k = w(attention + "k_proj.weight");
+        const auto& v = w(attention + "v_proj.weight");
+        TORCH_CHECK(q.sizes() == at::IntArrayRef({2 * heads * dim, hidden}) &&
+                        k.sizes() == at::IntArrayRef({kv_heads * dim, hidden}) &&
+                        v.sizes() == at::IntArrayRef({kv_heads * dim, hidden}),
+                    "Invalid Qwen3.5 full-attention projection geometry");
+        weights.insert_or_assign(prefix + attention + "qkv_proj.weight", at::cat({q, k, v}, 0));
+        for (const auto* name : {"q_proj.weight", "k_proj.weight", "v_proj.weight"})
+          weights.erase(prefix + attention + name);
+      }
+      if (quantize_attention) {
         // Keep the small DeltaNet decay/update gates, convolution and recurrent
         // state in their original precision, along with vision and output heads.
         const std::vector<std::string> projections =
