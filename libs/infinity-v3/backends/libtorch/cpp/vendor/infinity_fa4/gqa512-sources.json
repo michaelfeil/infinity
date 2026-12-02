@@ -1,5 +1,5 @@
 {
-  "raw_repository": "https://raw.githubusercontent.com/sgl-project/sglang",
+  "repository": "https://github.com/sgl-project/sglang",
   "revision": "842b4738315fed2246b04a6fbe92fd6bb311ac25",
   "source_path": "python/sglang/kernels/ops/attention/flash_attn/cute",
   "sha256": {
@@ -10,7 +10,7 @@
     "cute_dsl_utils.py": "03520beefd65d44c5bb1d3420e18664f0202b3c7926ea9d5dd8c97a983ef2583",
     "fa_logging.py": "bc71edfa4b1cb7af64b78def09e790ff4c6fe64ab4fcf8e3d9699f44e8d3c0a0",
     "fast_math.py": "7e5f822bf4d0ba36967558f3ae9a1408b410cb726c31222cd61703569d1be738",
-    "flash_fwd_mla_sm100.py": "99081193c562b8c49c46068c99d6b248027167b098ccc7c577f80408f3c054e3",
+    "flash_fwd_mla_sm100_wide.py": "25582709bde399e87d19506e7e3da1404ffde668244c4f7a4eb45902e518d935",
     "mask.py": "1f4a0980b684083ab4d8bd90dc617bc9f2b6ce8074532d9d5814e76230f413d9",
     "mma_sm100_desc.py": "3f87737997bd1e589500ca8b3b8e6e56fb466760b4eb63eeaa332bbf1bd8b6f9",
     "named_barrier.py": "729f4581800b31e1b6116bc44c0f9f5268b986cd7ed108d407d4bee4441ece46",
@@ -18,8 +18,12 @@
     "paged_kv.py": "9ee20882fb8d59003d8e75482231d00bb83c2326aea2c20496cca3d3f1fe16bd",
     "seqlen_info.py": "e2444eb09131f12dddf4444e54985e60435b877012ea90e73ae4b8da6483e6d3",
     "softmax.py": "cca8b509587f2b433012b1f8691ecaf7128295d92249beda28824dfa792bfdc1",
-    "tile_scheduler.py": "e6d1b4ebd9708f01cfb5e12f4aa54dc9f7d9b15d7a92c93a28faaf9407a7102d",
+    "tile_scheduler_wide.py": "32d929bab3bedbf813579e8c2ae4292e90a18f7f95b31c6122c428e1fc06916c",
     "topk_gather_kv.py": "f1e226cb2552c6cc1ceacf706a5c5ac40b39ad7ddd2350136e2579491199dbe5",
     "utils.py": "4d57a77e3eede5755dcb56cc1529652252c093a548d5cae4482025b53d231ba7"
+  },
+  "modified_upstream_sha256": {
+    "flash_fwd_mla_sm100.py": "99081193c562b8c49c46068c99d6b248027167b098ccc7c577f80408f3c054e3",
+    "tile_scheduler.py": "e6d1b4ebd9708f01cfb5e12f4aa54dc9f7d9b15d7a92c93a28faaf9407a7102d"
   }
 }

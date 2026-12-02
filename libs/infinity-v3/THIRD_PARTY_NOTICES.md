@@ -17,6 +17,7 @@ CUDA libraries, model weights, or container base images.
 | Candle layer-norm extension | [Apache text](backends/libtorch/cpp/vendor/candle_kernels/layer_norm/LICENSE-APACHE), [MIT text](backends/libtorch/cpp/vendor/candle_kernels/layer_norm/LICENSE-MIT), and [BSD text](backends/libtorch/cpp/vendor/candle_kernels/layer_norm/LICENSE). |
 | RadixMLP-derived layers | MIT attribution retained in [native RadixMLP](backends/libtorch/cpp/batching/radix.cpp). |
 | CUTLASS-derived Gemma4 and Nomic MoE kernels | [BSD-3-Clause text](backends/libtorch/cpp/vendor/candle_kernels/moe/LICENSE.cutlass). |
+| SGLang CuTe attention sources for SM100 GQA512 | [BSD-3-Clause text](backends/libtorch/cpp/vendor/infinity_fa4/gqa512_cute/LICENSE), [authors](backends/libtorch/cpp/vendor/infinity_fa4/gqa512_cute/AUTHORS), and [pinned source provenance](backends/libtorch/cpp/vendor/infinity_fa4/gqa512-sources.json). |
 | xxHash prefix fingerprints | [BSD-2-Clause text](backends/libtorch/cpp/vendor/xxhash/LICENSE), upstream header notices, and [pinned source provenance](backends/libtorch/cpp/vendor/xxhash/provenance.json). |
 
 The native Torch [embedding normalization kernel](backends/libtorch/cpp/kernels/encoder_embedding_norm.cuh)

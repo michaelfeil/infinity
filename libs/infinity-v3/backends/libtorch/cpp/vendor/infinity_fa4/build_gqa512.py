@@ -11,40 +11,30 @@ import pathlib
 import shutil
 import subprocess
 import sys
-import tempfile
 import types
-import urllib.request
 
 from portable_host import export_portable, validate_host_object
 
 
 VENDOR_DIR = pathlib.Path(__file__).resolve().parent
+KERNEL_SOURCES = VENDOR_DIR / "gqa512_cute"
 
 
-def stage_wide_sources(source: dict, staging: pathlib.Path) -> None:
-    base_url = f"{source['raw_repository']}/{source['revision']}/{source['source_path']}"
-    for name, expected_hash in source["sha256"].items():
-        with urllib.request.urlopen(f"{base_url}/{name}", timeout=30) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != expected_hash:
-            raise RuntimeError(f"SHA-256 mismatch for pinned GQA512 source {name}")
-        (staging / name).write_bytes(data)
+def digest(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    for name in ("tile_scheduler", "flash_fwd_mla_sm100"):
-        (staging / f"{name}.py").rename(staging / f"{name}_wide.py")
-    subprocess.run(
-        ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-         str(VENDOR_DIR / "gqa512-sglang.patch")],
-        cwd=staging,
-        check=True,
-    )
 
-    # Resolve the original imports within the staged kernel files.
+def load_kernel_sources(hashes: dict[str, str]) -> None:
+    for name, expected_hash in hashes.items():
+        if digest(KERNEL_SOURCES / name) != expected_hash:
+            raise RuntimeError(f"SHA-256 mismatch for vendored GQA512 source {name}")
+
+    # Resolve the original imports within the vendored kernel files.
     package = ""
     for name in ("sglang", "kernels", "ops", "attention", "flash_attn", "cute"):
         package = f"{package}.{name}" if package else name
         module = types.ModuleType(package)
-        module.__path__ = [str(staging)] if name == "cute" else []
+        module.__path__ = [str(KERNEL_SOURCES)] if name == "cute" else []
         sys.modules[package] = module
 
 
@@ -261,16 +251,9 @@ def main():
 
     if importlib.metadata.version("nvidia-cutlass-dsl") != "4.7.1":
         raise RuntimeError("The wide export is validated with CuTe DSL 4.7.1")
-    def digest(path: pathlib.Path) -> str:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-
     source = json.loads((VENDOR_DIR / "gqa512-sources.json").read_text())
-    with tempfile.TemporaryDirectory(prefix="infinity-gqa512-") as staged:
-        staging = pathlib.Path(staged)
-        stage_wide_sources(source, staging)
-        objects = export_all(a.output, a.arch, compile_only=a.compile_only)
-        patched_sources = {path.name: digest(path) for path in sorted(staging.glob("*_wide.py"))}
-        sglang_notices = {name: (staging / name).read_bytes() for name in ("AUTHORS", "LICENSE")}
+    load_kernel_sources(source["sha256"])
+    objects = export_all(a.output, a.arch, compile_only=a.compile_only)
     bridge = VENDOR_DIR / "bridge_gqa512.cpp"
     so_path = a.output / "libgqa512_sm100.so"
     subprocess.run(
@@ -295,7 +278,6 @@ def main():
         "architecture": a.arch,
         "sglang_revision": source["revision"],
         "source_sha256": source["sha256"],
-        "patched_source_sha256": patched_sources,
         "exported_profiles": [obj.stem for obj in objects],
         "bridge_source_sha256": digest(bridge),
         "cutlass_dsl": importlib.metadata.version("nvidia-cutlass-dsl"),
@@ -305,8 +287,8 @@ def main():
     (a.output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     notices = a.output / "licenses"
     notices.mkdir(exist_ok=True)
-    for name, data in sglang_notices.items():
-        (notices / f"SGLang-FA4-{name}").write_bytes(data)
+    for name in ("AUTHORS", "LICENSE"):
+        shutil.copy2(KERNEL_SOURCES / name, notices / f"SGLang-FA4-{name}")
     for site in {a.ffi_root.parent, a.runtime_dir.resolve().parents[2]}:
         for distribution in site.glob("*.dist-info"):
             if not distribution.name.startswith(("nvidia_cutlass_dsl", "apache_tvm_ffi")):

@@ -37,14 +37,21 @@ through the existing capability mask.
 ## Optional SM100 wide global attention
 
 The GQA512 bundle adds noncausal 512-wide attention for the 16/2 and 32/4
-query/KV-head profiles on SM100. The build downloads the pinned SGLang
-attention files and notices listed in `gqa512-sources.json`, verifies their
-SHA-256 hashes, and applies the local diff with GNU `patch`. In a CUDA
-LibTorch/PyTorch 2.14.1 environment with `patch` installed, run:
+query/KV-head profiles on SM100. The build verifies and compiles the pinned
+SGLang attention files in `gqa512_cute/`, including the Infinity edits in
+`flash_fwd_mla_sm100_wide.py` and `tile_scheduler_wide.py`.
+`gqa512-sources.json` records the upstream revision and source hashes.
+
+Install the build dependencies in a CUDA LibTorch/PyTorch 2.14.1 environment:
 
 ```sh
 python -m pip install -r requirements-build.txt
 python -m pip install --no-deps quack-kernels==0.5.3
+```
+
+With those dependencies installed, the export can run offline:
+
+```sh
 python build_gqa512.py /path/to/gqa512 \
   --runtime-dir /path/to/cutlass-runtime --ffi-root /path/to/tvm_ffi --compile-only
 ```
