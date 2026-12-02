@@ -76,7 +76,7 @@ class Executor:
                 sleep(.01)
         if route == "embed":
             if (self.test_root / "oversized-result").exists() and ids[0, 0] == 2:
-                response.set_result(np.zeros((1, 128 * 1024 * 1024 // 4 + 1), dtype=np.float32))
+                response.set_result(np.zeros((1, 256 * 1024 * 1024 // 4 + 1), dtype=np.float32))
                 return
             rows = [[ids[i, 0], 1.0] for i in payload["pooled_indices"]]
             for i in payload["raw_indices"]:
@@ -272,7 +272,7 @@ class ProcessRouterTests(unittest.TestCase):
             (checkpoint / "oversized-result").touch()
             status, error = _embed(port, "world")
             assert status == 429
-            assert "Python process IPC frame exceeds 128 MiB" in error
+            assert "Python process IPC frame exceeds 256 MiB" in error
             assert _embed(port, "hello") == (200, [[1.0, 1.0]])
 
     def test_shutdown_interrupts_stuck_inference(self):

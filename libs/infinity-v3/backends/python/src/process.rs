@@ -520,6 +520,8 @@ impl ServerLink {
             .map_err(transport_error)?;
         let server = endpoint(&node, name)?
             .server_builder()
+            // Each link completes one request and drops its reply before sending the next.
+            .override_response_preallocation(|_| 1)
             .initial_max_slice_len(4096)
             .allocation_strategy(AllocationStrategy::PowerOfTwo)
             .create()

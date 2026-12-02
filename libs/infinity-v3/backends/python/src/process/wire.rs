@@ -11,8 +11,7 @@ use std::mem::MaybeUninit;
 use std::path::PathBuf;
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
-// A 16,384-token result at width 1,024 needs 64 MiB before row headers.
-const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const CONTROL: u32 = 0;
 const ERROR: u32 = 1;
 const PROBE: u32 = 2;

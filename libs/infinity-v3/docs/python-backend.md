@@ -90,10 +90,16 @@ directly into shared-memory loans. The child reads aligned input arrays
 from the loan and widens or pads directly into the executor's owned buffers.
 The router reserves host result memory before copying response rows out of the
 loan. Startup metadata and typed errors use MessagePack. Request frames are
-limited to 64 MiB and response frames to 128 MiB. The response cap accommodates
-16,384 tokens at width 1,024 in float32 plus framing. Provision shared memory for
-concurrent loans across replicas. An over-limit batch returns HTTP 429 and the
-replica remains available.
+limited to 64 MiB and response frames to 256 MiB. The response cap accommodates
+16,384 tokens at width 3,072 in float32 plus framing. An over-limit batch
+returns HTTP 429 and the replica remains available.
+
+iceoryx2 grows each replica's shared-memory segments on demand. The single
+response buffer can round up to 512 MiB with headers and power-of-two sizing.
+For deployments where both request and response frames can approach their
+limits, budget 2 GiB of `/dev/shm` per active replica to cover concurrent
+request storage, segment growth, and IPC metadata. Add space for other
+shared-memory users in the same container.
 
 Inference RPCs have a one-minute deadline. Startup and warmup RPCs keep their
 one-hour deadline. If a child exits or times out during inference, the router
