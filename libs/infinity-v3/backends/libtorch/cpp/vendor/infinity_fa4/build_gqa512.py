@@ -236,6 +236,55 @@ def _export_all_body(
         objects.append(obj)
         print(f"Exported {obj.name}", flush=True)
 
+    for suffix, hq, hkv in PROFILES_512_FP8:
+        q = torch.zeros((256, hq, 512), device=device, dtype=torch.bfloat16)
+        k = torch.zeros((5, 128, hkv, 512), device=device, dtype=torch.bfloat16)
+        v = torch.zeros_like(k)
+        o = torch.zeros_like(q)
+        cu_q = torch.tensor([0, 128, 256], device=device, dtype=torch.int32)
+        seq_q = torch.tensor([128, 128], device=device, dtype=torch.int32)
+        seq_k = torch.tensor([193, 243], device=device, dtype=torch.int32)
+        pages = torch.tensor([[0, 1], [0, 2]], device=device, dtype=torch.int32)
+        kernel = FlashAttentionMLAForwardSm100(
+            is_causal=False,
+            is_topk_gather=False,
+            pack_gqa=True,
+            qhead_per_kvhead=hq // hkv,
+            nheads_kv=hkv,
+            is_varlen_q=True,
+            has_qk=False,
+        )
+
+        @cute.jit
+        def entry_paged(
+            mQ: cute.Tensor,
+            mK: cute.Tensor,
+            mV: cute.Tensor,
+            mO: cute.Tensor,
+            scale: cutlass.Float32,
+            mCuQ: cute.Tensor,
+            mSeqQ: cute.Tensor,
+            mSeqK: cute.Tensor,
+            mPages: cute.Tensor,
+            stream: cuda.CUstream = None,
+        ):
+            kernel(None, mQ, None, mK, mO, None, scale, mCuSeqlensQ=mCuQ,
+                   mSeqUsedQ=mSeqQ, mSeqUsedK=mSeqK, mPageTable=mPages,
+                   mValue=mV, stream=stream)
+
+        args = [
+            to_cute_tensor(t, assumed_align=4 if t.dtype == torch.int32 else 16)
+            if isinstance(t, torch.Tensor) else t
+            for t in (q, k, v, o, 1.0, cu_q, seq_q, seq_k, pages)
+        ]
+        compiled = cute.compile(entry_paged, *args, stream=fake_stream, options="--enable-tvm-ffi")
+        symbol = f"gqa512_{suffix}_paged_bf16"
+        obj = output / f"{symbol}.o"
+        export_portable(compiled, obj, symbol)
+        validate_host_object(obj)
+        objects.append(obj)
+        print(f"Exported {obj.name}", flush=True)
+
     return objects
 
 

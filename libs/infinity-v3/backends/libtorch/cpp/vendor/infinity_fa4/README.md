@@ -61,11 +61,16 @@ manifest covering the source and libraries. Pass `-DINFINITY_GQA512_ROOT=/path/t
 to the native CMake build to verify and install the bundle alongside LibTorch.
 For an already built server, `INFINITY_GQA512_LIB` can point to the library
 directly. Keep its two runtime libraries in the same directory.
+To include it in the standard CUDA image, pass
+`--build-arg INFINITY_BUILD_SM100_GQA512=1` to `Dockerfile-libtorch`.
 
 Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` to enable the wide route for
 text-only BF16 Gemma 4 OneJev global attention. The route uses the SM100
 bundle for supported shapes and bounded grouped GEMMs otherwise. BF16 is
-the bundle default. `INFINITY_TORCH_WIDE_GQA512_FP8=1` opts eligible layers
+the bundle default. With shared prefixes, eligible BF16 layers use a single
+noncausal launch with shared KV pages and project MoE router logits over
+compact rows in FP32. Bundles without the paged export retain packed attention.
+`INFINITY_TORCH_WIDE_GQA512_FP8=1` opts eligible layers
 into E4M3 Q/K/V with per-layer RMSNorm and RoPE bounds. Validate scores on
 the target checkpoint before enabling FP8. With BEIv3, use the `BEI_`
 prefix for all three settings.

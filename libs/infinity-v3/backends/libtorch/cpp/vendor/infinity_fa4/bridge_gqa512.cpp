@@ -18,6 +18,8 @@ int __tvm_ffi_gqa512_h32_kv4_keqv_bf16(void*, const TVMFFIAny*, int32_t, TVMFFIA
 int __tvm_ffi_gqa512_h16_kv2_keqv_bf16(void*, const TVMFFIAny*, int32_t, TVMFFIAny*);
 int __tvm_ffi_gqa512_h32_kv4_sepv_fp8(void*, const TVMFFIAny*, int32_t, TVMFFIAny*);
 int __tvm_ffi_gqa512_h16_kv2_sepv_fp8(void*, const TVMFFIAny*, int32_t, TVMFFIAny*);
+int __tvm_ffi_gqa512_h32_kv4_sepv_paged_bf16(void*, const TVMFFIAny*, int32_t, TVMFFIAny*);
+int __tvm_ffi_gqa512_h16_kv2_sepv_paged_bf16(void*, const TVMFFIAny*, int32_t, TVMFFIAny*);
 }
 
 namespace {
@@ -36,7 +38,7 @@ struct StreamScope {
 };
 
 std::mutex init_mutex;
-std::atomic<bool> initialized[6][16]{};
+std::atomic<bool> initialized[8][16]{};
 std::exception_ptr init_failure;
 
 template <typename F>
@@ -67,6 +69,35 @@ extern "C" int infinity_gqa512_compute_capability_v1() {
 
 extern "C" const char* infinity_gqa512_error_v1() {
   return last_error.c_str();
+}
+
+extern "C" int infinity_gqa512_paged_forward_v1(int device,
+                                                void* stream,
+                                                DLTensor* q,
+                                                DLTensor* k,
+                                                DLTensor* v,
+                                                DLTensor* out,
+                                                DLTensor* cu_q,
+                                                DLTensor* seq_q,
+                                                DLTensor* seq_k,
+                                                DLTensor* pages,
+                                                double scale) {
+  try {
+    static const tvm::ffi::Function functions[] = {
+        tvm::ffi::Function::FromExternC(nullptr, __tvm_ffi_gqa512_h32_kv4_sepv_paged_bf16, nullptr),
+        tvm::ffi::Function::FromExternC(nullptr, __tvm_ffi_gqa512_h16_kv2_sepv_paged_bf16, nullptr),
+    };
+    const unsigned profile = q->shape[1] == 32 ? 0 : 1;
+    StreamScope scope(device, stream);
+    invoke_export(6 + profile, device, [&] {
+      functions[profile](q, k, v, out, float(scale), cu_q, seq_q, seq_k, pages);
+    });
+    last_error.clear();
+    return 0;
+  } catch (const std::exception& e) {
+    last_error = e.what();
+    return -1;
+  }
 }
 
 extern "C" int infinity_gqa512_forward_v1(int device,

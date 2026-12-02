@@ -2261,6 +2261,38 @@ static void wide_gqa_bundle_parity(const c10::Device& device) {
                     "SM100 FP8 GQA512 disagreed with dequantized packed attention");
       }
     }
+    if (wide_gqa_paged_available(device, group_heads * 8, group_heads)) {
+      // One prefix-only query segment and two suffix segments share the full
+      // prefix pages. The partial prefix page and suffix tokens vary by segment.
+      const auto pages = prepare_block_pages({0, 333}, {0, 0, 68, 138}, {0, 0, 0}, lengths);
+      TORCH_CHECK(pages.gather.defined(), "Expected a shared wide page pool");
+      auto keys = at::randn({471, group_heads, 512}, data) * .15;
+      auto values = at::randn_like(keys);
+      auto logical = [](const at::Tensor& tensor) {
+        auto prefix = tensor.narrow(0, 0, 333);
+        return at::cat(
+            {prefix, prefix, tensor.narrow(0, 333, 68), prefix, tensor.narrow(0, 401, 70)});
+      };
+      auto queries = at::tensor({0, 31, 53, 77}, lengths);
+      auto used = at::tensor({333, 401, 403}, lengths);
+      auto packed = at::tensor({0, 333, 734, 1137}, lengths);
+      auto expected = wide_gqa(q, logical(keys), logical(values), queries, packed, 1.);
+      auto actual = wide_gqa_paged(q, keys, values, queries, used, pages, pages.subpage_table, 1.);
+      TORCH_CHECK(at::allclose(actual, expected, .005, .01),
+                  "SM100 paged GQA512 disagreed with the packed prefix and suffix masks");
+      at::cuda::getCurrentCUDAStream(device.index()).synchronize();
+      auto stream = at::cuda::getStreamFromPool(false, device.index());
+      c10::cuda::CUDAStreamGuard guard(stream);
+      at::cuda::CUDAGraph graph;
+      graph.capture_begin();
+      auto captured =
+          wide_gqa_paged(q, keys, values, queries, used, pages, pages.subpage_table, 1.);
+      graph.capture_end();
+      values.neg_();
+      graph.replay();
+      TORCH_CHECK(at::allclose(captured, -expected, .005, .01),
+                  "SM100 paged GQA512 graph replay used stale value rows");
+    }
   }
   std::cout << "Gemma SM100 wide GQA bundle parity passed" << std::endl;
 }

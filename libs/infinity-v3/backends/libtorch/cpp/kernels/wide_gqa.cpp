@@ -3,7 +3,9 @@
 
 #ifdef INFINITY_TORCH_CUDA_KERNELS
 #include "env_config.h"
+#include "kernels/block_paged.h"
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/dlpack.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <array>
 #include <cstdlib>
@@ -50,10 +52,23 @@ using ForwardFp8 = int (*)(int,
                            double,
                            const int64_t*);
 
+using ForwardPaged = int (*)(int,
+                             void*,
+                             DLTensor*,
+                             DLTensor*,
+                             DLTensor*,
+                             DLTensor*,
+                             DLTensor*,
+                             DLTensor*,
+                             DLTensor*,
+                             DLTensor*,
+                             double);
+
 struct WideBundle {
   Forward forward = nullptr;
   ForwardFp8 fp8 = nullptr;
   const char* (*error)() = nullptr;
+  ForwardPaged paged = nullptr;
 };
 
 bool is_sm100(c10::Device device) {
@@ -92,7 +107,8 @@ const WideBundle& wide_bundle() {
       TORCH_CHECK(false, "Incompatible SM100 GQA512 bundle ", path.string());
     }
     auto fp8 = reinterpret_cast<ForwardFp8>(dlsym(handle, "infinity_gqa512_fp8_forward_v1"));
-    return WideBundle{forward, fp8, error};
+    auto paged = reinterpret_cast<ForwardPaged>(dlsym(handle, "infinity_gqa512_paged_forward_v1"));
+    return WideBundle{forward, fp8, error, paged};
   }();
   return bundle;
 }
@@ -104,6 +120,61 @@ bool wide_gqa_available(const at::Tensor& q, const at::Tensor& k) {
       !((q.size(1) == 16 && k.size(1) == 2) || (q.size(1) == 32 && k.size(1) == 4)))
     return false;
   return is_sm100(q.device()) && wide_bundle().forward;
+}
+
+bool wide_gqa_paged_available(c10::Device device, int64_t heads, int64_t kv_heads) {
+  return ((heads == 16 && kv_heads == 2) || (heads == 32 && kv_heads == 4)) && is_sm100(device) &&
+         wide_bundle().paged;
+}
+
+at::Tensor wide_gqa_paged(const at::Tensor& q,
+                          const at::Tensor& k,
+                          const at::Tensor& v,
+                          const at::Tensor& cu_q,
+                          const at::Tensor& seq_k,
+                          const BlockPages& pages,
+                          const at::Tensor& table,
+                          double scale) {
+  auto valid_index = [&](const at::Tensor& tensor, int64_t dim) {
+    return tensor.dim() == dim && tensor.scalar_type() == at::kInt &&
+           tensor.device() == q.device() && tensor.is_contiguous();
+  };
+  TORCH_CHECK(wide_gqa_available(q, k) && wide_bundle().paged && k.sizes() == v.sizes() &&
+                  k.scalar_type() == at::kBFloat16 && v.scalar_type() == at::kBFloat16 &&
+                  k.device() == q.device() && v.device() == q.device() && valid_index(table, 2) &&
+                  valid_index(cu_q, 1) && valid_index(seq_k, 1) && pages.gather.defined() &&
+                  pages.max_k <= table.size(1) * BlockPages::fa4_page_size && table.size(0) > 0 &&
+                  table.size(0) + 1 == cu_q.numel() && table.size(0) == seq_k.numel(),
+              "Invalid paged SM100 GQA512 layout");
+  c10::cuda::CUDAGuard guard(q.device());
+  auto pack = [&](const at::Tensor& tensor) {
+    return tensor.index_select(0, pages.gather)
+        .view({-1, BlockPages::fa4_page_size, k.size(1), 512});
+  };
+  auto kp = pack(k);
+  auto vp = k.is_same(v) ? kp : pack(v);
+  auto qp = q.contiguous();
+  const auto batch = table.size(0);
+  auto seq_q = cu_q.narrow(0, 1, batch) - cu_q.narrow(0, 0, batch);
+  auto out = at::empty(q.sizes(), q.options());
+  auto describe = [](const at::Tensor& tensor) {
+    return DLTensor{const_cast<void*>(tensor.const_data_ptr()),
+                    {kDLCUDA, tensor.get_device()},
+                    static_cast<int32_t>(tensor.dim()),
+                    tensor.scalar_type() == at::kInt ? DLDataType{kDLInt, 32, 1}
+                                                     : DLDataType{kDLBfloat, 16, 1},
+                    const_cast<int64_t*>(tensor.sizes().data()),
+                    const_cast<int64_t*>(tensor.strides().data()),
+                    0};
+  };
+  auto qt = describe(qp), kt = describe(kp), vt = describe(vp), ot = describe(out);
+  auto cqt = describe(cu_q), sqt = describe(seq_q), skt = describe(seq_k), pt = describe(table);
+  const auto& bundle = wide_bundle();
+  auto stream = at::cuda::getCurrentCUDAStream(q.get_device()).stream();
+  const auto status =
+      bundle.paged(q.get_device(), stream, &qt, &kt, &vt, &ot, &cqt, &sqt, &skt, &pt, scale);
+  TORCH_CHECK(status == 0, "SM100 paged GQA512 attention failed: ", bundle.error());
+  return out;
 }
 
 bool wide_gqa_fp8_enabled(c10::Device device) {
@@ -213,6 +284,21 @@ at::Tensor wide_gqa(const at::Tensor& q,
 }
 #else
 namespace infinity {
+bool wide_gqa_paged_available(c10::Device, int64_t, int64_t) {
+  return false;
+}
+
+at::Tensor wide_gqa_paged(const at::Tensor&,
+                          const at::Tensor&,
+                          const at::Tensor&,
+                          const at::Tensor&,
+                          const at::Tensor&,
+                          const BlockPages&,
+                          const at::Tensor&,
+                          double) {
+  TORCH_CHECK(false, "SM100 paged GQA512 requires a CUDA build");
+}
+
 bool wide_gqa_available(const at::Tensor&, const at::Tensor&) {
   return false;
 }
