@@ -99,8 +99,8 @@ inline at::Tensor packed_alibi_bias(const at::Tensor& q,
   return storage.as_strided({1, heads, total, total}, {0, tile, stride, 1});
 }
 
-/// Apply the ATen provider to independent packed Q/K boundaries. Efficient
-/// attention handles FP32/wide heads; its GQA inputs need explicit KV expansion.
+/// Apply the ATen provider to independent packed Q/K boundaries. LibTorch
+/// 2.14.1 efficient attention handles FP32 and wide heads with native GQA.
 inline at::Tensor packed_aten_attention(const at::Tensor& q,
                                         const at::Tensor& k,
                                         const at::Tensor& v,
@@ -114,12 +114,9 @@ inline at::Tensor packed_aten_attention(const at::Tensor& q,
                                         int64_t right = -1) {
   if (q.scalar_type() == at::kFloat || q.size(2) > 256) {
     TORCH_CHECK(left < 0 && right < 0, "Packed efficient attention requires an unwindowed mask");
-    auto repeat = q.size(1) / k.size(1);
-    auto keys = repeat == 1 ? k : at::repeat_interleave(k, repeat, 1);
-    auto values = repeat == 1 ? v : at::repeat_interleave(v, repeat, 1);
     return std::get<0>(at::_efficient_attention_forward(q.unsqueeze(0),
-                                                        keys.unsqueeze(0),
-                                                        values.unsqueeze(0),
+                                                        k.unsqueeze(0),
+                                                        v.unsqueeze(0),
                                                         std::nullopt,
                                                         cu_q,
                                                         cu_k,

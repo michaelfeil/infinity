@@ -2221,6 +2221,27 @@ void gemma4_block_prefix_compaction_test() {
 }
 
 #ifdef INFINITY_TORCH_CUDA_KERNELS
+static void packed_aten_gqa_parity(const c10::Device& device) {
+  if (!device.is_cuda())
+    return;
+  const auto lengths = at::TensorOptions().device(device).dtype(at::kInt);
+  const auto cu_q = at::tensor({0, 1, 36}, lengths);
+  const auto cu_k = at::tensor({0, 83, 192}, lengths);
+  for (const auto dtype : {at::kBFloat16, at::kFloat}) {
+    const auto data = at::TensorOptions().device(device).dtype(dtype);
+    const auto q = at::randn({36, 16, 512}, data);
+    const auto k = at::randn({192, 2, 512}, data);
+    const auto v = at::randn_like(k);
+    const auto expanded_k = at::repeat_interleave(k, 8, 1);
+    const auto expanded_v = at::repeat_interleave(v, 8, 1);
+    const auto expected =
+        packed_aten_attention(q, expanded_k, expanded_v, cu_q, cu_k, 35, 109, 1., false);
+    const auto actual = packed_aten_attention(q, k, v, cu_q, cu_k, 35, 109, 1., false);
+    TORCH_CHECK(at::equal(actual, expected),
+                "Packed ATen GQA disagreed with explicit K/V head expansion");
+  }
+}
+
 static void wide_gqa_bundle_parity(const c10::Device& device) {
   const auto data = at::TensorOptions().device(device).dtype(at::kBFloat16);
   const auto lengths = at::TensorOptions().device(device).dtype(at::kInt);
@@ -2309,6 +2330,7 @@ int main(int argc, char** argv) {
   gemma_block_attention_test(c10::Device("cpu"), at::kFloat);
 #ifdef INFINITY_TORCH_CUDA_KERNELS
   if (argc > 1) {
+    packed_aten_gqa_parity(c10::Device(argv[1]));
     wide_gqa_bundle_parity(c10::Device(argv[1]));
     gemma_block_attention_test(c10::Device(argv[1]), at::kBFloat16);
     gemma_low_precision_pointwise(c10::Device(argv[1]));
