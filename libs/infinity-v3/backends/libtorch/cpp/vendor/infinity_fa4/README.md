@@ -61,20 +61,18 @@ manifest covering the source and libraries. Pass `-DINFINITY_GQA512_ROOT=/path/t
 to the native CMake build to verify and install the bundle alongside LibTorch.
 For an already built server, `INFINITY_GQA512_LIB` can point to the library
 directly. Keep its two runtime libraries in the same directory.
-To include it in the standard CUDA image, pass
+For the B200 canary image, pass
 `--build-arg INFINITY_BUILD_SM100_GQA512=1` to `Dockerfile-libtorch`.
 
-Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` to enable the wide route for
-text-only BF16 Gemma 4 OneJev global attention. The route uses the SM100
-bundle for supported shapes and standard packed attention otherwise. BF16 is
-the bundle default. With shared prefixes, eligible BF16 layers use a single
-noncausal launch with shared KV pages. Bundles without the paged export retain
-packed attention. Set `INFINITY_TORCH_WIDE_GQA512=0` to use standard attention
-while keeping compact FP32 MoE routing under the wide route's opt-in.
-`INFINITY_TORCH_WIDE_GQA512_FP8=1` opts eligible layers
-into E4M3 Q/K/V with per-layer RMSNorm and RoPE bounds. Validate scores on
-the target checkpoint before enabling FP8. With BEIv3, use the `BEI_`
-prefix for all three settings.
+The canary automatically selects paged BF16 global attention for eligible
+text-only Gemma 4 OneJev requests on SM100 with shared prefixes. Standard
+attention handles requests without compatible pages or a paged bundle.
+Set `INFINITY_TORCH_WIDE_GQA512=0` to roll back to standard attention.
+
+`INFINITY_TORCH_COMPACT_MOE_ROUTER=1` independently enables FP32 routing on
+compact rows. Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` if you also want the
+bundle's packed kernel for eligible requests without pages. With that setting,
+`INFINITY_TORCH_WIDE_GQA512_FP8=1` enables E4M3 Q/K/V for eligible layers.
 
 The initial wide GQA exports and FP8 kernel adaptations are from
 [Baseten BEIv3 #43](https://github.com/basetenlabs/BEIv3/pull/43).

@@ -7,6 +7,7 @@ namespace infinity {
 struct BlockPages;
 enum class WideGqaProvider { Standard, Packed, Paged };
 bool wide_gqa_enabled();
+bool wide_gqa_packed_enabled();
 WideGqaProvider select_wide_gqa_provider(
     const at::Tensor& query, const at::Tensor& key, bool enabled, bool has_pages, bool fp8);
 // The optional SM100 bundle accepts packed, noncausal 512-wide GQA.

@@ -53,6 +53,18 @@
 
 namespace infinity {
 namespace {
+bool compact_moe_router_enabled() {
+  static const bool enabled = [] {
+    const auto* setting = std::getenv(INFINITY_ENV("TORCH_COMPACT_MOE_ROUTER"));
+    if (!setting)
+      return false;
+    const std::string_view value(setting);
+    TORCH_CHECK(value == "0" || value == "1", "TORCH_COMPACT_MOE_ROUTER must be 0 or 1");
+    return value == "1";
+  }();
+  return enabled;
+}
+
 /// Cached attention projection in the requested dynamic-quantization format.
 struct AttentionProjection {
   std::unique_ptr<Fp8Linear> fp8;
@@ -432,7 +444,7 @@ class Gemma final : public Model {
     // Shared prefixes already have compact activations. Project them once in
     // FP32 even if the selected attention provider uses packed K/V.
     const bool compact_router =
-        packed.block_layout && packed.block_layout->wide_gqa && radix_enabled(packed);
+        packed.block_layout && packed.block_layout->compact_moe_router && radix_enabled(packed);
     auto logits = !compact_router && (radix_enabled(packed) || packed.prefix)
                       ? linear_radix_projection(routing, p + "router.proj", packed, router_matrix)
                       : at::linear(routing, router_matrix);
@@ -1579,12 +1591,13 @@ class Gemma final : public Model {
                     input.block_prefix_sources.size() == size_t(input.batch),
                 "Invalid OneJev block prefix sources");
     auto layout = std::make_shared<BlockLayout>();
-    layout->wide_gqa = device.is_cuda() && dtype == at::kBFloat16 && input.images.empty() &&
-                       input.audios.empty() && !input.multimodal_positions.defined() &&
-                       wide_gqa_enabled() &&
-                       std::any_of(stack.begin(), stack.end(), [](const Layer& layer) {
-                         return !layer.sliding && layer.dim == 512;
-                       });
+    const bool wide_text = device.is_cuda() && dtype == at::kBFloat16 && input.images.empty() &&
+                           input.audios.empty() && !input.multimodal_positions.defined() &&
+                           std::any_of(stack.begin(), stack.end(), [](const Layer& layer) {
+                             return !layer.sliding && layer.dim == 512;
+                           });
+    layout->wide_gqa = wide_text && wide_gqa_enabled();
+    layout->compact_moe_router = wide_text && compact_moe_router_enabled();
     std::vector<int32_t> prefixes{0}, suffixes{0}, kv{0};
     std::vector<int64_t> prefix_rows, suffix_rows;
     for (int64_t row = 0; row < input.batch; ++row) {
@@ -2227,7 +2240,7 @@ public:
       if (block_bidirectional && !layer.sliding && !layer.shared && layer.dim == 512 &&
           device.is_cuda() && dtype == at::kBFloat16 &&
           ((heads == 16 && layer.kv == 2) || (heads == 32 && layer.kv == 4)) &&
-          wide_gqa_enabled() && wide_gqa_fp8_enabled(device)) {
+          wide_gqa_packed_enabled() && wide_gqa_fp8_enabled(device)) {
         // RMS normalization bounds a component by sqrt(d). RoPE combines two
         // components, so sqrt(2d) bounds a rotated Q/K component before E4M3.
         const auto rotated_bound = std::sqrt(2.f * layer.dim);

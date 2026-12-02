@@ -120,25 +120,41 @@ const WideBundle& wide_bundle() {
 }
 }
 
-bool wide_gqa_enabled() {
-  static const bool enabled = [] {
+namespace {
+enum class WideGqaMode { Disabled, Paged, Wide };
+
+WideGqaMode wide_gqa_mode() {
+  static const auto mode = [] {
     const auto* setting = std::getenv(INFINITY_ENV("TORCH_WIDE_GEMM_ATTENTION"));
     if (!setting)
-      return false;
+      return WideGqaMode::Paged;
     const std::string_view value(setting);
     TORCH_CHECK(value == "0" || value == "1", "TORCH_WIDE_GEMM_ATTENTION must be 0 or 1");
-    return value == "1";
+    return value == "1" ? WideGqaMode::Wide : WideGqaMode::Disabled;
   }();
-  return enabled;
+  return mode;
+}
+}
+
+bool wide_gqa_enabled() {
+  return wide_gqa_mode() != WideGqaMode::Disabled;
+}
+
+bool wide_gqa_packed_enabled() {
+  return wide_gqa_mode() == WideGqaMode::Wide;
 }
 
 WideGqaProvider select_wide_gqa_provider(
     const at::Tensor& q, const at::Tensor& k, bool enabled, bool has_pages, bool fp8) {
-  if (!enabled || !wide_gqa_available(q, k))
+  if (!enabled)
     return WideGqaProvider::Standard;
-  if (has_pages && !fp8 && wide_bundle().paged)
+  const bool paged = has_pages && !fp8;
+  const bool packed = wide_gqa_packed_enabled();
+  if ((!paged && !packed) || !wide_gqa_available(q, k))
+    return WideGqaProvider::Standard;
+  if (paged && wide_bundle().paged)
     return WideGqaProvider::Paged;
-  return WideGqaProvider::Packed;
+  return packed ? WideGqaProvider::Packed : WideGqaProvider::Standard;
 }
 
 bool wide_gqa_available(const at::Tensor& q, const at::Tensor& k) {
@@ -312,6 +328,10 @@ at::Tensor wide_gqa(const at::Tensor& q,
 #else
 namespace infinity {
 bool wide_gqa_enabled() {
+  return false;
+}
+
+bool wide_gqa_packed_enabled() {
   return false;
 }
 

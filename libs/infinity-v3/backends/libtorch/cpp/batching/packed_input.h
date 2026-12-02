@@ -203,6 +203,7 @@ struct BlockLayout {
   // Full-attention gathers remapped to compact projection rows on Gemma CUDA.
   at::Tensor compact_prefix_rows, compact_suffix_rows, compact_suffix_kv_rows;
   bool wide_gqa = false;
+  bool compact_moe_router = false;
   BlockPages wide_pages;
   at::Tensor wide_query_offsets, wide_key_lengths, wide_readout_segments;
   BlockSlidingWindow sliding;
