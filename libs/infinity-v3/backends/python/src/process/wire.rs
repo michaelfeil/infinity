@@ -1,10 +1,10 @@
 //! Local protocol for two fresh copies of the same Rust executable.
 use super::transport_error;
-use crate::batch::{validate_text_layout, PackedInputs, PaddedInputs};
+use crate::batch::PackedInputs;
 use bytemuck::{cast_slice, Pod};
 use infinity_v3_backend_core::{
     result_memory::{global_pool, ResultLease},
-    BackendError, Batch, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
+    BackendError, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::mem::MaybeUninit;
@@ -36,63 +36,11 @@ pub(super) enum Request<'a> {
     },
     Health,
     #[serde(skip)]
-    Probe(WireBatch<'a>),
+    Probe(PackedInputs<'a>),
     #[serde(skip)]
-    Embed(WireBatch<'a>),
+    Embed(PackedInputs<'a>),
     #[serde(skip)]
-    Predict(WireBatch<'a>),
-}
-
-pub(super) struct WireBatch<'a> {
-    inputs: PackedInputs<'a>,
-    max_length: u32,
-}
-
-impl<'a> WireBatch<'a> {
-    fn write(&self, frame: &mut Frame<'a>) -> Result<(), BackendError> {
-        frame.word(self.max_length)?;
-        for array in [
-            self.inputs.input_ids,
-            self.inputs.token_type_ids,
-            self.inputs.position_ids,
-            self.inputs.cumulative_seq_lengths,
-            self.inputs.pooled_indices,
-            self.inputs.raw_indices,
-        ] {
-            frame.array(array)?;
-        }
-        Ok(())
-    }
-
-    fn read(wire: &mut Reader<'a>) -> Result<Self, BackendError> {
-        Ok(Self {
-            max_length: wire.word()?,
-            inputs: PackedInputs {
-                input_ids: wire.slice()?,
-                token_type_ids: wire.slice()?,
-                position_ids: wire.slice()?,
-                cumulative_seq_lengths: wire.slice()?,
-                pooled_indices: wire.slice()?,
-                raw_indices: wire.slice()?,
-            },
-        })
-    }
-
-    pub(super) fn pad(self) -> Result<PaddedInputs, BackendError> {
-        self.inputs.pad()
-    }
-}
-
-impl<'a> TryFrom<&'a Batch> for WireBatch<'a> {
-    type Error = BackendError;
-
-    fn try_from(batch: &'a Batch) -> Result<Self, Self::Error> {
-        validate_text_layout(batch)?;
-        Ok(Self {
-            inputs: batch.into(),
-            max_length: batch.max_length,
-        })
-    }
+    Predict(PackedInputs<'a>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,7 +59,17 @@ enum Part<'a> {
     Control(Vec<u8>),
 }
 
-/// Holds headers and borrows the numeric arrays until they are copied into the IPC loan.
+impl Part<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Word(bytes) => bytes,
+            Self::Array(bytes) => bytes,
+            Self::Control(bytes) => bytes,
+        }
+    }
+}
+
+/// Prepared numeric arrays borrow their inputs until copied into the IPC loan.
 pub(super) struct Frame<'a> {
     size: usize,
     limit: usize,
@@ -127,8 +85,17 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn append(&mut self, size: usize, part: Part<'a>) -> Result<(), BackendError> {
-        if size > self.limit.saturating_sub(self.size) {
+    fn control(tag: u32, limit: usize, value: &impl Serialize) -> Result<Self, BackendError> {
+        let mut frame = Self::new(tag, limit);
+        frame.push(Part::Control(
+            rmp_serde::to_vec(value).map_err(transport_error)?,
+        ))?;
+        Ok(frame)
+    }
+
+    fn push(&mut self, part: Part<'a>) -> Result<(), BackendError> {
+        let size = part.bytes().len();
+        if size > self.limit - self.size {
             return Err(BackendError::Overloaded(format!(
                 "Python process IPC frame exceeds {} MiB",
                 self.limit / (1024 * 1024)
@@ -140,7 +107,7 @@ impl<'a> Frame<'a> {
     }
 
     fn word(&mut self, word: u32) -> Result<(), BackendError> {
-        self.append(4, Part::Word(word.to_ne_bytes()))
+        self.push(Part::Word(word.to_ne_bytes()))
     }
 
     fn count(&mut self, count: usize) -> Result<(), BackendError> {
@@ -148,43 +115,35 @@ impl<'a> Frame<'a> {
     }
 
     fn array<T: Pod>(&mut self, array: &'a [T]) -> Result<(), BackendError> {
-        let bytes = cast_slice(array);
         self.count(array.len())?;
-        self.append(bytes.len(), Part::Array(bytes))
+        self.push(Part::Array(cast_slice(array)))
     }
 
-    fn control(&mut self, value: &impl Serialize) -> Result<(), BackendError> {
-        let bytes = rmp_serde::to_vec(value).map_err(transport_error)?;
-        self.append(bytes.len(), Part::Control(bytes))
+    fn rows<T: AsRef<[f32]>>(&mut self, rows: &'a [T]) -> Result<(), BackendError> {
+        self.word(ALL_TOKENS)?;
+        self.count(rows.len())?;
+        for row in rows {
+            self.array(row.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn pooled(&mut self, row: &'a [f32]) -> Result<(), BackendError> {
+        self.word(POOLED)?;
+        self.array(row)
     }
 
     pub(super) fn len(&self) -> usize {
         self.size
     }
 
-    pub(super) fn write_to(&self, dst: &mut [MaybeUninit<u8>]) -> Result<(), BackendError> {
-        if dst.len() != self.size {
-            return Err(transport_error("IPC loan length disagrees with frame"));
-        }
-        let mut tail = dst;
+    pub(super) fn write_to(&self, mut tail: &mut [MaybeUninit<u8>]) -> Result<(), BackendError> {
         for part in &self.parts {
-            let bytes: &[u8] = match part {
-                Part::Word(bytes) => bytes,
-                Part::Array(bytes) => bytes,
-                Part::Control(bytes) => bytes,
-            };
+            let bytes = part.bytes();
             let (slot, rest) = tail
                 .split_at_mut_checked(bytes.len())
                 .ok_or_else(|| transport_error("IPC frame exceeds loan"))?;
-            // SAFETY: the destination is a disjoint loan region with exactly
-            // the source length. Writing bytes fully initializes that region.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    slot.as_mut_ptr().cast(),
-                    bytes.len(),
-                );
-            }
+            slot.write_copy_of_slice(bytes);
             tail = rest;
         }
         if !tail.is_empty() {
@@ -227,9 +186,9 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    fn slice(&mut self) -> Result<&'a [u32], BackendError> {
+    fn array<T: Pod>(&mut self) -> Result<&'a [T], BackendError> {
         let count = self.count()?;
-        let bytes = self.take(count * size_of::<u32>())?;
+        let bytes = self.take(count * size_of::<T>())?;
         bytemuck::try_cast_slice(bytes).map_err(transport_error)
     }
 
@@ -247,22 +206,13 @@ impl<'a> Reader<'a> {
         Ok((id, rows))
     }
 
-    fn float_bytes(&mut self) -> Result<&'a [u8], BackendError> {
-        let count = self.count()?;
-        self.take(count * size_of::<f32>())
-    }
-
     fn float_row(&mut self) -> Result<Vec<f32>, BackendError> {
-        let bytes = self.float_bytes()?;
-        let count = bytes.len() / size_of::<f32>();
-        let mut values = Vec::<f32>::new();
-        values.try_reserve_exact(count).map_err(transport_error)?;
-        // SAFETY: every f32 bit pattern is valid. The byte copy supports
-        // unaligned IPC responses and initializes every allocated element.
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), values.as_mut_ptr().cast(), bytes.len());
-            values.set_len(count);
-        }
+        let row = self.array()?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(row.len())
+            .map_err(transport_error)?;
+        values.extend_from_slice(row);
         Ok(values)
     }
 
@@ -286,85 +236,76 @@ impl<'a> Request<'a> {
             Self::Probe(batch) => (PROBE, batch),
             Self::Embed(batch) => (EMBED, batch),
             Self::Predict(batch) => (PREDICT, batch),
-            _ => {
-                let mut frame = Frame::new(CONTROL, MAX_REQUEST_BYTES);
-                frame.control(self)?;
-                return Ok(frame);
-            }
+            _ => return Frame::control(CONTROL, MAX_REQUEST_BYTES, self),
         };
         let mut frame = Frame::new(tag, MAX_REQUEST_BYTES);
-        batch.write(&mut frame)?;
+        for array in [
+            batch.input_ids,
+            batch.token_type_ids,
+            batch.position_ids,
+            batch.cumulative_seq_lengths,
+            batch.pooled_indices,
+            batch.raw_indices,
+        ] {
+            frame.array(array)?;
+        }
         Ok(frame)
     }
 
     pub(super) fn decode(bytes: &'a [u8]) -> Result<Self, BackendError> {
         let mut reader = Reader::new(bytes, MAX_REQUEST_BYTES)?;
-        let request = match reader.word()? {
-            CONTROL => return reader.control(),
-            PROBE => Self::Probe(WireBatch::read(&mut reader)?),
-            EMBED => Self::Embed(WireBatch::read(&mut reader)?),
-            PREDICT => Self::Predict(WireBatch::read(&mut reader)?),
-            _ => return Err(transport_error("unknown IPC request")),
+        let tag = reader.word()?;
+        if tag == CONTROL {
+            return reader.control();
+        }
+        let batch = PackedInputs {
+            input_ids: reader.array()?,
+            token_type_ids: reader.array()?,
+            position_ids: reader.array()?,
+            cumulative_seq_lengths: reader.array()?,
+            pooled_indices: reader.array()?,
+            raw_indices: reader.array()?,
         };
         reader.finish()?;
-        Ok(request)
+        match tag {
+            PROBE => Ok(Self::Probe(batch)),
+            EMBED => Ok(Self::Embed(batch)),
+            PREDICT => Ok(Self::Predict(batch)),
+            _ => Err(transport_error("unknown IPC request")),
+        }
     }
 }
 
 pub(super) fn encode_result(
     result: &Result<Response, BackendError>,
 ) -> Result<Frame<'_>, BackendError> {
-    let mut frame;
     match result {
-        Err(error) => {
-            frame = Frame::new(ERROR, MAX_RESPONSE_BYTES);
-            frame.control(error)?;
-        }
+        Err(error) => Frame::control(ERROR, MAX_RESPONSE_BYTES, error),
         Ok(Response::Embeddings(values)) => {
-            frame = Frame::new(EMBED, MAX_RESPONSE_BYTES);
+            let mut frame = Frame::new(EMBED, MAX_RESPONSE_BYTES);
             frame.count(values.len())?;
             for (&id, value) in values.iter() {
                 frame.count(id)?;
                 match value {
-                    Embedding::Pooled(row) => {
-                        frame.word(POOLED)?;
-                        frame.array(row)?;
-                    }
-                    Embedding::Shared(row) => {
-                        frame.word(POOLED)?;
-                        frame.array(row.as_slice())?;
-                    }
-                    Embedding::All(rows) => {
-                        frame.word(ALL_TOKENS)?;
-                        frame.count(rows.len())?;
-                        for row in rows {
-                            frame.array(row)?;
-                        }
-                    }
-                    Embedding::SharedAll(rows) => {
-                        frame.word(ALL_TOKENS)?;
-                        frame.count(rows.len())?;
-                        for row in rows {
-                            frame.array(row.as_slice())?;
-                        }
-                    }
+                    Embedding::Pooled(row) => frame.pooled(row)?,
+                    Embedding::Shared(row) => frame.pooled(row.as_slice())?,
+                    Embedding::All(rows) => frame.rows(rows)?,
+                    Embedding::SharedAll(rows) => frame.rows(rows)?,
                 }
             }
+            Ok(frame)
         }
         Ok(Response::Predictions(values)) => {
-            frame = Frame::new(PREDICT, MAX_RESPONSE_BYTES);
+            let mut frame = Frame::new(PREDICT, MAX_RESPONSE_BYTES);
             frame.count(values.len())?;
             for (&id, row) in values.iter() {
                 frame.count(id)?;
                 frame.array(row)?;
             }
+            Ok(frame)
         }
-        Ok(control) => {
-            frame = Frame::new(CONTROL, MAX_RESPONSE_BYTES);
-            frame.control(control)?;
-        }
+        Ok(control) => Frame::control(CONTROL, MAX_RESPONSE_BYTES, control),
     }
-    Ok(frame)
 }
 
 impl Response {
@@ -392,7 +333,7 @@ impl Response {
         for _ in 0..count {
             let (_, rows) = scan.result_entry(tag)?;
             for _ in 0..rows.unwrap_or(1) {
-                size += scan.float_bytes()?.len();
+                size += std::mem::size_of_val(scan.array::<f32>()?);
             }
         }
         scan.finish()?;
@@ -434,7 +375,7 @@ mod tests {
     #[test]
     fn borrows_packed_input_columns_and_rejects_unaligned_frames() {
         let words = [
-            EMBED, 2, 2, 17, 23, // token IDs
+            EMBED, 2, 17, 23, // token IDs
             2, 0, 1, // types
             2, 4, 5, // positions
             2, 0, 2, // offsets
@@ -445,7 +386,7 @@ mod tests {
         let Request::Embed(batch) = Request::decode(frame).unwrap() else {
             panic!("expected an embedding batch");
         };
-        assert_eq!(batch.inputs.input_ids.as_ptr(), words[3..].as_ptr());
+        assert_eq!(batch.input_ids.as_ptr(), words[2..].as_ptr());
         let padded = batch.pad().unwrap();
         assert_eq!(padded.input_ids, [17, 23]);
         assert_eq!(padded.token_type_ids, [0, 1]);
@@ -506,7 +447,7 @@ mod tests {
 
     #[test]
     fn rejects_truncated_numeric_arrays() {
-        let header = [EMBED, 1, 3, 7];
+        let header = [EMBED, 3, 7];
         // Three input IDs declared, but the frame has only one.
         assert!(Request::decode(cast_slice(&header)).is_err());
     }

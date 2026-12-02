@@ -43,7 +43,7 @@ fn process_groups(config: &PythonBackendConfig) -> Result<Vec<ProcessGroup>, Bac
     let groups = Python::attach(|py| {
         crate::executor::add_python_paths(py);
         let discovery = py.import("infinity_v3_python.discovery")?;
-        let Some(hook) = discovery.getattr("load_process_groups").ok() else {
+        let Ok(hook) = discovery.getattr("load_process_groups") else {
             return Ok(None);
         };
         let groups = hook.call1((parsed.selector, parsed.config_json))?;
@@ -62,12 +62,14 @@ fn process_groups(config: &PythonBackendConfig) -> Result<Vec<ProcessGroup>, Bac
     if groups.is_empty() {
         return Err(start_error("process_groups must return at least one group"));
     }
-    for group in &groups {
-        if let Some(devices) = &group.devices {
-            if devices.is_empty() || devices.iter().collect::<HashSet<_>>().len() != devices.len() {
-                return Err(start_error("each process group must select unique devices"));
-            }
-        }
+    if groups
+        .iter()
+        .filter_map(|group| group.devices.as_ref())
+        .any(|devices| {
+            devices.is_empty() || devices.iter().collect::<HashSet<_>>().len() != devices.len()
+        })
+    {
+        return Err(start_error("each process group must select unique devices"));
     }
     Ok(groups)
 }
@@ -83,16 +85,13 @@ mod wire;
 
 use wire::{Request, Response};
 
-fn service_name(name: &str) -> Result<ServiceName, BackendError> {
-    ServiceName::new(name).map_err(transport_error)
-}
-
 fn endpoint(node: &Node<Service>, name: &str) -> Result<RpcService, BackendError> {
     let alignment = Alignment::new(align_of::<u32>())
         .ok_or_else(|| transport_error("invalid packed input alignment"))?;
-    node.service_builder(&service_name(name)?)
+    node.service_builder(&ServiceName::new(name).map_err(transport_error)?)
         .request_response::<[u8], [u8]>()
         .request_payload_alignment(alignment)
+        .response_payload_alignment(alignment)
         .max_servers(1)
         .max_clients(1)
         .max_active_requests_per_client(1)
@@ -107,12 +106,14 @@ fn endpoint(node: &Node<Service>, name: &str) -> Result<RpcService, BackendError
 type EventService = iceoryx2::service::port_factory::event::PortFactory<Service>;
 
 fn events(node: &Node<Service>, name: &str, direction: &str) -> Result<EventService, BackendError> {
-    node.service_builder(&service_name(&format!("{name}/{direction}"))?)
-        .event()
-        .max_listeners(1)
-        .max_notifiers(1)
-        .open_or_create()
-        .map_err(transport_error)
+    node.service_builder(
+        &ServiceName::new(&format!("{name}/{direction}")).map_err(transport_error)?,
+    )
+    .event()
+    .max_listeners(1)
+    .max_notifiers(1)
+    .open_or_create()
+    .map_err(transport_error)
 }
 
 enum Wake {
@@ -243,6 +244,13 @@ impl Process {
         }
         Ok(())
     }
+    fn rpc<T>(&self, result: Result<T, impl std::fmt::Debug>) -> Result<T, BackendError> {
+        result.or_else(|error| {
+            self.check()?;
+            Err(transport_error(error))
+        })
+    }
+
     fn wait(&self, listener: &Listener<Service>, remaining: Duration) -> Result<(), BackendError> {
         let (fd, timeout) = match &self.exit_fd {
             Some(fd) => (fd.as_raw_fd(), remaining),
@@ -358,36 +366,28 @@ impl Link {
             .map_err(transport_error)?;
         frame.write_to(loan.payload_mut())?;
         // SAFETY: a successful write_to initializes every byte in the loan.
-        let pending = match unsafe { loan.assume_init() }.send() {
-            Ok(pending) => pending,
-            Err(error) => {
-                self.process.check()?;
-                return Err(transport_error(error));
-            }
-        };
-        if let Err(error) = self.request_ready.notify() {
-            self.process.check()?;
-            return Err(transport_error(error));
-        }
+        let pending = self.process.rpc(unsafe { loan.assume_init() }.send())?;
+        self.process.rpc(self.request_ready.notify())?;
         loop {
-            match pending.receive() {
-                Ok(Some(response)) => return Response::decode(response.payload()),
-                Ok(None) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(if startup {
-                            start_error("startup RPC timed out")
-                        } else {
-                            self.process.inference_timed_out()
-                        });
-                    }
-                    self.process.wait(&self.response_ready, remaining)?;
-                }
-                Err(error) => {
-                    self.process.check()?;
-                    return Err(transport_error(error));
-                }
+            if let Some(response) = self.process.rpc(pending.receive())? {
+                return Response::decode(response.payload());
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(if startup {
+                    start_error("startup RPC timed out")
+                } else {
+                    self.process.inference_timed_out()
+                });
+            }
+            self.process.wait(&self.response_ready, remaining)?;
+        }
+    }
+
+    fn ready(&self, request: Request<'_>) -> Result<(), BackendError> {
+        match self.request(request)? {
+            Response::Ready => Ok(()),
+            _ => Err(transport_error("unexpected IPC response")),
         }
     }
 }
@@ -410,15 +410,12 @@ impl Placement {
         let custom_placement =
             groups.len() > 1 || groups.iter().any(|group| group.devices.is_some());
         let namespace = format!("infinity/python/v2/{}", uuid::Uuid::new_v4());
-        let children = groups
-            .iter()
-            .enumerate()
-            .map(|(index, group)| {
-                let name = format!("{namespace}/{index}");
-                let child = Arc::new(Process::launch(&name, group)?);
-                Ok((name, child, group.devices.clone()))
-            })
-            .collect::<Result<Vec<_>, BackendError>>()?;
+        let mut children = Vec::with_capacity(groups.len());
+        for (index, group) in groups.into_iter().enumerate() {
+            let name = format!("{namespace}/{index}");
+            let child = Arc::new(Process::launch(&name, &group)?);
+            children.push((name, child, group.devices));
+        }
 
         let mut replicas = Vec::new();
         let mut supports_replication = false;
@@ -457,16 +454,14 @@ impl Replica {
         limits: ServingLimits,
     ) -> Result<RemoteBackend, BackendError> {
         let link = Link::connect(&self.name, self.child)?;
-        match link.request(Request::Initialize {
+        link.ready(Request::Initialize {
             path,
             dtype,
             model,
             config: config.config,
             limits,
-        })? {
-            Response::Ready => Ok(RemoteBackend(link)),
-            _ => Err(start_error("unexpected initialization response")),
-        }
+        })?;
+        Ok(RemoteBackend(link))
     }
 }
 
@@ -476,17 +471,11 @@ impl Backend for RemoteBackend {
     }
 
     fn probe(&self, batch: Batch, _: &ModelType) -> Result<(), BackendError> {
-        match self.0.request(Request::Probe((&batch).try_into()?))? {
-            Response::Ready => Ok(()),
-            _ => Err(transport_error("unexpected probe response")),
-        }
+        self.0.ready(Request::Probe((&batch).try_into()?))
     }
 
     fn health(&self) -> Result<(), BackendError> {
-        match self.0.request(Request::Health)? {
-            Response::Ready => Ok(()),
-            _ => Err(transport_error("unexpected health response")),
-        }
+        self.0.ready(Request::Health)
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError> {

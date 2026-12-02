@@ -146,7 +146,8 @@ impl PythonBackend {
         let receiver = Python::attach(|py| {
             let (envelope, receiver) = ResponseEnvelope::channel(py, Some(permit))
                 .map_err(|error| BackendError::Inference(error.to_string()))?;
-            let payload = PaddedInputs::to_python(inputs.clone(), py)
+            let payload = inputs
+                .to_python(py)
                 .map_err(|error| BackendError::Inference(error.to_string()))?;
             self.executor
                 .submit(py, route, envelope, payload)

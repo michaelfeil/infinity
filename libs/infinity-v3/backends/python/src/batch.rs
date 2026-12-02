@@ -30,61 +30,37 @@ struct PaddedInputOwner {
 
 impl PaddedInputs {
     pub(crate) fn to_python<'py>(
-        inputs: Arc<Self>,
+        self: &Arc<Self>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let owner = Bound::new(
             py,
             PaddedInputOwner {
-                _inputs: inputs.clone(),
+                _inputs: self.clone(),
             },
         )?
         .into_any();
         let payload = PyDict::new(py);
-        payload.set_item("batch_size", inputs.batch_size)?;
-        payload.set_item("seq_len", inputs.seq_len)?;
-        payload.set_item("input_ids", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.input_ids[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("attention_mask", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.attention_mask[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("token_type_ids", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.token_type_ids[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("position_ids", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.position_ids[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("lengths", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.lengths[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("pooled_indices", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.pooled_indices[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("raw_indices", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.raw_indices[..]),
-                owner,
-            )
-        })?;
+        payload.set_item("batch_size", self.batch_size)?;
+        payload.set_item("seq_len", self.seq_len)?;
+        for (name, values) in [
+            ("input_ids", &self.input_ids),
+            ("attention_mask", &self.attention_mask),
+            ("token_type_ids", &self.token_type_ids),
+            ("position_ids", &self.position_ids),
+            ("lengths", &self.lengths),
+            ("pooled_indices", &self.pooled_indices),
+            ("raw_indices", &self.raw_indices),
+        ] {
+            // SAFETY: the NumPy base owns the immutable Rust buffers.
+            let view = unsafe {
+                PyArray1::borrow_from_array(
+                    &numpy::ndarray::ArrayView1::from(values.as_slice()),
+                    owner.clone(),
+                )
+            };
+            payload.set_item(name, view)?;
+        }
         Ok(payload)
     }
 
@@ -106,7 +82,7 @@ impl PaddedInputs {
     }
 }
 
-pub(crate) fn validate_text_layout(batch: &Batch) -> Result<(), BackendError> {
+fn validate_text_layout(batch: &Batch) -> Result<(), BackendError> {
     if batch.multimodal.iter().any(Option::is_some) {
         return Err(BackendError::Inference(
             "Python backend does not support multimodal inputs".into(),
@@ -134,22 +110,24 @@ pub(crate) struct PackedInputs<'a> {
     pub raw_indices: &'a [u32],
 }
 
-impl<'a> From<&'a Batch> for PackedInputs<'a> {
-    fn from(batch: &'a Batch) -> Self {
-        Self {
+impl<'a> TryFrom<&'a Batch> for PackedInputs<'a> {
+    type Error = BackendError;
+
+    fn try_from(batch: &'a Batch) -> Result<Self, Self::Error> {
+        validate_text_layout(batch)?;
+        Ok(Self {
             input_ids: &batch.input_ids,
             token_type_ids: &batch.token_type_ids,
             position_ids: &batch.position_ids,
             cumulative_seq_lengths: &batch.cumulative_seq_lengths,
             pooled_indices: &batch.pooled_indices,
             raw_indices: &batch.raw_indices,
-        }
+        })
     }
 }
 
 pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
-    validate_text_layout(batch)?;
-    PackedInputs::from(batch).pad()
+    PackedInputs::try_from(batch)?.pad()
 }
 
 impl PackedInputs<'_> {
@@ -424,7 +402,7 @@ mod tests {
         let inputs = Arc::new(pad_batch(&batch()).unwrap());
         let input_ptr = inputs.input_ids.as_ptr();
         Python::attach(|py| {
-            let payload = PaddedInputs::to_python(inputs.clone(), py).unwrap();
+            let payload = inputs.to_python(py).unwrap();
             let array = payload
                 .get_item("input_ids")
                 .unwrap()
