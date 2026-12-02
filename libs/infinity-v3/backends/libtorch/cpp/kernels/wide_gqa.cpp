@@ -114,6 +114,27 @@ const WideBundle& wide_bundle() {
 }
 }
 
+bool wide_gqa_enabled() {
+  static const bool enabled = [] {
+    const auto* setting = std::getenv(INFINITY_ENV("TORCH_WIDE_GEMM_ATTENTION"));
+    if (!setting)
+      return false;
+    const std::string_view value(setting);
+    TORCH_CHECK(value == "0" || value == "1", "TORCH_WIDE_GEMM_ATTENTION must be 0 or 1");
+    return value == "1";
+  }();
+  return enabled;
+}
+
+WideGqaProvider select_wide_gqa_provider(
+    const at::Tensor& q, const at::Tensor& k, bool enabled, bool has_pages, bool fp8) {
+  if (!enabled || !wide_gqa_available(q, k))
+    return WideGqaProvider::Standard;
+  if (has_pages && !fp8 && wide_bundle().paged)
+    return WideGqaProvider::Paged;
+  return WideGqaProvider::Packed;
+}
+
 bool wide_gqa_available(const at::Tensor& q, const at::Tensor& k) {
   if (!q.is_cuda() || q.scalar_type() != at::kBFloat16 || q.dim() != 3 || k.dim() != 3 ||
       q.size(2) != 512 ||
@@ -284,6 +305,14 @@ at::Tensor wide_gqa(const at::Tensor& q,
 }
 #else
 namespace infinity {
+bool wide_gqa_enabled() {
+  return false;
+}
+
+WideGqaProvider select_wide_gqa_provider(const at::Tensor&, const at::Tensor&, bool, bool, bool) {
+  return WideGqaProvider::Standard;
+}
+
 bool wide_gqa_paged_available(c10::Device, int64_t, int64_t) {
   return false;
 }

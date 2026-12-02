@@ -66,7 +66,7 @@ To include it in the standard CUDA image, pass
 
 Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` to enable the wide route for
 text-only BF16 Gemma 4 OneJev global attention. The route uses the SM100
-bundle for supported shapes and bounded grouped GEMMs otherwise. BF16 is
+bundle for supported shapes and standard packed attention otherwise. BF16 is
 the bundle default. With shared prefixes, eligible BF16 layers use a single
 noncausal launch with shared KV pages and project MoE router logits over
 compact rows in FP32. Bundles without the paged export retain packed attention.

@@ -187,12 +187,6 @@ struct BlockSlidingWindow {
   int64_t max_query = 0, max_kv = 0;
 };
 
-// Contiguous prefix and suffix ranges in the wide layer's input row order.
-struct BlockFullSpan {
-  int64_t prefix_start, prefix_length, suffix_start, suffix_length;
-  bool owns_prefix;
-};
-
 // Immutable structural buffers prepared outside CUDA graph capture. A retained
 // graph owns these boundaries independently of the request that supplied them.
 struct BlockLayout {
@@ -208,7 +202,7 @@ struct BlockLayout {
   at::Tensor unique_prefix_rows, unique_prefix_cumulative, prefix_unfold;
   // Full-attention gathers remapped to compact projection rows on Gemma CUDA.
   at::Tensor compact_prefix_rows, compact_suffix_rows, compact_suffix_kv_rows;
-  std::vector<BlockFullSpan> wide_full_spans;
+  bool wide_gqa = false;
   BlockPages wide_pages;
   at::Tensor wide_query_offsets, wide_key_lengths, wide_readout_segments;
   BlockSlidingWindow sliding;
