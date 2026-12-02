@@ -43,6 +43,13 @@ impl MediaBudget {
     }
 
     pub(crate) fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
+        Ok(self
+            .semaphore
+            .clone()
+            .try_acquire_many_owned(self.units_for(bytes)?)?)
+    }
+
+    fn units_for(&self, bytes: usize) -> Result<u32> {
         let units = u32::try_from(bytes.div_ceil(1024))
             .map_err(|_| invalid("Image allocation is too large"))?;
         if units > self.units {
@@ -50,14 +57,23 @@ impl MediaBudget {
                 "Image allocation exceeds the configured memory budget".into(),
             ));
         }
-        Ok(self.semaphore.clone().try_acquire_many_owned(units)?)
+        Ok(units)
+    }
+
+    fn grow(&self, permit: &mut OwnedSemaphorePermit, bytes: usize) -> Result<()> {
+        let units = self.units_for(bytes)? as usize;
+        if units > permit.num_permits() {
+            let additional = (units - permit.num_permits()) as u32;
+            permit.merge(self.semaphore.clone().try_acquire_many_owned(additional)?);
+        }
+        Ok(())
     }
 }
 
 pub(crate) struct ResolvedImage {
     pub bytes: Vec<u8>,
     // Includes the decoder's possible copy of the compressed input.
-    _reservation: OwnedSemaphorePermit,
+    reservation: OwnedSemaphorePermit,
 }
 
 /// Cloud object-storage endpoints accepted unless the caller supplies an override.
@@ -208,17 +224,11 @@ impl MediaResolver {
             return tokio::task::spawn_blocking(move || {
                 let _slot = slot;
                 let bytes = decode_data_url(&source, limit)?;
-                Ok(ResolvedImage {
-                    bytes,
-                    _reservation: reservation,
-                })
+                Ok(ResolvedImage { bytes, reservation })
             })
             .await
             .map_err(|_| invalid("Image data decoding failed"))?;
         }
-        // Remote responses can omit Content-Length, so bound their full buffer
-        // and the decoder's possible compressed-input copy before fetching.
-        let reservation = self.budget.reserve(self.max_bytes * 2)?;
         let url = self.remote_url(&source)?;
         let host = url.domain().unwrap();
         // Pin the validated DNS results to this client's connection. Never re-resolve after validation.
@@ -263,23 +273,40 @@ impl MediaResolver {
                 "Image exceeds the encoded byte limit".into(),
             ));
         }
-        let mut bytes = allocate_bytes(self.max_bytes)?;
+        let mut image = ResolvedImage {
+            bytes: Vec::new(),
+            reservation: self.budget.reserve(0)?,
+        };
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| invalid("Image download failed or timed out"))?
         {
-            if chunk.len() > self.max_bytes - bytes.len() {
-                return Err(TextEmbeddingsError::Validation(
-                    "Image exceeds the encoded byte limit".into(),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
+            self.append_remote_chunk(&mut image, &chunk)?;
         }
-        Ok(ResolvedImage {
-            bytes,
-            _reservation: reservation,
-        })
+        Ok(image)
+    }
+
+    fn append_remote_chunk(&self, image: &mut ResolvedImage, chunk: &[u8]) -> Result<()> {
+        let length = image
+            .bytes
+            .len()
+            .checked_add(chunk.len())
+            .filter(|length| *length <= self.max_bytes)
+            .ok_or_else(|| {
+                TextEmbeddingsError::Validation("Image exceeds the encoded byte limit".into())
+            })?;
+        // Charge the received bytes and a possible decoder copy before growing
+        // the buffer. Content-Length may be missing or inaccurate.
+        let bytes = length
+            .checked_mul(2)
+            .ok_or_else(|| invalid("Image allocation is too large"))?;
+        self.budget.grow(&mut image.reservation, bytes)?;
+        image.bytes.try_reserve_exact(chunk.len()).map_err(|_| {
+            TextEmbeddingsError::Overloaded(tokio::sync::TryAcquireError::NoPermits)
+        })?;
+        image.bytes.extend_from_slice(chunk);
+        Ok(())
     }
 }
 
@@ -448,6 +475,67 @@ mod tests {
         assert_eq!(budget.semaphore.available_permits(), budget.units as usize);
         assert_eq!(resolver.downloads.available_permits(), 2);
     }
+    #[test]
+    fn remote_images_share_budget_based_on_received_bytes() {
+        let budget = MediaBudget::new(32 * 1024).unwrap();
+        let resolver = MediaResolver::new(
+            vec![],
+            budget.clone(),
+            20 * 1024 * 1024,
+            2,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let images: Vec<_> = (0..16)
+            .map(|_| {
+                let mut image = ResolvedImage {
+                    bytes: Vec::new(),
+                    reservation: budget.reserve(0).unwrap(),
+                };
+                resolver.append_remote_chunk(&mut image, &[1; 511]).unwrap();
+                resolver.append_remote_chunk(&mut image, &[2; 513]).unwrap();
+                assert_eq!(image.bytes.len(), 1024);
+                image
+            })
+            .collect();
+        assert!(matches!(
+            budget.reserve(1),
+            Err(TextEmbeddingsError::Overloaded(_))
+        ));
+        drop(images);
+        assert!(budget.reserve(32 * 1024).is_ok());
+    }
+
+    #[test]
+    fn remote_image_chunks_enforce_download_and_memory_limits() {
+        let budget = MediaBudget::new(4096).unwrap();
+        let resolver =
+            MediaResolver::new(vec![], budget.clone(), 2048, 2, Duration::from_secs(1)).unwrap();
+        let mut image = ResolvedImage {
+            bytes: Vec::new(),
+            reservation: budget.reserve(0).unwrap(),
+        };
+        resolver
+            .append_remote_chunk(&mut image, &[1; 1024])
+            .unwrap();
+        let other = budget.reserve(2048).unwrap();
+        assert!(matches!(
+            resolver.append_remote_chunk(&mut image, &[2]),
+            Err(TextEmbeddingsError::Overloaded(_))
+        ));
+        assert_eq!(image.bytes, vec![1; 1024]);
+        drop(other);
+        resolver
+            .append_remote_chunk(&mut image, &[2; 1024])
+            .unwrap();
+        assert!(matches!(
+            resolver.append_remote_chunk(&mut image, &[3]),
+            Err(TextEmbeddingsError::Validation(_))
+        ));
+        drop(image);
+        assert!(budget.reserve(4096).is_ok());
+    }
+
     #[test]
     fn url_policy_preserves_signatures_and_rejects_bypasses() {
         let resolver = resolver();
