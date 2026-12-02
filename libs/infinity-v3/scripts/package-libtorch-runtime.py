@@ -127,6 +127,31 @@ def package_fa4(root, output, expected):
     return libraries
 
 
+def package_gqa512(root, output):
+    if not root.is_dir():
+        if os.environ.get("INFINITY_GQA512_ROOT"):
+            raise RuntimeError("InfinityGQA512 was requested but its installed bundle is missing")
+        return []
+    manifest = json.loads((root / "manifest.json").read_text())
+    if (manifest.get("name"), manifest.get("native_abi_version"), manifest.get("architecture")) != (
+        "InfinityGQA512", 1, "sm_100a"
+    ):
+        raise RuntimeError("Unsupported InfinityGQA512 bundle ABI or architecture")
+    hashes = manifest["libraries"]
+    if set(hashes) != {"libgqa512_sm100.so", "libcute_dsl_runtime.so", "libtvm_ffi.so"}:
+        raise RuntimeError("Incomplete InfinityGQA512 runtime manifest")
+    libraries = []
+    for name, expected_hash in hashes.items():
+        library = root / name
+        if digest(library) != expected_hash:
+            raise RuntimeError(f"InfinityGQA512 library does not match its manifest: {library}")
+        libraries.append(library)
+    output.mkdir()
+    for path in [root / "manifest.json", *libraries]:
+        shutil.copy2(path, output)
+    return libraries
+
+
 def package(native, site_packages, output):
     bridge = native / "lib/libinfinity_torch.so"
     cuda = (site_packages / "torch/lib/libtorch_cuda.so").is_file()
@@ -146,7 +171,8 @@ def package(native, site_packages, output):
         (output / directory).mkdir(parents=True, exist_ok=True)
     server = Path("target/release/infinity_v3")
     fa4 = package_fa4(native / "lib/infinityfa4", output / "lib/infinityfa4", expected)
-    libraries = runtime_libraries([server, bridge, *fa4], site_packages, cuda=cuda)
+    gqa512 = package_gqa512(native / "lib/gqa512", output / "lib/gqa512")
+    libraries = runtime_libraries([server, bridge, *fa4, *gqa512], site_packages, cuda=cuda)
     shutil.copy2(server, output / "bin/infinity_v3")
     for source in [bridge, *libraries]:
         destination = output / "lib" / source.name

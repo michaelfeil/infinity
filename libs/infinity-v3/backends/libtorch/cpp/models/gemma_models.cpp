@@ -21,6 +21,7 @@
 #include "kernels/moe_kernels.h"
 #include "kernels/fast_kernels.h"
 #include "kernels/torch_flash_fma.h"
+#include "kernels/wide_gqa.h"
 #include <ATen/ops/im2col.h>
 #include <ATen/ops/index_select.h>
 #include <ATen/ops/_flash_attention_forward.h>
@@ -1057,6 +1058,11 @@ class Gemma final : public Model {
     return at::cat({a * cos - b * sin, b * cos + a * sin}, -1).to(x.scalar_type());
   }
 
+  bool supports_paged_global(const Layer& layer) const {
+    return !layer.sliding && layer.dim == 512 && dtype == at::kBFloat16 &&
+           wide_gqa_paged_available(device, heads, layer.kv);
+  }
+
   /// Full-attention block mask: prefix queries attend only their row's prefix; suffix queries
   /// attend the row's prefix and suffix; both are noncausal. CPU evaluates rows directly; CUDA
   /// uses two packed varlen noncausal calls over request-local row gathers.
@@ -1064,10 +1070,21 @@ class Gemma final : public Model {
                                   const at::Tensor& k,
                                   const at::Tensor& v,
                                   const PackedInput& input,
+                                  const Layer& layer,
                                   double scale,
                                   bool compact = false) const {
     TORCH_CHECK(input.block_layout, "Missing Gemma block layout");
     const auto& layout = *input.block_layout;
+    if (compact && layout.wide_pages.gather.defined() && supports_paged_global(layer)) {
+      return wide_gqa_paged(q,
+                            k,
+                            v,
+                            layout.wide_query_offsets,
+                            layout.wide_key_lengths,
+                            layout.wide_pages,
+                            layout.wide_pages.subpage_table,
+                            scale);
+    }
     if (!device.is_cuda()) {
       std::vector<at::Tensor> outputs;
       outputs.reserve(input.batch);
@@ -1107,34 +1124,30 @@ class Gemma final : public Model {
     const auto& suffix_rows = compact ? layout.compact_suffix_rows : layout.suffix_rows;
     const auto& suffix_kv_rows = compact ? layout.compact_suffix_kv_rows : layout.suffix_kv_rows;
     const auto& cumulative = shared ? layout.unique_prefix_cumulative : layout.prefix_cumulative;
-    auto prefix = packed_cuda_attention(q.index_select(0, prefix_rows),
-                                        k.index_select(0, prefix_rows),
-                                        v.index_select(0, prefix_rows),
-                                        cumulative,
-                                        cumulative,
-                                        layout.max_prefix,
-                                        layout.max_prefix,
-                                        scale,
-                                        false,
-                                        -1,
-                                        -1,
-                                        true);
+    auto attend = [&](const at::Tensor& query_rows,
+                      const at::Tensor& key_rows,
+                      const at::Tensor& cu_q,
+                      const at::Tensor& cu_k,
+                      int64_t max_q,
+                      int64_t max_k) {
+      auto queries = q.index_select(0, query_rows);
+      auto keys = k.index_select(0, key_rows);
+      auto values = v.index_select(0, key_rows);
+      return packed_cuda_attention(
+          queries, keys, values, cu_q, cu_k, max_q, max_k, scale, false, -1, -1, true);
+    };
+    auto prefix = attend(
+        prefix_rows, prefix_rows, cumulative, cumulative, layout.max_prefix, layout.max_prefix);
     output.index_copy_(0,
                        compact ? prefix_rows : layout.prefix_rows,
                        shared && !compact ? prefix.index_select(0, layout.prefix_unfold) : prefix);
     if (suffix_rows.numel() > 0) {
-      auto suffix = packed_cuda_attention(q.index_select(0, suffix_rows),
-                                          k.index_select(0, suffix_kv_rows),
-                                          v.index_select(0, suffix_kv_rows),
-                                          layout.suffix_cumulative,
-                                          layout.kv_cumulative,
-                                          layout.max_suffix,
-                                          layout.max_kv,
-                                          scale,
-                                          false,
-                                          -1,
-                                          -1,
-                                          true);
+      auto suffix = attend(suffix_rows,
+                           suffix_kv_rows,
+                           layout.suffix_cumulative,
+                           layout.kv_cumulative,
+                           layout.max_suffix,
+                           layout.max_kv);
       output.index_copy_(0, suffix_rows, suffix);
     }
     return output;
@@ -1160,7 +1173,7 @@ class Gemma final : public Model {
                   "Block-bidirectional Gemma cannot reuse prefix state");
       // Only full-attention layers take the block mask; sliding layers stay causal.
       if (!layer.sliding)
-        return block_full_attention(q, k, v, input, scale);
+        return block_full_attention(q, k, v, input, layer, scale);
     }
     if (input.capture_prefix && !layer.shared)
       prefix_capture_attention(input, cache_layer, k, v);
@@ -1452,6 +1465,48 @@ class Gemma final : public Model {
     }
   }
 
+  void prepare_wide_pages(const PackedInput& input,
+                          const std::vector<int64_t>& scatter,
+                          BlockLayout& layout) const {
+    std::vector<int32_t> prefixes{0}, suffixes{0}, queries{0}, lengths;
+    std::vector<int64_t> prefix_rows, suffix_rows, sources, readout;
+    std::vector<int64_t> source_indices(input.batch, -1);
+    for (int64_t row = 0; row < input.batch; ++row) {
+      const auto start = input.offsets[row], end = input.offsets[row + 1];
+      const int64_t prefix = input.block_prefix_lengths[row], suffix = end - start - prefix;
+      const auto source = input.block_prefix_sources[row];
+      if (source == row) {
+        source_indices[row] = prefixes.size() - 1;
+        prefixes.push_back(prefixes.back() + prefix);
+        prefix_rows.insert(
+            prefix_rows.end(), scatter.begin() + start, scatter.begin() + start + prefix);
+        // Prefix queries see only their prefix, even for an owning row with a suffix.
+        sources.push_back(source_indices[row]);
+        suffixes.push_back(suffixes.back());
+        queries.push_back(queries.back() + prefix);
+        lengths.push_back(prefix);
+      }
+      if (suffix == 0)
+        continue;
+      readout.push_back(sources.size());
+      sources.push_back(source_indices[source]);
+      suffixes.push_back(suffixes.back() + suffix);
+      queries.push_back(queries.back() + suffix);
+      lengths.push_back(prefix + suffix);
+      suffix_rows.insert(
+          suffix_rows.end(), scatter.begin() + start + prefix, scatter.begin() + end);
+    }
+    prefix_rows.insert(prefix_rows.end(), suffix_rows.begin(), suffix_rows.end());
+    auto pages = prepare_block_pages(prefixes, suffixes, sources, input.ids.options(), prefix_rows);
+    if (!pages.gather.defined())
+      return;
+    layout.wide_query_offsets = at::tensor(queries, input.cumulative.options());
+    layout.wide_key_lengths = at::tensor(lengths, input.cumulative.options());
+    if (readout.size() == size_t(input.batch))
+      layout.wide_readout_segments = at::tensor(readout, input.ids.options().dtype(at::kLong));
+    layout.wide_pages = std::move(pages);
+  }
+
   /// Keep each source row intact. A non-source row contributes only its suffix queries and
   /// the visible tail of its source prefix, aligned by bottom-right causal attention.
   void prepare_compact_sliding_window(const PackedInput& input,
@@ -1549,7 +1604,10 @@ class Gemma final : public Model {
       };
       layout.compact_prefix_rows = remap(layout.unique_prefix_rows);
       layout.compact_suffix_rows = remap(layout.suffix_rows);
-      layout.compact_suffix_kv_rows = remap(layout.suffix_kv_rows);
+      if (std::any_of(stack.begin(), stack.end(), [&](const Layer& layer) {
+            return supports_paged_global(layer);
+          }))
+        prepare_wide_pages(input, scatter, layout);
     }
     if (prepare_sliding) {
       compact_starts.push_back(fold.size());
@@ -1590,7 +1648,7 @@ class Gemma final : public Model {
                 "Invalid OneJev block prefix sources");
     auto layout = std::make_shared<BlockLayout>();
     std::vector<int32_t> prefixes{0}, suffixes{0}, kv{0};
-    std::vector<int64_t> prefix_rows, suffix_rows, suffix_kv_rows;
+    std::vector<int64_t> prefix_rows, suffix_rows;
     for (int64_t row = 0; row < input.batch; ++row) {
       const auto start = input.offsets[row], length = input.offsets[row + 1] - start;
       const auto prefix = input.block_prefix_lengths[row];
@@ -1608,8 +1666,6 @@ class Gemma final : public Model {
       if (length > prefix) {
         for (int64_t token = start + prefix; token < start + length; ++token)
           suffix_rows.push_back(token);
-        for (int64_t token = start; token < start + length; ++token)
-          suffix_kv_rows.push_back(token);
         suffixes.push_back(suffixes.back() + length - prefix);
         kv.push_back(kv.back() + length);
         layout->max_suffix = std::max(layout->max_suffix, int64_t(length - prefix));
@@ -1630,7 +1686,6 @@ class Gemma final : public Model {
     layout->kv_cumulative = at::tensor(kv, input.cumulative.options());
     layout->prefix_rows = at::tensor(prefix_rows, input.ids.options().dtype(at::kLong));
     layout->suffix_rows = at::tensor(suffix_rows, input.ids.options().dtype(at::kLong));
-    layout->suffix_kv_rows = at::tensor(suffix_kv_rows, input.ids.options().dtype(at::kLong));
     // Text-only shared prefixes can run full-attention prefix queries once per
     // validated source group. The CPU path keeps its exact per-row fallback.
     bool shared_prefix = false;
@@ -1669,6 +1724,25 @@ class Gemma final : public Model {
       layout->prefix_unfold = at::tensor(unfold, input.ids.options().dtype(at::kLong));
     }
     const bool compacted = compact_block_prefixes(input, *layout);
+    const bool all_full_layers_paged =
+        layout->wide_pages.gather.defined() &&
+        std::all_of(stack.begin(), stack.end(), [&](const Layer& layer) {
+          return layer.sliding || supports_paged_global(layer);
+        });
+    if (!all_full_layers_paged) {
+      std::vector<int64_t> rows;
+      rows.reserve(kv.back());
+      for (int64_t row = 0; row < input.batch; ++row) {
+        const auto start = input.offsets[row], end = input.offsets[row + 1];
+        if (end - start > input.block_prefix_lengths[row])
+          for (auto token = start; token < end; ++token)
+            rows.push_back(token);
+      }
+      layout->suffix_kv_rows = at::tensor(rows, input.ids.options().dtype(at::kLong));
+      if (layout->compact_suffix_rows.defined())
+        layout->compact_suffix_kv_rows =
+            input.scatter_unfold.index_select(0, layout->suffix_kv_rows);
+    }
     input.block_layout = std::move(layout);
     return compacted;
   }
@@ -2579,15 +2653,27 @@ public:
       if (compact_readout) {
         const auto& layout = *input.block_layout;
         const auto rows = input.scatter_unfold.index_select(0, output_rows);
-        const auto cumulative = at::arange(input.batch + 1, layout.suffix_cumulative.options());
-        output = packed_cuda_attention(q.index_select(0, rows),
-                                       k.index_select(0, layout.compact_suffix_kv_rows),
-                                       v.index_select(0, layout.compact_suffix_kv_rows),
-                                       cumulative,
-                                       layout.kv_cumulative,
-                                       1,
-                                       layout.max_kv,
-                                       1.0);
+        const auto offsets = at::arange(input.batch + 1, layout.suffix_cumulative.options());
+        if (layout.wide_readout_segments.defined() && supports_paged_global(layer)) {
+          const auto& segments = layout.wide_readout_segments;
+          output = wide_gqa_paged(q.index_select(0, rows),
+                                  k,
+                                  v,
+                                  offsets,
+                                  layout.wide_key_lengths.index_select(0, segments),
+                                  layout.wide_pages,
+                                  layout.wide_pages.subpage_table.index_select(0, segments),
+                                  1.0);
+        } else {
+          output = packed_cuda_attention(q.index_select(0, rows),
+                                         k.index_select(0, layout.compact_suffix_kv_rows),
+                                         v.index_select(0, layout.compact_suffix_kv_rows),
+                                         offsets,
+                                         layout.kv_cumulative,
+                                         1,
+                                         layout.max_kv,
+                                         1.0);
+        }
         states = states.index_select(0, rows);
         if (ple.defined())
           ple = ple.index_select(0, rows);
@@ -2617,7 +2703,7 @@ public:
                                          0,
                                          true);
       } else if (compact_full) {
-        output = block_full_attention(q, k, v, input, 1.0, true);
+        output = block_full_attention(q, k, v, input, layer, 1.0, true);
       } else {
         output = radix_fold(
             attention(

@@ -1,5 +1,7 @@
 #include "prefix_cache_test.h"
+#include "helpers/attention.h"
 #include "helpers/fp8_linear.h"
+#include "kernels/wide_gqa.h"
 #include "helpers/mxfp8_linear.h"
 #include "helpers/nvfp4_linear.h"
 // Packed sequence isolation and geometry tests for native Gemma implementations.
@@ -2233,6 +2235,70 @@ void gemma4_block_prefix_compaction_test() {
   std::cout << "gemma4: internal text-only block prefix compaction passed\n";
 }
 
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+static void packed_aten_gqa_parity(const c10::Device& device) {
+  if (!device.is_cuda())
+    return;
+  const auto lengths = at::TensorOptions().device(device).dtype(at::kInt);
+  const auto cu_q = at::tensor({0, 1, 36}, lengths);
+  const auto cu_k = at::tensor({0, 83, 192}, lengths);
+  for (const auto dtype : {at::kBFloat16, at::kFloat}) {
+    const auto data = at::TensorOptions().device(device).dtype(dtype);
+    const auto q = at::randn({36, 16, 512}, data);
+    const auto k = at::randn({192, 2, 512}, data);
+    const auto v = at::randn_like(k);
+    const auto expanded_k = at::repeat_interleave(k, 8, 1);
+    const auto expanded_v = at::repeat_interleave(v, 8, 1);
+    const auto expected =
+        packed_aten_attention(q, expanded_k, expanded_v, cu_q, cu_k, 35, 109, 1., false);
+    const auto actual = packed_aten_attention(q, k, v, cu_q, cu_k, 35, 109, 1., false);
+    TORCH_CHECK(at::equal(actual, expected),
+                "Packed ATen GQA disagreed with explicit K/V head expansion");
+  }
+}
+
+static void wide_gqa_bundle_parity(const c10::Device& device) {
+  const auto data = at::TensorOptions().device(device).dtype(at::kBFloat16);
+  const auto lengths = at::TensorOptions().device(device).dtype(at::kInt);
+  for (int64_t group_heads : {2, 4}) {
+    if (!wide_gqa_paged_available(device, group_heads * 8, group_heads))
+      return;
+    auto q = at::randn({77, group_heads * 8, 512}, data) * .15;
+    // One prefix-only query segment and two suffix segments share the full
+    // prefix pages. The partial prefix page and suffix tokens vary by segment.
+    const auto pages = prepare_block_pages({0, 333}, {0, 0, 68, 138}, {0, 0, 0}, lengths);
+    TORCH_CHECK(pages.gather.defined(), "Expected a shared wide page pool");
+    auto keys = at::randn({471, group_heads, 512}, data) * .15;
+    auto values = at::randn_like(keys);
+    auto logical = [](const at::Tensor& tensor) {
+      auto prefix = tensor.narrow(0, 0, 333);
+      return at::cat(
+          {prefix, prefix, tensor.narrow(0, 333, 68), prefix, tensor.narrow(0, 401, 70)});
+    };
+    auto queries = at::tensor({0, 31, 53, 77}, lengths);
+    auto used = at::tensor({333, 401, 403}, lengths);
+    auto packed = at::tensor({0, 333, 734, 1137}, lengths);
+    auto expected = packed_aten_attention(
+        q, logical(keys), logical(values), queries, packed, 31, 403, 1., false);
+    auto actual = wide_gqa_paged(q, keys, values, queries, used, pages, pages.subpage_table, 1.);
+    TORCH_CHECK(at::allclose(actual, expected, .005, .01),
+                "SM100 paged GQA512 disagreed with the packed prefix and suffix masks");
+    at::cuda::getCurrentCUDAStream(device.index()).synchronize();
+    auto stream = at::cuda::getStreamFromPool(false, device.index());
+    c10::cuda::CUDAStreamGuard guard(stream);
+    at::cuda::CUDAGraph graph;
+    graph.capture_begin();
+    auto captured = wide_gqa_paged(q, keys, values, queries, used, pages, pages.subpage_table, 1.);
+    graph.capture_end();
+    values.neg_();
+    graph.replay();
+    TORCH_CHECK(at::allclose(captured, -expected, .005, .01),
+                "SM100 paged GQA512 graph replay used stale value rows");
+  }
+  std::cout << "Gemma SM100 wide GQA bundle parity passed" << std::endl;
+}
+#endif
+
 int main(int argc, char** argv) {
   embedding_layer_key_aliases();
   gemma4_image_ple_test();
@@ -2244,6 +2310,8 @@ int main(int argc, char** argv) {
   gemma_block_attention_test(c10::Device("cpu"), at::kFloat);
 #ifdef INFINITY_TORCH_CUDA_KERNELS
   if (argc > 1) {
+    packed_aten_gqa_parity(c10::Device(argv[1]));
+    wide_gqa_bundle_parity(c10::Device(argv[1]));
     gemma_block_attention_test(c10::Device(argv[1]), at::kBFloat16);
     gemma_low_precision_pointwise(c10::Device(argv[1]));
     gemma4_qkv_norm_rotary_test(c10::Device(argv[1]));

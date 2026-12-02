@@ -33,3 +33,41 @@ for Qwen3.5 decisions across packed lengths. SM8x/SM120 use a 64x64 tile to fit
 their shared-memory limits. SM100 uses its dedicated head256 ABI for self-attention;
 independent K/V boundaries retain the existing provider. Older bundles fall back
 through the existing capability mask.
+
+## Optional SM100 wide global attention
+
+The GQA512 bundle adds noncausal 512-wide attention for the 16/2 and 32/4
+query/KV-head profiles on SM100. The build verifies and compiles the pinned
+SGLang attention files in `gqa512_cute/`, including the Infinity edits in
+`flash_fwd_mla_sm100_wide.py` and `tile_scheduler_wide.py`.
+`gqa512-sources.json` records the upstream revision and source hashes.
+
+Install the build dependencies in a CUDA LibTorch/PyTorch 2.14.1 environment:
+
+```sh
+python -m pip install -r requirements-build.txt
+python -m pip install --no-deps quack-kernels==0.5.3
+```
+
+With those dependencies installed, the export can run offline:
+
+```sh
+python build_gqa512.py /path/to/gqa512 \
+  --runtime-dir /path/to/cutlass-runtime --ffi-root /path/to/tvm_ffi --compile-only
+```
+
+This produces the native library, its runtime dependencies, licenses, and a
+manifest covering the source and libraries. Pass `-DINFINITY_GQA512_ROOT=/path/to/gqa512`
+to the native CMake build to verify and install the bundle alongside LibTorch.
+For an already built server, `INFINITY_GQA512_LIB` can point to the library
+directly. Keep its two runtime libraries in the same directory.
+For the B200 canary image, pass
+`--build-arg INFINITY_BUILD_SM100_GQA512=1` to `Dockerfile-libtorch`.
+
+The canary automatically selects paged BF16 global attention for eligible
+text-only Gemma 4 OneJev requests on SM100 with shared prefixes. Standard
+attention handles requests without compatible pages or a paged bundle.
+Set `INFINITY_TORCH_WIDE_GQA512=0` to roll back to standard attention.
+
+The initial wide GQA exports and FP8 kernel adaptations are from
+[Baseten BEIv3 #43](https://github.com/basetenlabs/BEIv3/pull/43).

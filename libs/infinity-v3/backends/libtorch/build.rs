@@ -4,6 +4,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIBTORCH");
     println!("cargo:rerun-if-env-changed=LIBTORCH_CUDA_ARCHITECTURES");
     println!("cargo:rerun-if-env-changed=INFINITY_FA4_ROOT");
+    println!("cargo:rerun-if-env-changed=INFINITY_GQA512_ROOT");
     println!("cargo:rerun-if-changed=cpp");
     println!("cargo:rerun-if-changed=cpp/vendor/torch_flash_attention");
     println!("cargo:rerun-if-changed=cpp/kernels/torch_flash_fma.cpp");
@@ -33,6 +34,14 @@ fn main() {
     }
     // Clear a previous CMake cache entry when the caller removes the opt-in.
     config.define("INFINITY_FA4_ROOT", fa4_root);
+    let gqa512_root = env::var_os("INFINITY_GQA512_ROOT").unwrap_or_default();
+    if !gqa512_root.is_empty() {
+        println!(
+            "cargo:rerun-if-changed={}",
+            PathBuf::from(&gqa512_root).display()
+        );
+    }
+    config.define("INFINITY_GQA512_ROOT", gqa512_root);
     let dst = config.build();
     println!("cargo:rustc-link-search=native={}/lib", dst.display());
     println!("cargo:rustc-link-lib=dylib=infinity_torch");
