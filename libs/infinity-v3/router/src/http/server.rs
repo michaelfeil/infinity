@@ -2610,7 +2610,7 @@ fn build_router(
                 infinity_v3_config::infinity_env!("HTTP_INPUT_MAX_BYTES")
             )
         })?
-        .unwrap_or(512 * 1024 * 1024);
+        .unwrap_or(1024 * 1024 * 1024);
     let admission = super::memory::MemoryAdmission::new(
         registry.models().iter().try_fold(0usize, |total, model| {
             total
