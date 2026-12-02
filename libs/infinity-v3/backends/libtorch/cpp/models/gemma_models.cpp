@@ -433,11 +433,11 @@ class Gemma final : public Model {
       auto root = at::scalar_tensor(1. / std::sqrt(double(hidden)), residual.options());
       routing = ((norm(residual, "", true) * root) * w(p + "router.scale")).to(at::kFloat);
     }
-    // Preserve original FP32 accumulation with the logical-shape plan while
-    // computing only actual compact router rows. Unsupported plans retain
-    // the original logical-row ATen projection through the helper fallback.
     const auto& router_matrix = weight(router_f32, prefix + p + "router.proj.weight");
-    auto logits = radix_enabled(packed) || packed.prefix
+    // Shared-prefix OneJev activations are already compact. Route each physical
+    // row once and send the compact logits directly to the experts.
+    const bool compact_block = packed.block_layout && radix_enabled(packed);
+    auto logits = !compact_block && (radix_enabled(packed) || packed.prefix)
                       ? linear_radix_projection(routing, p + "router.proj", packed, router_matrix)
                       : at::linear(routing, router_matrix);
     auto count = integer("num_experts", 0), top = integer("top_k_experts", 8);
