@@ -82,6 +82,12 @@ void wide_bundle_anchor() {}
 
 const WideBundle& wide_bundle() {
   static const WideBundle bundle = [] {
+    if (const auto* setting = std::getenv(INFINITY_ENV("TORCH_WIDE_GQA512"))) {
+      const std::string_view value(setting);
+      TORCH_CHECK(value == "0" || value == "1", "TORCH_WIDE_GQA512 must be 0 or 1");
+      if (value == "0")
+        return WideBundle{};
+    }
     std::filesystem::path path;
     if (const auto* explicit_path = std::getenv(INFINITY_ENV("GQA512_LIB"));
         explicit_path && *explicit_path) {

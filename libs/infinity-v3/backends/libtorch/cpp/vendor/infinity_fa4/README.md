@@ -68,8 +68,9 @@ Set `INFINITY_TORCH_WIDE_GEMM_ATTENTION=1` to enable the wide route for
 text-only BF16 Gemma 4 OneJev global attention. The route uses the SM100
 bundle for supported shapes and standard packed attention otherwise. BF16 is
 the bundle default. With shared prefixes, eligible BF16 layers use a single
-noncausal launch with shared KV pages and project MoE router logits over
-compact rows in FP32. Bundles without the paged export retain packed attention.
+noncausal launch with shared KV pages. Bundles without the paged export retain
+packed attention. Set `INFINITY_TORCH_WIDE_GQA512=0` to use standard attention
+while keeping compact FP32 MoE routing under the wide route's opt-in.
 `INFINITY_TORCH_WIDE_GQA512_FP8=1` opts eligible layers
 into E4M3 Q/K/V with per-layer RMSNorm and RoPE bounds. Validate scores on
 the target checkpoint before enabling FP8. With BEIv3, use the `BEI_`

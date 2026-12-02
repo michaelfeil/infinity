@@ -429,10 +429,10 @@ class Gemma final : public Model {
     // computing only actual compact router rows. Unsupported plans retain
     // the original logical-row ATen projection through the helper fallback.
     const auto& router_matrix = weight(router_f32, prefix + p + "router.proj.weight");
-    // The paged BF16 path executes on compact rows throughout. Expanding the
-    // router input repeats the same FP32 projection for every alias of the prefix.
+    // Shared prefixes already have compact activations. Project them once in
+    // FP32 even if the selected attention provider uses packed K/V.
     const bool compact_router =
-        packed.block_layout && packed.block_layout->wide_pages.gather.defined();
+        packed.block_layout && packed.block_layout->wide_gqa && radix_enabled(packed);
     auto logits = !compact_router && (radix_enabled(packed) || packed.prefix)
                       ? linear_radix_projection(routing, p + "router.proj", packed, router_matrix)
                       : at::linear(routing, router_matrix);
