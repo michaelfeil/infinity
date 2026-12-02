@@ -5,7 +5,7 @@ use iceoryx2::prelude::*;
 use iceoryx2::service::port_factory::request_response::PortFactory as RequestResponseFactory;
 use infinity_v3_backend_core::{
     Backend, BackendError, Batch, Embeddings, ModelType, Predictions, ServingLimits,
-    TokenPredictions,
+    ShutdownHandle, TokenPredictions,
 };
 use pyo3::prelude::*;
 use serde::Deserialize;
@@ -16,6 +16,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 const CHILD_ENV: &str = "INFINITY_INTERNAL_PYTHON_CHILD_V2";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
 type Service = ipc_threadsafe::Service;
 type RpcClient = Client<Service, [u8], (), [u8], ()>;
 type RpcServer = Server<Service, [u8], (), [u8], ()>;
@@ -116,6 +118,7 @@ fn events(node: &Node<Service>, name: &str, direction: &str) -> Result<EventServ
 enum Wake {
     Message,
     PeerClosed,
+    Shutdown,
     Retry,
 }
 
@@ -147,7 +150,10 @@ fn wait_for_event(
         }
         return Err(transport_error(error));
     }
-    if fds[1].revents != 0 || fds[2].revents != 0 {
+    if fds[2].revents != 0 {
+        return Ok(Wake::Shutdown);
+    }
+    if fds[1].revents != 0 {
         return Ok(Wake::PeerClosed);
     }
     if fds[0].revents & libc::POLLIN != 0 {
@@ -161,13 +167,46 @@ fn wait_for_event(
 }
 
 #[derive(Debug)]
+struct ProcessStop {
+    stopped: AtomicBool,
+    tx: UnixStream,
+    rx: UnixStream,
+}
+
+impl ProcessStop {
+    fn check(&self) -> Result<(), BackendError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(BackendError::ReplicaLost);
+        }
+        Ok(())
+    }
+
+    fn signal(&self) -> bool {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        // EOF wakes every replica poll sharing this process.
+        let _ = self.tx.shutdown(Shutdown::Write);
+        true
+    }
+}
+
+impl ShutdownHandle for ProcessStop {
+    fn interrupt(&self) {
+        self.signal();
+    }
+}
+
+#[derive(Debug)]
 struct Process {
     child: Mutex<Child>,
     exit_fd: Option<OwnedFd>,
+    stop: Arc<ProcessStop>,
 }
 
 impl Process {
     fn launch(name: &str, group: &ProcessGroup) -> Result<Self, BackendError> {
+        let (tx, rx) = UnixStream::pair().map_err(start_error)?;
         let mut command = Command::new(std::env::current_exe().map_err(start_error)?);
         let child = command
             .envs(&group.env)
@@ -187,10 +226,16 @@ impl Process {
         Ok(Self {
             child: Mutex::new(child),
             exit_fd,
+            stop: Arc::new(ProcessStop {
+                stopped: AtomicBool::new(false),
+                tx,
+                rx,
+            }),
         })
     }
 
     fn check(&self) -> Result<(), BackendError> {
+        self.stop.check()?;
         let mut child = self.child.lock().map_err(|_| BackendError::Unhealthy)?;
         if let Some(status) = child.try_wait().map_err(transport_error)? {
             tracing::warn!(pid = child.id(), %status, "Python backend child exited");
@@ -198,21 +243,36 @@ impl Process {
         }
         Ok(())
     }
-    fn wait(&self, listener: &Listener<Service>, deadline: Instant) -> Result<(), BackendError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(BackendError::Unhealthy);
-        }
+    fn wait(&self, listener: &Listener<Service>, remaining: Duration) -> Result<(), BackendError> {
         let (fd, timeout) = match &self.exit_fd {
             Some(fd) => (fd.as_raw_fd(), remaining),
             // Older Linux kernels may lack pidfd_open. The event still wakes
             // immediately for messages; the timeout is only for child exit detection.
             None => (-1, remaining.min(Duration::from_millis(100))),
         };
-        match wait_for_event(listener, fd, -1, Some(timeout))? {
+        match wait_for_event(listener, fd, self.stop.rx.as_raw_fd(), Some(timeout))? {
             Wake::Message => Ok(()),
             Wake::PeerClosed | Wake::Retry => self.check(),
+            Wake::Shutdown => Err(BackendError::ReplicaLost),
         }
+    }
+
+    fn inference_timed_out(self: &Arc<Self>) -> BackendError {
+        if self.stop.signal() {
+            let process = self.clone();
+            // Reap the stuck child without extending the inference deadline.
+            if let Err(error) = thread::Builder::new().spawn(move || {
+                if let Ok(mut child) = process.child.lock() {
+                    tracing::warn!(pid = child.id(), "Python backend IPC inference timed out");
+                    if let Err(error) = child.kill().and_then(|()| child.wait()) {
+                        tracing::debug!(%error, "Could not reap timed-out Python backend");
+                    }
+                }
+            }) {
+                tracing::warn!(%error, "Could not start timed-out Python backend cleanup");
+            }
+        }
+        BackendError::ReplicaLost
     }
 }
 
@@ -265,10 +325,11 @@ impl Link {
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         while service.dynamic_config().number_of_servers() == 0 {
             process.check()?;
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(start_error("timed out connecting to a child"));
             }
-            process.wait(&response_ready, deadline)?;
+            process.wait(&response_ready, remaining)?;
         }
         Ok(Self {
             client,
@@ -279,6 +340,17 @@ impl Link {
     }
 
     fn request(&self, request: Request<'_>) -> Result<Response, BackendError> {
+        let startup = matches!(
+            request,
+            Request::Discover { .. } | Request::Initialize { .. } | Request::Probe(_)
+        );
+        let timeout = if startup {
+            STARTUP_TIMEOUT
+        } else {
+            INFERENCE_TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
+        self.process.stop.check()?;
         let frame = request.encode()?;
         let mut loan = self
             .client
@@ -297,11 +369,20 @@ impl Link {
             self.process.check()?;
             return Err(transport_error(error));
         }
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
             match pending.receive() {
                 Ok(Some(response)) => return Response::decode(response.payload()),
-                Ok(None) => self.process.wait(&self.response_ready, deadline)?,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(if startup {
+                            start_error("startup RPC timed out")
+                        } else {
+                            self.process.inference_timed_out()
+                        });
+                    }
+                    self.process.wait(&self.response_ready, remaining)?;
+                }
                 Err(error) => {
                     self.process.check()?;
                     return Err(transport_error(error));
@@ -390,6 +471,10 @@ impl Replica {
 }
 
 impl Backend for RemoteBackend {
+    fn shutdown_handle(&self) -> Option<Arc<dyn ShutdownHandle>> {
+        Some(self.0.process.stop.clone())
+    }
+
     fn probe(&self, batch: Batch, _: &ModelType) -> Result<(), BackendError> {
         match self.0.request(Request::Probe((&batch).try_into()?))? {
             Response::Ready => Ok(()),
@@ -492,7 +577,7 @@ impl ServerLink {
                     shutdown.as_raw_fd(),
                     None
                 )?,
-                Wake::PeerClosed
+                Wake::PeerClosed | Wake::Shutdown
             ) {
                 return Ok(());
             }

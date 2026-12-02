@@ -66,11 +66,18 @@ class Executor:
             (self.test_root / f"warm-{os.getpid()}-{self.device_id}").touch()
 
         ids = np.asarray(payload["input_ids"]).reshape(payload["batch_size"], -1)
+        if (self.test_root / "drop-callback").exists() and ids[0, 0] == 2:
+            self.pending_response = response
+            (self.test_root / f"busy-{os.getpid()}").touch()
+            return
         if (self.test_root / "pause-inference").exists():
             (self.test_root / f"busy-{os.getpid()}").touch()
             while (self.test_root / "pause-inference").exists():
                 sleep(.01)
         if route == "embed":
+            if (self.test_root / "oversized-result").exists() and ids[0, 0] == 2:
+                response.set_result(np.zeros((1, 128 * 1024 * 1024 // 4 + 1), dtype=np.float32))
+                return
             rows = [[ids[i, 0], 1.0] for i in payload["pooled_indices"]]
             for i in payload["raw_indices"]:
                 rows.extend([token, 1.0] for token in ids[i, :payload["lengths"][i]])
@@ -255,6 +262,31 @@ class ProcessRouterTests(unittest.TestCase):
                 200, [[2.0, 1.0]],
             )
         for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_oversized_response_keeps_replica_available(self):
+        checkpoint = self.checkpoint
+        with _router(checkpoint, device_ids="0") as (_, port):
+            _ready(port)
+            (checkpoint / "oversized-result").touch()
+            status, error = _embed(port, "world")
+            assert status == 429
+            assert "Python process IPC frame exceeds 128 MiB" in error
+            assert _embed(port, "hello") == (200, [[1.0, 1.0]])
+
+    def test_shutdown_interrupts_stuck_inference(self):
+        checkpoint = self.checkpoint
+        with _router(checkpoint, device_ids="0") as (server, port):
+            _ready(port)
+            (pid, _), = _warmed(checkpoint)
+            (checkpoint / "drop-callback").touch()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(_embed, port, "world")
+                _wait(lambda: (checkpoint / f"busy-{pid}").exists())
+                server.terminate()
+                assert pending.result(timeout=4)[0] == 503
+                assert server.wait(timeout=4) == 0
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 

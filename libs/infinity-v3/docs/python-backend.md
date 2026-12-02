@@ -88,10 +88,18 @@ The router and worker block on iceoryx2 event notifications. Inference
 uses bounded binary frames with contiguous token and float arrays written
 directly into shared-memory loans. The child reads aligned input arrays
 from the loan and widens or pads directly into the executor's owned buffers.
-The router reads results into its owned result buffers. Startup metadata
-and typed errors use MessagePack. If a child exits, the router reaps it and
-removes its replicas from the serving pool. Surviving replicas continue serving.
-Other operating systems use the in-process Python backend.
+The router reserves host result memory before copying response rows out of the
+loan. Startup metadata and typed errors use MessagePack. Request frames are
+limited to 64 MiB and response frames to 128 MiB. The response cap accommodates
+16,384 tokens at width 1,024 in float32 plus framing. Provision shared memory for
+concurrent loans across replicas. An over-limit batch returns HTTP 429 and the
+replica remains available.
+
+Inference RPCs have a one-minute deadline. Startup and warmup RPCs keep their
+one-hour deadline. If a child exits or times out during inference, the router
+reaps it and retires its replicas. Surviving children continue serving.
+Shutdown wakes pending IPC calls. Other operating systems use the in-process
+Python backend.
 
 ## Plugin contract
 

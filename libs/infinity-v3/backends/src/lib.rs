@@ -1,7 +1,7 @@
 mod dtype;
 
 use hf_hub::api::tokio::{ApiError, ApiRepo};
-use infinity_v3_backend_core::{Backend as CoreBackend, Inference};
+use infinity_v3_backend_core::{Backend as CoreBackend, Inference, ShutdownHandle};
 use infinity_v3_config::{DynamicQuantization, DynamicQuantizationScope};
 use std::cmp::{max, min};
 use std::path::PathBuf;
@@ -593,9 +593,14 @@ impl Backend {
         receiver.await.map_err(|_| BackendError::Unhealthy)?
     }
 
+    pub fn interrupt(&self) {
+        self._backend_thread.interrupt();
+    }
+
     #[instrument(skip(self))]
     /// Stop the native model worker and drain deferred completions before returning.
     pub async fn shutdown(&self) {
+        self.interrupt();
         let _guard = self._backend_thread.shutdown.lock().await;
         if self._backend_thread.handle.lock().unwrap().is_none() {
             return;
@@ -957,6 +962,7 @@ fn deliver<T: Send + 'static>(
 
 #[derive(Debug)]
 struct BackendThread {
+    shutdown_handle: Option<Arc<dyn ShutdownHandle>>,
     handle: std::sync::Mutex<Option<JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<()>,
 }
@@ -967,6 +973,7 @@ impl BackendThread {
         mut backend_receiver: mpsc::Receiver<BackendCommand>,
         health_sender: watch::Sender<bool>,
     ) -> Self {
+        let shutdown_handle = backend.shutdown_handle();
         let handle = std::thread::spawn(move || {
             let mut completion = None;
             while let Some(cmd) = backend_receiver.blocking_recv() {
@@ -1025,14 +1032,22 @@ impl BackendThread {
             drop(completion);
         });
         Self {
+            shutdown_handle,
             handle: std::sync::Mutex::new(Some(handle)),
             shutdown: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn interrupt(&self) {
+        if let Some(handle) = &self.shutdown_handle {
+            handle.interrupt();
         }
     }
 }
 
 impl Drop for BackendThread {
     fn drop(&mut self) {
+        self.interrupt();
         if let Some(handle) = self.handle.get_mut().unwrap().take() {
             if handle.join().is_err() {
                 tracing::error!("Native backend worker panicked");

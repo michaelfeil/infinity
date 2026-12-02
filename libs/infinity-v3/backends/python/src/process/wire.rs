@@ -3,14 +3,16 @@ use super::transport_error;
 use crate::batch::{validate_text_layout, PackedInputs, PaddedInputs};
 use bytemuck::{cast_slice, Pod};
 use infinity_v3_backend_core::{
-    result_memory::global_pool, BackendError, Batch, Embedding, Embeddings, ModelType, Predictions,
-    ServingLimits,
+    result_memory::{global_pool, ResultLease},
+    BackendError, Batch, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
 
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+// A 16,384-token result at width 1,024 needs 64 MiB before row headers.
+const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 const CONTROL: u32 = 0;
 const ERROR: u32 = 1;
 const PROBE: u32 = 2;
@@ -112,20 +114,25 @@ enum Part<'a> {
 /// Holds headers and borrows the numeric arrays until they are copied into the IPC loan.
 pub(super) struct Frame<'a> {
     size: usize,
+    limit: usize,
     parts: Vec<Part<'a>>,
 }
 
 impl<'a> Frame<'a> {
-    fn new(tag: u32) -> Self {
+    fn new(tag: u32, limit: usize) -> Self {
         Self {
             size: 4,
+            limit,
             parts: vec![Part::Word(tag.to_ne_bytes())],
         }
     }
 
     fn append(&mut self, size: usize, part: Part<'a>) -> Result<(), BackendError> {
-        if size > MAX_MESSAGE.saturating_sub(self.size) {
-            return Err(transport_error("message exceeds 64 MiB"));
+        if size > self.limit.saturating_sub(self.size) {
+            return Err(BackendError::Overloaded(format!(
+                "Python process IPC frame exceeds {} MiB",
+                self.limit / (1024 * 1024)
+            )));
         }
         self.size += size;
         self.parts.push(part);
@@ -190,9 +197,9 @@ impl<'a> Frame<'a> {
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Result<Self, BackendError> {
-        if bytes.len() > MAX_MESSAGE {
-            return Err(transport_error("message exceeds 64 MiB"));
+    fn new(bytes: &'a [u8], limit: usize) -> Result<Self, BackendError> {
+        if bytes.len() > limit {
+            return Err(transport_error("IPC frame exceeds its size limit"));
         }
         Ok(Self(bytes))
     }
@@ -226,18 +233,34 @@ impl<'a> Reader<'a> {
         bytemuck::try_cast_slice(bytes).map_err(transport_error)
     }
 
-    fn array<T: Pod>(&mut self) -> Result<Vec<T>, BackendError> {
+    fn result_entry(&mut self, tag: u32) -> Result<(usize, Option<usize>), BackendError> {
+        let id = self.word()? as usize;
+        let rows = if tag == PREDICT {
+            None
+        } else {
+            match self.word()? {
+                POOLED => None,
+                ALL_TOKENS => Some(self.count()?),
+                _ => return Err(transport_error("invalid IPC embedding type")),
+            }
+        };
+        Ok((id, rows))
+    }
+
+    fn float_bytes(&mut self) -> Result<&'a [u8], BackendError> {
         let count = self.count()?;
-        let size = count
-            .checked_mul(size_of::<T>())
-            .ok_or_else(|| transport_error("invalid IPC array length"))?;
-        let bytes = self.take(size)?;
-        let mut values = Vec::<T>::new();
+        self.take(count * size_of::<f32>())
+    }
+
+    fn float_row(&mut self) -> Result<Vec<f32>, BackendError> {
+        let bytes = self.float_bytes()?;
+        let count = bytes.len() / size_of::<f32>();
+        let mut values = Vec::<f32>::new();
         values.try_reserve_exact(count).map_err(transport_error)?;
-        // SAFETY: the vector has space for count values, the frame contains
-        // exactly count times size_of::<T>() bytes, and Pod permits all bit patterns.
+        // SAFETY: every f32 bit pattern is valid. The byte copy supports
+        // unaligned IPC responses and initializes every allocated element.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), values.as_mut_ptr().cast(), size);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), values.as_mut_ptr().cast(), bytes.len());
             values.set_len(count);
         }
         Ok(values)
@@ -264,18 +287,18 @@ impl<'a> Request<'a> {
             Self::Embed(batch) => (EMBED, batch),
             Self::Predict(batch) => (PREDICT, batch),
             _ => {
-                let mut frame = Frame::new(CONTROL);
+                let mut frame = Frame::new(CONTROL, MAX_REQUEST_BYTES);
                 frame.control(self)?;
                 return Ok(frame);
             }
         };
-        let mut frame = Frame::new(tag);
+        let mut frame = Frame::new(tag, MAX_REQUEST_BYTES);
         batch.write(&mut frame)?;
         Ok(frame)
     }
 
     pub(super) fn decode(bytes: &'a [u8]) -> Result<Self, BackendError> {
-        let mut reader = Reader::new(bytes)?;
+        let mut reader = Reader::new(bytes, MAX_REQUEST_BYTES)?;
         let request = match reader.word()? {
             CONTROL => return reader.control(),
             PROBE => Self::Probe(WireBatch::read(&mut reader)?),
@@ -294,11 +317,11 @@ pub(super) fn encode_result(
     let mut frame;
     match result {
         Err(error) => {
-            frame = Frame::new(ERROR);
+            frame = Frame::new(ERROR, MAX_RESPONSE_BYTES);
             frame.control(error)?;
         }
         Ok(Response::Embeddings(values)) => {
-            frame = Frame::new(EMBED);
+            frame = Frame::new(EMBED, MAX_RESPONSE_BYTES);
             frame.count(values.len())?;
             for (&id, value) in values.iter() {
                 frame.count(id)?;
@@ -329,7 +352,7 @@ pub(super) fn encode_result(
             }
         }
         Ok(Response::Predictions(values)) => {
-            frame = Frame::new(PREDICT);
+            frame = Frame::new(PREDICT, MAX_RESPONSE_BYTES);
             frame.count(values.len())?;
             for (&id, row) in values.iter() {
                 frame.count(id)?;
@@ -337,7 +360,7 @@ pub(super) fn encode_result(
             }
         }
         Ok(control) => {
-            frame = Frame::new(CONTROL);
+            frame = Frame::new(CONTROL, MAX_RESPONSE_BYTES);
             frame.control(control)?;
         }
     }
@@ -346,53 +369,61 @@ pub(super) fn encode_result(
 
 impl Response {
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, BackendError> {
-        let mut wire = Reader::new(bytes)?;
-        let result = match wire.word()? {
+        Self::decode_with_reservation(bytes, |size| global_pool()?.reserve(size))
+    }
+
+    fn decode_with_reservation(
+        bytes: &[u8],
+        reserve: impl FnOnce(usize) -> Result<ResultLease, BackendError>,
+    ) -> Result<Self, BackendError> {
+        let mut wire = Reader::new(bytes, MAX_RESPONSE_BYTES)?;
+        let tag = wire.word()?;
+        match tag {
             CONTROL => return wire.control(),
             ERROR => return Err(wire.control()?),
-            EMBED => {
-                let mut result = Embeddings::default();
-                let mut floats = 0;
-                for _ in 0..wire.count()? {
-                    let id = wire.word()? as usize;
-                    let value = match wire.word()? {
-                        POOLED => {
-                            let row = wire.array::<f32>()?;
-                            floats += row.len();
-                            Embedding::Pooled(row)
-                        }
-                        ALL_TOKENS => {
-                            let mut rows = Vec::new();
-                            for _ in 0..wire.count()? {
-                                let row = wire.array::<f32>()?;
-                                floats += row.len();
-                                rows.push(row);
-                            }
-                            Embedding::All(rows)
-                        }
-                        _ => return Err(transport_error("invalid IPC embedding type")),
-                    };
-                    result.insert(id, value);
-                }
-                result.memory = Some(global_pool()?.reserve(floats * size_of::<f32>())?);
-                Self::Embeddings(result)
-            }
-            PREDICT => {
-                let mut result = Predictions::default();
-                let mut floats = 0;
-                for _ in 0..wire.count()? {
-                    let id = wire.word()? as usize;
-                    let row = wire.array::<f32>()?;
-                    floats += row.len();
-                    result.insert(id, row);
-                }
-                result.memory = Some(global_pool()?.reserve(floats * size_of::<f32>())?);
-                Self::Predictions(result)
-            }
+            EMBED | PREDICT => {}
             _ => return Err(transport_error("unknown IPC response")),
-        };
-        wire.finish()?;
-        Ok(result)
+        }
+        let count = wire.count()?;
+        // Validate the borrowed frame and account for its numeric data before
+        // allocating any result rows. This pass only reads row headers.
+        let mut scan = Reader(wire.0);
+        let mut size = 0;
+        for _ in 0..count {
+            let (_, rows) = scan.result_entry(tag)?;
+            for _ in 0..rows.unwrap_or(1) {
+                size += scan.float_bytes()?.len();
+            }
+        }
+        scan.finish()?;
+        let memory = Some(reserve(size)?);
+
+        if tag == EMBED {
+            let mut result = Embeddings::default();
+            for _ in 0..count {
+                let (id, rows) = wire.result_entry(tag)?;
+                let value = if let Some(rows) = rows {
+                    Embedding::All(
+                        (0..rows)
+                            .map(|_| wire.float_row())
+                            .collect::<Result<_, _>>()?,
+                    )
+                } else {
+                    Embedding::Pooled(wire.float_row()?)
+                };
+                result.insert(id, value);
+            }
+            result.memory = memory;
+            Ok(Self::Embeddings(result))
+        } else {
+            let mut result = Predictions::default();
+            for _ in 0..count {
+                let (id, _) = wire.result_entry(tag)?;
+                result.insert(id, wire.float_row()?);
+            }
+            result.memory = memory;
+            Ok(Self::Predictions(result))
+        }
     }
 }
 
@@ -424,6 +455,53 @@ mod tests {
         let storage = bytemuck::cast_slice_mut::<u32, u8>(&mut aligned);
         storage[1..1 + frame.len()].copy_from_slice(frame);
         assert!(Request::decode(&storage[1..1 + frame.len()]).is_err());
+    }
+
+    #[test]
+    fn admits_numeric_results_before_copying_rows() {
+        use infinity_v3_backend_core::result_memory::ResultPool;
+
+        let words = [
+            EMBED,
+            2,
+            0,
+            POOLED,
+            1,
+            7.0_f32.to_bits(),
+            1,
+            ALL_TOKENS,
+            2,
+            2,
+            8.0_f32.to_bits(),
+            9.0_f32.to_bits(),
+            1,
+            10.0_f32.to_bits(),
+        ];
+        let bytes = cast_slice(&words);
+        let pool = ResultPool::new(16).unwrap();
+        let existing = pool.reserve(1).unwrap();
+        assert!(matches!(
+            Response::decode_with_reservation(bytes, |size| pool.reserve(size)),
+            Err(BackendError::Overloaded(_))
+        ));
+        drop(existing);
+        assert!(
+            Response::decode_with_reservation(&bytes[..bytes.len() - 4], |_| {
+                panic!("malformed frames must fail before reserving memory")
+            })
+            .is_err()
+        );
+        let response = Response::decode_with_reservation(bytes, |size| pool.reserve(size)).unwrap();
+        let Response::Embeddings(embeddings) = response else {
+            panic!("expected embeddings");
+        };
+        assert_eq!(pool.used(), 16);
+        assert!(matches!(&embeddings[&0], Embedding::Pooled(row) if row == &[7.0]));
+        assert!(
+            matches!(&embeddings[&1], Embedding::All(rows) if rows == &[vec![8.0, 9.0], vec![10.0]])
+        );
+        drop(embeddings);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]

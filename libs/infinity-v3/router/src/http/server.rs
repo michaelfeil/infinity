@@ -2484,7 +2484,7 @@ pub async fn run(
     metrics::set_global_recorder(recorder).context("Failed to set global recorder")?;
 
     let app = build_router(
-        registry,
+        registry.clone(),
         prom_handle,
         payload_limit,
         api_key,
@@ -2500,7 +2500,10 @@ pub async fn run(
     tracing::info!("Ready");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown::shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown::shutdown_signal().await;
+            registry.interrupt_backends();
+        })
         .await?;
 
     Ok(())

@@ -123,7 +123,14 @@ impl BackendPool {
         }
     }
 
+    pub fn interrupt(&self) {
+        for backend in &self.inner.backends {
+            backend.interrupt();
+        }
+    }
+
     pub fn close(&self) {
+        self.interrupt();
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
         self.inner.signal(&state);

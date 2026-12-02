@@ -251,6 +251,11 @@ impl<T: Send + 'static> Inference<T> {
     }
 }
 
+/// Wakes a backend worker that is blocked waiting on a remote process.
+pub trait ShutdownHandle: std::fmt::Debug + Send + Sync {
+    fn interrupt(&self);
+}
+
 pub trait Backend {
     /// Execute internal startup/health input without populating user caches.
     fn probe(&self, batch: Batch, model_type: &ModelType) -> Result<(), BackendError> {
@@ -274,6 +279,9 @@ pub trait Backend {
         ))
     }
     fn health(&self) -> Result<(), BackendError>;
+    fn shutdown_handle(&self) -> Option<std::sync::Arc<dyn ShutdownHandle>> {
+        None
+    }
     /// Stop runtime-owned workers before the model is dropped.
     fn shutdown(&self) {}
     fn max_batch_size(&self) -> Option<usize> {

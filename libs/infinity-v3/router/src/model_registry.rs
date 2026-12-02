@@ -149,7 +149,14 @@ impl ModelRegistry {
             .into_iter()
             .all(|healthy| healthy)
     }
+    pub(crate) fn interrupt_backends(&self) {
+        for model in self.models.iter() {
+            model.infer.interrupt_backend();
+        }
+    }
+
     pub async fn shutdown(&self) {
+        self.interrupt_backends();
         for model in self.models.iter() {
             model.shutdown().await;
         }

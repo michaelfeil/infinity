@@ -859,6 +859,10 @@ impl Infer {
         )
     }
 
+    pub fn interrupt_backend(&self) {
+        self.backend.interrupt();
+    }
+
     /// Stop admission and await all batching, backend and tokenizer workers.
     pub async fn shutdown(&self) {
         let _guard = self._lifetime.shutdown.lock().await;
