@@ -1,6 +1,7 @@
 """CPU-only integration for the Linux Python-backend router binary."""
 
 import contextlib
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from time import monotonic, sleep
@@ -37,16 +39,25 @@ class Executor:
         self.device_id = device_id
         self.test_root = Path(test_root)
         self.warmed = False
+        self.thread_id = threading.get_ident()
+        self.context = ContextVar("device")
+        self.context.set(device_id)
+
+    def _check_context(self):
+        assert threading.get_ident() == self.thread_id
+        assert self.context.get() == self.device_id
 
     def healthy(self):
+        self._check_context()
         return True
 
     def close(self):
-        pass
+        self._check_context()
 
     def submit(self, route, response, payload):
         import numpy as np
 
+        self._check_context()
         if not self.warmed:
             if self.device_id == 1:
                 while (self.test_root / "pause-warmup").exists():
@@ -68,7 +79,7 @@ class Executor:
             logits = np.zeros((len(ids), 2), dtype=np.float32)
             for i, row in enumerate(ids):
                 logits[i, int(row[0] == 2)] = 1.0
-            response.set_result(logits)
+            threading.Thread(target=response.set_result, args=(logits,)).start()
 
 def create_executor(device_id, config_json, **kwargs):
     return Executor(device_id, json.loads(config_json)["test_root"])

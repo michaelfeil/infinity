@@ -86,8 +86,11 @@ fn service_name(name: &str) -> Result<ServiceName, BackendError> {
 }
 
 fn endpoint(node: &Node<Service>, name: &str) -> Result<RpcService, BackendError> {
+    let alignment = Alignment::new(align_of::<u32>())
+        .ok_or_else(|| transport_error("invalid packed input alignment"))?;
     node.service_builder(&service_name(name)?)
         .request_response::<[u8], [u8]>()
+        .request_payload_alignment(alignment)
         .max_servers(1)
         .max_clients(1)
         .max_active_requests_per_client(1)
@@ -275,7 +278,7 @@ impl Link {
         })
     }
 
-    fn request(&self, request: Request) -> Result<Response, BackendError> {
+    fn request(&self, request: Request<'_>) -> Result<Response, BackendError> {
         let frame = request.encode()?;
         let mut loan = self
             .client
@@ -388,7 +391,7 @@ impl Replica {
 
 impl Backend for RemoteBackend {
     fn probe(&self, batch: Batch, _: &ModelType) -> Result<(), BackendError> {
-        match self.0.request(Request::Probe(batch.try_into()?))? {
+        match self.0.request(Request::Probe((&batch).try_into()?))? {
             Response::Ready => Ok(()),
             _ => Err(transport_error("unexpected probe response")),
         }
@@ -402,14 +405,14 @@ impl Backend for RemoteBackend {
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError> {
-        match self.0.request(Request::Embed(batch.try_into()?))? {
+        match self.0.request(Request::Embed((&batch).try_into()?))? {
             Response::Embeddings(values) => Ok(values),
             _ => Err(transport_error("unexpected embedding response")),
         }
     }
 
     fn predict(&self, batch: Batch) -> Result<Predictions, BackendError> {
-        match self.0.request(Request::Predict(batch.try_into()?))? {
+        match self.0.request(Request::Predict((&batch).try_into()?))? {
             Response::Predictions(values) => Ok(values),
             _ => Err(transport_error("unexpected prediction response")),
         }
@@ -458,7 +461,7 @@ impl ServerLink {
     fn serve(
         &self,
         shutdown: &UnixStream,
-        mut handle: impl FnMut(Request) -> Result<Response, BackendError>,
+        mut handle: impl FnMut(Request<'_>) -> Result<Response, BackendError>,
     ) -> Result<(), BackendError> {
         let stdin = io::stdin();
         loop {
@@ -516,15 +519,16 @@ fn serve_replica(
             if backend.is_some() {
                 return Err(start_error("replica is already initialized"));
             }
-            let instance = PythonBackend::new(
+            let instance = PythonBackend::new_with_dispatch(
                 &path,
                 &dtype,
-                model.clone(),
+                model,
                 device,
                 PythonBackendConfig { config },
                 limits,
+                true,
             )?;
-            backend = Some((instance, model));
+            backend = Some(instance);
             tracing::info!(
                 pid = std::process::id(),
                 device,
@@ -533,12 +537,26 @@ fn serve_replica(
             );
             return Ok(Response::Ready);
         }
-        let (backend, model) = backend.as_ref().ok_or(BackendError::Unhealthy)?;
+        let backend = backend.as_ref().ok_or(BackendError::Unhealthy)?;
         match request {
             Request::Health => backend.health().map(|()| Response::Ready),
-            Request::Probe(batch) => backend.probe(batch.into(), model).map(|()| Response::Ready),
-            Request::Embed(batch) => backend.embed(batch.into()).map(Response::Embeddings),
-            Request::Predict(batch) => backend.predict(batch.into()).map(Response::Predictions),
+            Request::Probe(batch) => {
+                let inputs = batch.pad()?;
+                if backend.classifier {
+                    backend.submit_padded_predict(inputs)?.complete()?;
+                } else {
+                    backend.submit_padded_embed(inputs)?.complete()?;
+                }
+                Ok(Response::Ready)
+            }
+            Request::Embed(batch) => backend
+                .submit_padded_embed(batch.pad()?)?
+                .complete()
+                .map(Response::Embeddings),
+            Request::Predict(batch) => backend
+                .submit_padded_predict(batch.pad()?)?
+                .complete()
+                .map(Response::Predictions),
             _ => Err(transport_error("invalid replica request")),
         }
     })
@@ -571,8 +589,12 @@ fn run_child(name: &str) -> Result<(), BackendError> {
                 thread::Builder::new()
                     .name(format!("python-replica-{device}"))
                     .spawn_scoped(scope, move || {
-                        if let Err(error) = serve_replica(&endpoint_name, stop_rx, device, endpoint)
-                        {
+                        // Keep the factory, requests, and close on the same Python
+                        // thread state. Release the GIL during IPC and async waits.
+                        let result = pyo3::Python::attach(|py| {
+                            py.detach(|| serve_replica(&endpoint_name, stop_rx, device, endpoint))
+                        });
+                        if let Err(error) = result {
                             tracing::error!(%error, "Python replica IPC loop failed");
                             let _ = stop_tx.shutdown(Shutdown::Write);
                         }

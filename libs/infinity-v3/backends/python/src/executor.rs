@@ -7,6 +7,7 @@ use pyo3::types::{PyDict, PyModule};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::thread::{self, ThreadId};
 
 pub(crate) struct ExecutorConfig {
     pub selector: Option<String>,
@@ -50,10 +51,11 @@ impl StartupEnvelope {
 pub(crate) struct Executor {
     inner: Py<PyAny>,
     closed: AtomicBool,
+    inline_owner: Option<ThreadId>,
 }
 
 impl Executor {
-    pub(crate) fn new(config: ExecutorConfig) -> Result<Self, BackendError> {
+    pub(crate) fn new(config: ExecutorConfig, inline: bool) -> Result<Self, BackendError> {
         Python::initialize();
         let (inner, receiver) = Python::attach(|py| {
             add_python_paths(py);
@@ -94,6 +96,13 @@ impl Executor {
             kwargs
                 .set_item("serving_limits", limits)
                 .map_err(start_error)?;
+            if inline {
+                let inner = factory
+                    .call((), Some(&kwargs))
+                    .map_err(start_error)?
+                    .unbind();
+                return Ok((inner, None));
+            }
             let (sender, receiver) = mpsc::channel();
             let ready = Py::new(
                 py,
@@ -111,20 +120,37 @@ impl Executor {
                     ))
                 })?
                 .unbind();
-            Ok::<_, BackendError>((inner, receiver))
+            Ok::<_, BackendError>((inner, Some(receiver)))
         })?;
         // Own the wrapper before waiting so failed factories also shut down
         // their pool. Explicitly release the GIL even if our caller is attached.
         let executor = Self {
             inner,
             closed: AtomicBool::new(false),
+            inline_owner: inline.then(|| thread::current().id()),
         };
-        Python::attach(|py| py.detach(move || receiver.recv()))
-            .map_err(|_| BackendError::Start("Python factory dropped its startup response".into()))?
-            .map_err(|error| {
-                BackendError::Start(format!("Could not start Python backend executor: {error}"))
-            })?;
+        if let Some(receiver) = receiver {
+            Python::attach(|py| py.detach(move || receiver.recv()))
+                .map_err(|_| {
+                    BackendError::Start("Python factory dropped its startup response".into())
+                })?
+                .map_err(|error| {
+                    BackendError::Start(format!("Could not start Python backend executor: {error}"))
+                })?;
+        }
         Ok(executor)
+    }
+
+    fn check_thread(&self) -> Result<(), BackendError> {
+        if self
+            .inline_owner
+            .is_some_and(|owner| owner != thread::current().id())
+        {
+            return Err(BackendError::Inference(
+                "Python replica called outside its owning thread".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn submit(
@@ -137,17 +163,27 @@ impl Executor {
         if self.closed.load(Ordering::Acquire) {
             return Err(BackendError::Unhealthy);
         }
-        self.inner
+        self.check_thread()?;
+        let result = self
+            .inner
             .bind(py)
-            .call_method1("submit", (route, envelope, payload))
-            .map(|_| ())
-            .map_err(submit_error)
+            .call_method1("submit", (route, envelope.bind(py), payload));
+        if self.inline_owner.is_some() {
+            if let Err(error) = result {
+                // A plugin may throw after completing. Preserve its first response.
+                let _ = envelope.borrow_mut(py).fail(error);
+            }
+            Ok(())
+        } else {
+            result.map(|_| ()).map_err(submit_error)
+        }
     }
 
     pub(crate) fn health(&self) -> Result<(), BackendError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(BackendError::Unhealthy);
         }
+        self.check_thread()?;
         Python::attach(|py| {
             let healthy = self
                 .inner
@@ -167,6 +203,10 @@ impl Executor {
 
     pub(crate) fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(error) = self.check_thread() {
+            tracing::error!(%error, "Python backend cleanup failed");
             return;
         }
         let _ = Python::try_attach(|py| {
@@ -340,9 +380,11 @@ def create_executor(**kwargs):
             .map(|device| {
                 let done = done.clone();
                 std::thread::spawn(move || {
-                    let result =
-                        Executor::new(config("_infinity_factory_threads:create_executor", device))
-                            .and_then(|executor| executor.health());
+                    let result = Executor::new(
+                        config("_infinity_factory_threads:create_executor", device),
+                        false,
+                    )
+                    .and_then(|executor| executor.health());
                     let _ = done.send(result.map_err(|error| error.to_string()));
                 })
             })
@@ -381,7 +423,7 @@ def create_executor(**kwargs):
 "#,
         );
         let error = Python::attach(|_| {
-            Executor::new(config("_infinity_factory_error:create_executor", 0))
+            Executor::new(config("_infinity_factory_error:create_executor", 0), false)
                 .err()
                 .expect("factory must fail")
         });

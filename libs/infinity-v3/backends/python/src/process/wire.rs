@@ -1,5 +1,6 @@
 //! Local protocol for two fresh copies of the same Rust executable.
 use super::transport_error;
+use crate::batch::{validate_text_layout, PackedInputs, PaddedInputs};
 use bytemuck::{cast_slice, Pod};
 use infinity_v3_backend_core::{
     result_memory::global_pool, BackendError, Batch, Embedding, Embeddings, ModelType, Predictions,
@@ -19,7 +20,7 @@ const POOLED: u32 = 0;
 const ALL_TOKENS: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum Request {
+pub(super) enum Request<'a> {
     Discover {
         config: Option<String>,
         devices: Option<Vec<usize>>,
@@ -33,87 +34,62 @@ pub(super) enum Request {
     },
     Health,
     #[serde(skip)]
-    Probe(WireBatch),
+    Probe(WireBatch<'a>),
     #[serde(skip)]
-    Embed(WireBatch),
+    Embed(WireBatch<'a>),
     #[serde(skip)]
-    Predict(WireBatch),
+    Predict(WireBatch<'a>),
 }
 
-pub(super) struct WireBatch {
-    input_ids: Vec<u32>,
-    token_type_ids: Vec<u32>,
-    position_ids: Vec<u32>,
-    cumulative_seq_lengths: Vec<u32>,
+pub(super) struct WireBatch<'a> {
+    inputs: PackedInputs<'a>,
     max_length: u32,
-    pooled_indices: Vec<u32>,
-    raw_indices: Vec<u32>,
 }
 
-impl WireBatch {
-    fn write<'a>(&'a self, frame: &mut Frame<'a>) -> Result<(), BackendError> {
+impl<'a> WireBatch<'a> {
+    fn write(&self, frame: &mut Frame<'a>) -> Result<(), BackendError> {
         frame.word(self.max_length)?;
         for array in [
-            &self.input_ids,
-            &self.token_type_ids,
-            &self.position_ids,
-            &self.cumulative_seq_lengths,
-            &self.pooled_indices,
-            &self.raw_indices,
+            self.inputs.input_ids,
+            self.inputs.token_type_ids,
+            self.inputs.position_ids,
+            self.inputs.cumulative_seq_lengths,
+            self.inputs.pooled_indices,
+            self.inputs.raw_indices,
         ] {
             frame.array(array)?;
         }
         Ok(())
     }
 
-    fn read(wire: &mut Reader<'_>) -> Result<Self, BackendError> {
+    fn read(wire: &mut Reader<'a>) -> Result<Self, BackendError> {
         Ok(Self {
             max_length: wire.word()?,
-            input_ids: wire.array()?,
-            token_type_ids: wire.array()?,
-            position_ids: wire.array()?,
-            cumulative_seq_lengths: wire.array()?,
-            pooled_indices: wire.array()?,
-            raw_indices: wire.array()?,
+            inputs: PackedInputs {
+                input_ids: wire.slice()?,
+                token_type_ids: wire.slice()?,
+                position_ids: wire.slice()?,
+                cumulative_seq_lengths: wire.slice()?,
+                pooled_indices: wire.slice()?,
+                raw_indices: wire.slice()?,
+            },
         })
+    }
+
+    pub(super) fn pad(self) -> Result<PaddedInputs, BackendError> {
+        self.inputs.pad()
     }
 }
 
-impl TryFrom<Batch> for WireBatch {
+impl<'a> TryFrom<&'a Batch> for WireBatch<'a> {
     type Error = BackendError;
 
-    fn try_from(batch: Batch) -> Result<Self, Self::Error> {
-        crate::batch::validate_text_layout(&batch)?;
+    fn try_from(batch: &'a Batch) -> Result<Self, Self::Error> {
+        validate_text_layout(batch)?;
         Ok(Self {
-            input_ids: batch.input_ids,
-            token_type_ids: batch.token_type_ids,
-            position_ids: batch.position_ids,
-            cumulative_seq_lengths: batch.cumulative_seq_lengths,
+            inputs: batch.into(),
             max_length: batch.max_length,
-            pooled_indices: batch.pooled_indices,
-            raw_indices: batch.raw_indices,
         })
-    }
-}
-
-impl From<WireBatch> for Batch {
-    fn from(batch: WireBatch) -> Self {
-        Self {
-            multimodal: vec![],
-            input_ids: batch.input_ids,
-            token_type_ids: batch.token_type_ids,
-            position_ids: batch.position_ids,
-            cumulative_seq_lengths: batch.cumulative_seq_lengths,
-            max_length: batch.max_length,
-            pooled_indices: batch.pooled_indices,
-            raw_indices: batch.raw_indices,
-            compact_input_ids: None,
-            compact_position_ids: None,
-            scatter_unfold: None,
-            fold_gather: None,
-            tokens: vec![],
-            offsets: vec![],
-        }
     }
 }
 
@@ -244,6 +220,12 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
+    fn slice(&mut self) -> Result<&'a [u32], BackendError> {
+        let count = self.count()?;
+        let bytes = self.take(count * size_of::<u32>())?;
+        bytemuck::try_cast_slice(bytes).map_err(transport_error)
+    }
+
     fn array<T: Pod>(&mut self) -> Result<Vec<T>, BackendError> {
         let count = self.count()?;
         let size = count
@@ -275,7 +257,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl Request {
+impl<'a> Request<'a> {
     pub(super) fn encode(&self) -> Result<Frame<'_>, BackendError> {
         let (tag, batch) = match self {
             Self::Probe(batch) => (PROBE, batch),
@@ -292,7 +274,7 @@ impl Request {
         Ok(frame)
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, BackendError> {
+    pub(super) fn decode(bytes: &'a [u8]) -> Result<Self, BackendError> {
         let mut reader = Reader::new(bytes)?;
         let request = match reader.word()? {
             CONTROL => return reader.control(),
@@ -417,6 +399,32 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrows_packed_input_columns_and_rejects_unaligned_frames() {
+        let words = [
+            EMBED, 2, 2, 17, 23, // token IDs
+            2, 0, 1, // types
+            2, 4, 5, // positions
+            2, 0, 2, // offsets
+            1, 0, // pooled indices
+            0, // raw indices
+        ];
+        let frame = cast_slice(&words);
+        let Request::Embed(batch) = Request::decode(frame).unwrap() else {
+            panic!("expected an embedding batch");
+        };
+        assert_eq!(batch.inputs.input_ids.as_ptr(), words[3..].as_ptr());
+        let padded = batch.pad().unwrap();
+        assert_eq!(padded.input_ids, [17, 23]);
+        assert_eq!(padded.token_type_ids, [0, 1]);
+        assert_eq!(padded.position_ids, [4, 5]);
+
+        let mut aligned = [0u32; 20];
+        let storage = bytemuck::cast_slice_mut::<u32, u8>(&mut aligned);
+        storage[1..1 + frame.len()].copy_from_slice(frame);
+        assert!(Request::decode(&storage[1..1 + frame.len()]).is_err());
+    }
 
     #[test]
     fn rejects_truncated_numeric_arrays() {

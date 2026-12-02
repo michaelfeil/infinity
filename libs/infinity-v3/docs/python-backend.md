@@ -54,9 +54,10 @@ The response is one contiguous `float32` numpy array.
 ## Python worker processes on Linux
 
 The Linux router starts one fresh child per Python-backed model by default.
-The child creates one Python executor thread per selected replica. Infinity
-retains admission and batching in the router and sends batches to Rust workers
-over iceoryx2 shared-memory IPC. The Python factory and response API stay the same.
+Each dedicated replica thread in the child receives batches over iceoryx2
+and calls the Python executor on that same thread. The factory, health checks,
+and close run with the same thread state. Infinity retains admission and
+batching in the router. The Python factory and response API stay the same.
 
 A plugin can export a module-level `process_groups(config_json)` hook when it
 needs a different process layout. Return `None` for the default or a nonempty
@@ -85,8 +86,9 @@ global replica 2 to child 1.
 
 The router and worker block on iceoryx2 event notifications. Inference
 uses bounded binary frames with contiguous token and float arrays written
-directly into shared-memory loans. The receiver copies arrays into owned
-Rust buffers for the existing executor and result APIs. Startup metadata
+directly into shared-memory loans. The child reads aligned input arrays
+from the loan and widens or pads directly into the executor's owned buffers.
+The router reads results into its owned result buffers. Startup metadata
 and typed errors use MessagePack. If a child exits, the router reaps it and
 removes its replicas from the serving pool. Surviving replicas continue serving.
 Other operating systems use the in-process Python backend.
