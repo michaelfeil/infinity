@@ -616,15 +616,13 @@ template <typename T> struct alignas(sizeof(T) * 4) PackedScaleOutput {
   T value[4];
 };
 
-template <typename T, int Width, bool ColumnFirst>
+template <typename T, int Width>
 __global__ void scale_output_kernel(const float* values,
                                     const float* row_scales,
                                     const float* column_scales,
                                     T* output,
                                     int64_t rows,
-                                    int64_t columns,
-                                    int64_t column_first_begin,
-                                    int64_t column_first_end) {
+                                    int64_t columns) {
   static_assert(Width == 1 || Width == 4, "Unsupported scale output vector width");
   wait_for_producer();
   for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
@@ -634,24 +632,18 @@ __global__ void scale_output_kernel(const float* values,
     for (int64_t column = int64_t(blockIdx.x) * blockDim.x * Width + int64_t(threadIdx.x) * Width;
          column < columns;
          column += stride) {
-      const bool column_first =
-          ColumnFirst && column >= column_first_begin && column < column_first_end;
-      const auto scaled = [=](float value, float scale) {
-        return column_first ? scale_output_value(value, scale, row_scale)
-                            : scale_output_value(value, row_scale, scale);
-      };
       if constexpr (Width == 4) {
         const float4 value = *reinterpret_cast<const float4*>(values + offset + column);
         const float4 scale = *reinterpret_cast<const float4*>(column_scales + column);
         PackedScaleOutput<T> packed;
-        packed.value[0] = convert_scaled_output<T>(scaled(value.x, scale.x));
-        packed.value[1] = convert_scaled_output<T>(scaled(value.y, scale.y));
-        packed.value[2] = convert_scaled_output<T>(scaled(value.z, scale.z));
-        packed.value[3] = convert_scaled_output<T>(scaled(value.w, scale.w));
+        packed.value[0] = convert_scaled_output<T>(scale_output_value(value.x, row_scale, scale.x));
+        packed.value[1] = convert_scaled_output<T>(scale_output_value(value.y, row_scale, scale.y));
+        packed.value[2] = convert_scaled_output<T>(scale_output_value(value.z, row_scale, scale.z));
+        packed.value[3] = convert_scaled_output<T>(scale_output_value(value.w, row_scale, scale.w));
         *reinterpret_cast<PackedScaleOutput<T>*>(output + offset + column) = packed;
       } else {
-        output[offset + column] =
-            convert_scaled_output<T>(scaled(values[offset + column], column_scales[column]));
+        output[offset + column] = convert_scaled_output<T>(
+            scale_output_value(values[offset + column], row_scale, column_scales[column]));
       }
     }
   }
@@ -661,9 +653,7 @@ template <typename T>
 void launch_scale_output(const at::Tensor& values,
                          const at::Tensor& row_scales,
                          const at::Tensor& column_scales,
-                         at::Tensor& output,
-                         int64_t column_first_begin,
-                         int64_t column_first_end) {
+                         at::Tensor& output) {
   constexpr int threads = 256, vector_width = 4;
   const int64_t rows = values.size(0), columns = values.size(1);
   const auto* value_ptr = values.const_data_ptr<float>();
@@ -671,8 +661,7 @@ void launch_scale_output(const at::Tensor& values,
   void* output_ptr = output.mutable_data_ptr();
   // One alignment policy for both the FP32 loads and the packed model-dtype store.
   const bool vectorized =
-      columns % vector_width == 0 && column_first_begin % vector_width == 0 &&
-      column_first_end % vector_width == 0 &&
+      columns % vector_width == 0 &&
       reinterpret_cast<uintptr_t>(value_ptr) % alignof(float4) == 0 &&
       reinterpret_cast<uintptr_t>(column_ptr) % alignof(float4) == 0 &&
       reinterpret_cast<uintptr_t>(output_ptr) % alignof(PackedScaleOutput<T>) == 0;
@@ -682,8 +671,8 @@ void launch_scale_output(const at::Tensor& values,
     blocks_x = 65535;
   const int64_t blocks_y = rows > 65535 ? 65535 : rows;
   const auto stream = at::cuda::getCurrentCUDAStream(values.get_device());
-  const auto launch = [&]<int Width, bool ColumnFirst>() {
-    launch_dependent<scale_output_kernel<T, Width, ColumnFirst>>(
+  if (vectorized)
+    launch_dependent<scale_output_kernel<T, vector_width>>(
         dim3(static_cast<unsigned>(blocks_x), static_cast<unsigned>(blocks_y)),
         dim3(threads),
         stream,
@@ -692,20 +681,18 @@ void launch_scale_output(const at::Tensor& values,
         column_ptr,
         reinterpret_cast<T*>(output_ptr),
         rows,
-        columns,
-        column_first_begin,
-        column_first_end);
-  };
-  const bool reverse = column_first_begin != column_first_end;
-  if (vectorized) {
-    if (reverse)
-      launch.template operator()<vector_width, true>();
-    else
-      launch.template operator()<vector_width, false>();
-  } else if (reverse)
-    launch.template operator()<1, true>();
+        columns);
   else
-    launch.template operator()<1, false>();
+    launch_dependent<scale_output_kernel<T, 1>>(
+        dim3(static_cast<unsigned>(blocks_x), static_cast<unsigned>(blocks_y)),
+        dim3(threads),
+        stream,
+        value_ptr,
+        row_scales.const_data_ptr<float>(),
+        column_ptr,
+        reinterpret_cast<T*>(output_ptr),
+        rows,
+        columns);
 }
 
 void validate_matrix(const at::Tensor& x) {
@@ -1031,9 +1018,7 @@ void launch_activation(const at::Tensor& input,
 at::Tensor fp8_scale_output(const at::Tensor& values,
                             const at::Tensor& row_scales,
                             const at::Tensor& column_scales,
-                            at::ScalarType dtype,
-                            int64_t column_first_begin,
-                            int64_t column_first_end) {
+                            at::ScalarType dtype) {
   TORCH_CHECK(values.is_cuda() && values.dim() == 2 && values.is_contiguous() &&
                   values.scalar_type() == at::kFloat,
               "FP8 output scaling requires contiguous FP32 CUDA values");
@@ -1049,18 +1034,13 @@ at::Tensor fp8_scale_output(const at::Tensor& values,
               "Invalid FP8 output column scales");
   TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16,
               "FP8 output scaling requires FP16 or BF16 output");
-  TORCH_CHECK(column_first_begin >= 0 && column_first_begin <= column_first_end &&
-                  column_first_end <= values.size(1),
-              "Invalid column-first FP8 scale range");
   c10::cuda::CUDAGuard guard(values.device());
   auto output = at::empty(values.sizes(), values.options().dtype(dtype));
   if (values.size(0) && values.size(1)) {
     if (dtype == at::kHalf)
-      launch_scale_output<__half>(
-          values, row_scales, column_scales, output, column_first_begin, column_first_end);
+      launch_scale_output<__half>(values, row_scales, column_scales, output);
     else
-      launch_scale_output<__nv_bfloat16>(
-          values, row_scales, column_scales, output, column_first_begin, column_first_end);
+      launch_scale_output<__nv_bfloat16>(values, row_scales, column_scales, output);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return output;
