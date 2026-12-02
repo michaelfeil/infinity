@@ -187,7 +187,7 @@
          mO: cute.Tensor,
          mLSE: Optional[cute.Tensor],
          tma_atom_O: Optional[cute.CopyAtom],
-@@ -3026,6 +3043,7 @@
+@@ -3026,8 +3043,9 @@
              row_sum1 = sRowSum[tidx % self.cta_tile_m, 1]
              row_sum = row_sum0 + row_sum1
              acc_O_mn_row_is_zero_or_nan = row_sum == 0.0 or row_sum != row_sum
@@ -196,3 +196,5 @@
 +            scale = cute.arch.rcp_approx(row_sum if not acc_O_mn_row_is_zero_or_nan else 1.0) * v_descale
 
              self.sm_stats_barrier_empty.arrive()
+
+             seqlen_q = (

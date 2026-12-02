@@ -21,22 +21,23 @@ from portable_host import export_portable, validate_host_object
 VENDOR_DIR = pathlib.Path(__file__).resolve().parent
 
 
-def stage_wide_sources(source: dict, staging: pathlib.Path, local: pathlib.Path | None) -> None:
+def stage_wide_sources(source: dict, staging: pathlib.Path) -> None:
     base_url = f"{source['raw_repository']}/{source['revision']}/{source['source_path']}"
     for name, expected_hash in source["sha256"].items():
-        if local is None:
-            with urllib.request.urlopen(f"{base_url}/{name}", timeout=30) as response:
-                data = response.read()
-        else:
-            data = (local / name).read_bytes()
+        with urllib.request.urlopen(f"{base_url}/{name}", timeout=30) as response:
+            data = response.read()
         if hashlib.sha256(data).hexdigest() != expected_hash:
             raise RuntimeError(f"SHA-256 mismatch for pinned GQA512 source {name}")
         (staging / name).write_bytes(data)
 
     for name in ("tile_scheduler", "flash_fwd_mla_sm100"):
         (staging / f"{name}.py").rename(staging / f"{name}_wide.py")
-    subprocess.run(["git", "apply", str(VENDOR_DIR / "gqa512-sglang.patch")],
-                   cwd=staging, check=True)
+    subprocess.run(
+        ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
+         str(VENDOR_DIR / "gqa512-sglang.patch")],
+        cwd=staging,
+        check=True,
+    )
 
     # Resolve the original imports within the staged kernel files.
     package = ""
@@ -251,8 +252,6 @@ def _export_all_body(
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=pathlib.Path)
-    p.add_argument("--source-dir", type=pathlib.Path,
-                   help="Read the pinned kernel files and notices from this directory instead of downloading them")
     p.add_argument("--runtime-dir", type=pathlib.Path, required=True)
     p.add_argument("--ffi-root", type=pathlib.Path, required=True)
     p.add_argument("--cxx", default="g++")
@@ -268,7 +267,7 @@ def main():
     source = json.loads((VENDOR_DIR / "gqa512-sources.json").read_text())
     with tempfile.TemporaryDirectory(prefix="infinity-gqa512-") as staged:
         staging = pathlib.Path(staged)
-        stage_wide_sources(source, staging, a.source_dir)
+        stage_wide_sources(source, staging)
         objects = export_all(a.output, a.arch, compile_only=a.compile_only)
         patched_sources = {path.name: digest(path) for path in sorted(staging.glob("*_wide.py"))}
         sglang_notices = {name: (staging / name).read_bytes() for name in ("AUTHORS", "LICENSE")}
