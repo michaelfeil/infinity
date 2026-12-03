@@ -57,7 +57,7 @@ The Linux router starts one fresh child per Python-backed model by default.
 Each dedicated replica thread in the child receives batches over iceoryx2
 and calls the Python executor on that same thread. The factory, health checks,
 and close run with the same thread state. Infinity retains admission and
-batching in the router. The Python factory and response API stay the same.
+batching in the router.
 
 A plugin can export a module-level `process_groups(config_json)` hook when it
 needs a different process layout. Return `None` for the default or a nonempty
@@ -83,6 +83,15 @@ the hook free of accelerator initialization, and initialize the runtime in
 before exec. The existing router device selection indexes the concatenated
 groups in order. The example maps global replicas 0 and 1 to child 0 and
 global replica 2 to child 1.
+
+Every executor factory receives `process_group_index` and `process_group_count`. The index is the zero-based
+position in the model's ordered group list and the count is the full list
+length, even when only selected devices are served. Every executor in a child
+receives the same pair. The default single group receives `(0, 1)`.
+The plugin protocol version remains 1. Factories with fixed signatures must add
+both parameters or accept `**kwargs` to work with the updated router.
+If a factory forwards its keywords to a fixed-signature constructor, consume the
+placement fields before forwarding.
 
 The router and worker block on iceoryx2 event notifications. Inference
 uses bounded binary frames with contiguous token and float arrays written
@@ -142,6 +151,8 @@ The factory receives:
 - `model_type`: `embedding` or `classifier`
 - `pooling`: `cls`, `mean`, `last_token`, or `splade`
 - `device_id`: replica/device ordinal
+- `process_group_index`: zero-based process group position for this model
+- `process_group_count`: total number of process groups for this model
 - `config_json`: the `--python-config` JSON string
 - `serving_limits`: resolved `max_input_length` (effective sequence length),
   `max_batch_tokens`, and `max_batch_requests` (`None` when uncapped)

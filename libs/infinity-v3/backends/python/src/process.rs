@@ -419,11 +419,13 @@ impl Placement {
 
         let mut replicas = Vec::new();
         let mut supports_replication = false;
-        for (name, child, devices) in children {
+        let count = children.len();
+        for (index, (name, child, devices)) in children.into_iter().enumerate() {
             let control = Link::connect(&name, child.clone())?;
             let Response::Devices(devices, replicates) = control.request(Request::Discover {
                 config: config.config.clone(),
                 devices,
+                position: crate::ProcessGroupPosition { index, count },
             })?
             else {
                 return Err(start_error("unexpected discovery response"));
@@ -580,6 +582,7 @@ fn serve_replica(
     name: &str,
     shutdown: &UnixStream,
     device: usize,
+    position: crate::ProcessGroupPosition,
     server: ServerLink,
 ) -> Result<(), BackendError> {
     let mut backend = None;
@@ -602,7 +605,7 @@ fn serve_replica(
                 device,
                 PythonBackendConfig { config },
                 limits,
-                true,
+                Some(position),
             )?;
             backend = Some(instance);
             tracing::info!(
@@ -644,7 +647,12 @@ fn run_child(name: &str) -> Result<(), BackendError> {
     thread::scope(|scope| {
         let mut discovered = false;
         let result = control.serve(&stop_rx, |request| {
-            let Request::Discover { config, devices } = request else {
+            let Request::Discover {
+                config,
+                devices,
+                position,
+            } = request
+            else {
                 return Err(start_error("invalid discovery request"));
             };
             if discovered {
@@ -668,7 +676,9 @@ fn run_child(name: &str) -> Result<(), BackendError> {
                         // Keep the factory, requests, and close on the same Python
                         // thread state. Release the GIL during IPC and async waits.
                         let result = pyo3::Python::attach(|py| {
-                            py.detach(|| serve_replica(&endpoint_name, stop_rx, device, endpoint))
+                            py.detach(|| {
+                                serve_replica(&endpoint_name, stop_rx, device, position, endpoint)
+                            })
                         });
                         if let Err(error) = result {
                             tracing::error!(%error, "Python replica IPC loop failed");

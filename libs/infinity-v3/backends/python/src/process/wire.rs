@@ -25,6 +25,7 @@ pub(super) enum Request<'a> {
     Discover {
         config: Option<String>,
         devices: Option<Vec<usize>>,
+        position: crate::ProcessGroupPosition,
     },
     Initialize {
         path: PathBuf,

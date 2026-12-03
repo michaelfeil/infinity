@@ -89,7 +89,12 @@ class Executor:
             threading.Thread(target=response.set_result, args=(logits,)).start()
 
 def create_executor(device_id, config_json, **kwargs):
-    return Executor(device_id, json.loads(config_json)["test_root"])
+    config = json.loads(config_json)
+    expected = (0, 1)
+    if config.get("grouped"):
+        expected = (0 if os.environ["FIXTURE_DEVICES"] == "2" else 1, 2)
+    assert (kwargs["process_group_index"], kwargs["process_group_count"]) == expected
+    return Executor(device_id, config["test_root"])
 
 
 def _port():

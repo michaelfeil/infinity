@@ -18,6 +18,7 @@ pub(crate) struct ExecutorConfig {
     pub device_id: usize,
     pub config_json: String,
     pub serving_limits: ServingLimits,
+    pub process_group: crate::ProcessGroupPosition,
 }
 
 /// Factory completion is separate from inference's numpy response envelope.
@@ -81,6 +82,12 @@ impl Executor {
                 .map_err(start_error)?;
             kwargs
                 .set_item("config_json", config.config_json)
+                .map_err(start_error)?;
+            kwargs
+                .set_item("process_group_index", config.process_group.index)
+                .map_err(start_error)?;
+            kwargs
+                .set_item("process_group_count", config.process_group.count)
                 .map_err(start_error)?;
             let value = config.serving_limits;
             let limits = PyDict::new(py);
@@ -343,6 +350,7 @@ mod tests {
             pooling: "mean".into(),
             device_id: device,
             config_json: "{}".into(),
+            process_group: crate::ProcessGroupPosition::SINGLE,
             serving_limits: ServingLimits::new(8192, 512, Some(16)).unwrap(),
         }
     }
@@ -368,6 +376,7 @@ class Plugin:
         assert state.device == self.device
         closed[self.device] = threading.get_ident()
 def create_executor(**kwargs):
+    assert (kwargs['process_group_index'], kwargs['process_group_count']) == (0, 1)
     assert kwargs['serving_limits'] == dict(max_input_length=512, max_batch_tokens=8192, max_batch_requests=16)
     state.device = kwargs['device_id']
     made[state.device] = threading.get_ident()
