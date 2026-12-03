@@ -50,7 +50,7 @@ def get_engine_type_from_config(
             return RerankEngine.from_inference_engine(engine_args.engine)
         else:
             return PredictEngine.from_inference_engine(engine_args.engine)
-    if config.get("vision_config"):
+    if config.get("vision_config") or "AutoImageProcessor" in (config.get("auto_map") or {}):
         return ImageEmbedEngine.from_inference_engine(engine_args.engine)
     if config.get("audio_config") and "clap" in config.get("model_type", "").lower():
         return AudioEmbedEngine.from_inference_engine(engine_args.engine)
