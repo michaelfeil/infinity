@@ -88,12 +88,12 @@ class Executor:
                 logits[i, int(row[0] == 2)] = 1.0
             threading.Thread(target=response.set_result, args=(logits,)).start()
 
-def create_executor(device_id, config_json, *, process_group_index, process_group_count, **kwargs):
+def create_executor(device_id, config_json, **kwargs):
     config = json.loads(config_json)
     expected = (0, 1)
     if config.get("grouped"):
         expected = (0 if os.environ["FIXTURE_DEVICES"] == "2" else 1, 2)
-    assert (process_group_index, process_group_count) == expected
+    assert (kwargs["process_group_index"], kwargs["process_group_count"]) == expected
     return Executor(device_id, config["test_root"])
 
 

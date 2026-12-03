@@ -29,7 +29,7 @@ def load_factory(selector: str | None = None) -> Callable[..., Any]:
 def load_factory_for_group(
     selector: str | None, process_group_index: int, process_group_count: int
 ) -> Callable[..., Any]:
-    """Bind placement keywords explicitly requested by a protocol-1 factory."""
+    """Bind process placement to every factory that accepts the keywords."""
     factory = load_factory(selector)
     try:
         parameters = signature(factory).parameters
@@ -39,6 +39,8 @@ def load_factory_for_group(
         "process_group_index": process_group_index,
         "process_group_count": process_group_count,
     }
+    if any(param.kind == Parameter.VAR_KEYWORD for param in parameters.values()):
+        return partial(factory, **placement)
     keywords = {
         name: value
         for name, value in placement.items()

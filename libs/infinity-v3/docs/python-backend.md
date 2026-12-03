@@ -84,13 +84,14 @@ before exec. The existing router device selection indexes the concatenated
 groups in order. The example maps global replicas 0 and 1 to child 0 and
 global replica 2 to child 1.
 
-Executor factories can declare either or both optional keyword parameters
-`process_group_index` and `process_group_count`. The index is the zero-based
+Factories that accept `**kwargs` receive `process_group_index` and
+`process_group_count` automatically. The index is the zero-based
 position in the model's ordered group list and the count is the full list
 length, even when only selected devices are served. Every executor in a child
 receives the same pair. The default single group receives `(0, 1)`.
-Declare the desired keywords explicitly to opt in; a catch-all `**kwargs`
-alone preserves the existing factory arguments.
+Factories with fixed signatures receive whichever placement keywords they declare.
+If a factory forwards its keywords to a fixed-signature constructor, consume the
+placement fields before forwarding.
 
 The router and worker block on iceoryx2 event notifications. Inference
 uses bounded binary frames with contiguous token and float arrays written
@@ -150,6 +151,8 @@ The factory receives:
 - `model_type`: `embedding` or `classifier`
 - `pooling`: `cls`, `mean`, `last_token`, or `splade`
 - `device_id`: replica/device ordinal
+- `process_group_index`: zero-based process group position for this model
+- `process_group_count`: total number of process groups for this model
 - `config_json`: the `--python-config` JSON string
 - `serving_limits`: resolved `max_input_length` (effective sequence length),
   `max_batch_tokens`, and `max_batch_requests` (`None` when uncapped)

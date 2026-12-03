@@ -9,17 +9,17 @@ from infinity_v3_python.discovery import load_capabilities, load_factory, load_f
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_group_keywords_are_opt_in(self):
+    def test_group_keywords_follow_factory_signature(self):
         def strict(*, device_id):
             return device_id
 
-        def forwarding(**kwargs):
-            return strict(**kwargs)
+        def catch_all(**kwargs):
+            return kwargs["device_id"], kwargs["process_group_index"], kwargs["process_group_count"]
 
         def count_only(*, device_id, process_group_count):
             return device_id, process_group_count
 
-        for factory, expected in [(strict, 0), (forwarding, 0), (count_only, (0, 3))]:
+        for factory, expected in [(strict, 0), (catch_all, (0, 2, 3)), (count_only, (0, 3))]:
             with self.subTest(factory=factory.__name__):
                 with patch("infinity_v3_python.discovery.load_factory", return_value=factory):
                     configured = load_factory_for_group(None, 2, 3)
