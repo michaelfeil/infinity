@@ -4,14 +4,15 @@ A Python backend supplies a factory that returns an object with three methods:
 ``submit``, ``healthy``, and ``close``. The Infinity Rust backend owns request
 scheduling, batching, result packing, and the HTTP API. The plugin owns model
 loading and execution. Factories receive ``serving_limits`` by default, with
-resolved input-length, batch-token and request-count bounds.
+resolved input-length, batch-token and request-count bounds. Every factory also
+receives the integer keywords ``process_group_index`` and ``process_group_count``.
 """
 
 from __future__ import annotations
 
 from typing import Any, Protocol
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 ENTRY_POINT_GROUP = "infinity_v3.backends"
 
@@ -42,5 +43,7 @@ class ModelExecutor(Protocol):
 class BackendFactory(Protocol):
     """Factory loaded from an entry point or ``module:attribute``."""
 
-    def __call__(self, **config: Any) -> ModelExecutor:
+    def __call__(
+        self, *, process_group_index: int, process_group_count: int, **config: Any
+    ) -> ModelExecutor:
         """Create an executor for one model."""

@@ -386,7 +386,7 @@ mod tests {
         install_module(
             "_infinity_submit_error_test",
             r#"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 import json
 
 class Executor:
@@ -445,7 +445,7 @@ def create_executor(**kwargs):
         install_module(
             "_infinity_capability_test",
             r#"
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 import json
 
 def create_executor(**kwargs):

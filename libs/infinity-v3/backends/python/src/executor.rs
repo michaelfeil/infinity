@@ -60,7 +60,7 @@ impl Executor {
         Python::initialize();
         let (inner, receiver) = Python::attach(|py| {
             add_python_paths(py);
-            let factory = load_factory(py, config.selector, config.process_group)?;
+            let factory = load_factory(py, config.selector)?;
             let kwargs = PyDict::new(py);
             kwargs
                 .set_item(
@@ -82,6 +82,12 @@ impl Executor {
                 .map_err(start_error)?;
             kwargs
                 .set_item("config_json", config.config_json)
+                .map_err(start_error)?;
+            kwargs
+                .set_item("process_group_index", config.process_group.index)
+                .map_err(start_error)?;
+            kwargs
+                .set_item("process_group_count", config.process_group.count)
                 .map_err(start_error)?;
             let value = config.serving_limits;
             let limits = PyDict::new(py);
@@ -258,27 +264,16 @@ pub(crate) fn discover_capabilities(
 fn load_factory<'py>(
     py: Python<'py>,
     selector: Option<String>,
-    position: crate::ProcessGroupPosition,
 ) -> Result<Bound<'py, PyAny>, BackendError> {
     let discovery = PyModule::import(py, "infinity_v3_python.discovery").map_err(|error| {
         BackendError::Start(format!(
             "Could not import infinity_v3_python; install the Python backend package or set INFINITY_PYTHONPATH: {error}"
         ))
     })?;
-    if discovery
-        .hasattr("load_factory_for_group")
-        .map_err(start_error)?
-    {
-        discovery
-            .getattr("load_factory_for_group")
-            .and_then(|function| function.call1((selector, position.index, position.count)))
-    } else {
-        // Older protocol-1 Python packages expose only the original loader.
-        discovery
-            .getattr("load_factory")
-            .and_then(|function| function.call1((selector,)))
-    }
-    .map_err(|error| BackendError::Start(format!("Could not load Python backend: {error}")))
+    discovery
+        .getattr("load_factory")
+        .and_then(|function| function.call1((selector,)))
+        .map_err(|error| BackendError::Start(format!("Could not load Python backend: {error}")))
 }
 
 pub(crate) fn add_python_paths(py: Python<'_>) {
@@ -367,7 +362,7 @@ mod tests {
             "_infinity_factory_threads",
             r#"
 import threading
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 barrier = threading.Barrier(8, timeout=5)
 state = threading.local()
 made = {}
@@ -381,6 +376,7 @@ class Plugin:
         assert state.device == self.device
         closed[self.device] = threading.get_ident()
 def create_executor(**kwargs):
+    assert (kwargs['process_group_index'], kwargs['process_group_count']) == (0, 1)
     assert kwargs['serving_limits'] == dict(max_input_length=512, max_batch_tokens=8192, max_batch_requests=16)
     state.device = kwargs['device_id']
     made[state.device] = threading.get_ident()
@@ -427,7 +423,7 @@ def create_executor(**kwargs):
             "_infinity_factory_error",
             r#"
 import threading
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 worker = None
 def create_executor(**kwargs):
     global worker

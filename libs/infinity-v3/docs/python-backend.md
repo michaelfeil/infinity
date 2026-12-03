@@ -57,7 +57,7 @@ The Linux router starts one fresh child per Python-backed model by default.
 Each dedicated replica thread in the child receives batches over iceoryx2
 and calls the Python executor on that same thread. The factory, health checks,
 and close run with the same thread state. Infinity retains admission and
-batching in the router. The Python factory and response API stay the same.
+batching in the router.
 
 A plugin can export a module-level `process_groups(config_json)` hook when it
 needs a different process layout. Return `None` for the default or a nonempty
@@ -84,12 +84,13 @@ before exec. The existing router device selection indexes the concatenated
 groups in order. The example maps global replicas 0 and 1 to child 0 and
 global replica 2 to child 1.
 
-Factories that accept `**kwargs` receive `process_group_index` and
-`process_group_count` automatically. The index is the zero-based
+Every executor factory receives `process_group_index` and `process_group_count`. The index is the zero-based
 position in the model's ordered group list and the count is the full list
 length, even when only selected devices are served. Every executor in a child
 receives the same pair. The default single group receives `(0, 1)`.
-Factories with fixed signatures receive whichever placement keywords they declare.
+Python backend protocol 2 requires factories to accept both keywords. To migrate
+a fixed-signature protocol-1 factory, add both parameters or accept `**kwargs`,
+then export `PROTOCOL_VERSION = 2`.
 If a factory forwards its keywords to a fixed-signature constructor, consume the
 placement fields before forwarding.
 
@@ -214,7 +215,7 @@ before replica placement and model startup. It may run more than once, so keep
 it cheap and side-effect free. The count must be a positive integer and the
 flag must be a boolean; invalid values fail startup clearly.
 
-Protocol-1 plugins without the hook keep the single-device defaults
+Plugins without the hook keep the single-device defaults
 (`1`, `False`). Existing `--device-id` and `--backend-device-ids` selection
 then applies per replica: `auto` expands only when replication is supported,
 explicit ordinals must be visible, and each replica receives its own
