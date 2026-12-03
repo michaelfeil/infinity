@@ -362,7 +362,7 @@ mod tests {
             "_infinity_factory_threads",
             r#"
 import threading
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 1
 barrier = threading.Barrier(8, timeout=5)
 state = threading.local()
 made = {}
@@ -423,7 +423,7 @@ def create_executor(**kwargs):
             "_infinity_factory_error",
             r#"
 import threading
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 1
 worker = None
 def create_executor(**kwargs):
     global worker

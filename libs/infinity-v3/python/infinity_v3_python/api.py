@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 1
 
 ENTRY_POINT_GROUP = "infinity_v3.backends"
 

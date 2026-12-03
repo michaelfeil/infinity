@@ -5,27 +5,18 @@ import unittest
 from importlib.metadata import EntryPoint
 from unittest.mock import patch
 
-from infinity_v3_python.api import PROTOCOL_VERSION
-from infinity_v3_python.discovery import PluginError, load_capabilities, load_factory
+from infinity_v3_python.discovery import load_capabilities, load_factory
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_old_factory_protocol_is_rejected(self):
-        plugin = types.ModuleType("_legacy_backend")
-        plugin.PROTOCOL_VERSION = 1
-        plugin.create_executor = lambda **kwargs: None
-        with patch.dict(sys.modules, {plugin.__name__: plugin}):
-            with self.assertRaisesRegex(PluginError, "protocol 1, expected 2"):
-                load_factory("_legacy_backend:create_executor")
-
     def test_reexported_factory_uses_selected_plugin_hooks(self):
         implementation = types.ModuleType("_discovery_implementation")
         exec(
-            "from infinity_v3_python.api import PROTOCOL_VERSION\ndef create_executor(**kwargs): pass",
+            "PROTOCOL_VERSION = 1\ndef create_executor(**kwargs): pass",
             implementation.__dict__,
         )
         plugin = types.ModuleType("_discovery_plugin")
-        plugin.PROTOCOL_VERSION = PROTOCOL_VERSION
+        plugin.PROTOCOL_VERSION = 1
         plugin.create_executor = implementation.create_executor
         plugin.capabilities = json.loads
         entry = EntryPoint(

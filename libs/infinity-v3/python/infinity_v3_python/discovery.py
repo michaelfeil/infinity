@@ -92,7 +92,7 @@ def load_capabilities(
     A plugin reports this by exporting a module-level ``capabilities`` hook
     that accepts the factory's ``config_json`` and returns a dict with exactly
     ``visible_device_count`` and ``supports_replication``. Plugins without the
-    hook keep the single-device defaults.
+    hook keep the protocol-1 single-device defaults.
     """
 
     _, module = _load_plugin(selector)

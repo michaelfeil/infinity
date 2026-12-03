@@ -88,9 +88,8 @@ Every executor factory receives `process_group_index` and `process_group_count`.
 position in the model's ordered group list and the count is the full list
 length, even when only selected devices are served. Every executor in a child
 receives the same pair. The default single group receives `(0, 1)`.
-Python backend protocol 2 requires factories to accept both keywords. To migrate
-a fixed-signature protocol-1 factory, add both parameters or accept `**kwargs`,
-then export `PROTOCOL_VERSION = 2`.
+The plugin protocol version remains 1. Factories with fixed signatures must add
+both parameters or accept `**kwargs` to work with the updated router.
 If a factory forwards its keywords to a fixed-signature constructor, consume the
 placement fields before forwarding.
 
@@ -215,7 +214,7 @@ before replica placement and model startup. It may run more than once, so keep
 it cheap and side-effect free. The count must be a positive integer and the
 flag must be a boolean; invalid values fail startup clearly.
 
-Plugins without the hook keep the single-device defaults
+Protocol-1 plugins without the hook keep the single-device defaults
 (`1`, `False`). Existing `--device-id` and `--backend-device-ids` selection
 then applies per replica: `auto` expands only when replication is supported,
 explicit ordinals must be visible, and each replica receives its own
