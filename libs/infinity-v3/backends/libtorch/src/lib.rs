@@ -677,7 +677,10 @@ impl LibtorchBackend {
         let colbert = options["architectures"]
             .as_array()
             .is_some_and(|values| values.iter().any(|value| value == "HF_ColBERT"));
+        // Perplexity contextual models return projected token rows; the router pools chunk spans.
+        let contextual = options["model_type"] == "pplx_contextual_qwen3_5";
         let multi_vector = colbert
+            || contextual
             || matches!(
                 options["model_type"].as_str(),
                 Some("colqwen3" | "qwen3_vl_nemotron_embed")
@@ -789,6 +792,7 @@ impl LibtorchBackend {
             .to_owned();
         let normalized_family = match family.as_str() {
             "bidirectional_pplx_qwen3" => "qwen3",
+            "pplx_contextual_qwen3_5" => "qwen3_5",
             "colqwen3" | "qwen3_vl_nemotron_embed" => "qwen3_vl",
             "llama_bidirec" => "llama",
             "ministral3" => "mistral",
@@ -829,6 +833,11 @@ impl LibtorchBackend {
                 options["rope_theta"] = options["rope_parameters"]["rope_theta"].clone();
             }
             options["is_causal"] = false.into();
+        }
+        if contextual {
+            // Full-attention layers attend bidirectionally; DeltaNet layers stay causal.
+            options["use_bidirectional_attention"] = true.into();
+            options["_contextual"] = true.into();
         }
         if dynamic_quantization.is_enabled()
             && options
