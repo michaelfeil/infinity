@@ -1127,6 +1127,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#python-worker-processes-on-linux" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Python worker processes on Linux
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#plugin-contract" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1250,22 +1261,69 @@ Input arrays are numpy views over Rust-owned buffers; the payload keeps those
 buffers alive while the request is queued. Treat the arrays as read-only.
 The plugin owns model loading, device placement, and model-specific preprocessing.
 The response is one contiguous <code>float32</code> numpy array.</p>
+<h2 id="python-worker-processes-on-linux">Python worker processes on Linux</h2>
+<p>The Linux router starts one fresh child per Python-backed model by default.
+Each dedicated replica thread in the child receives batches over iceoryx2
+and calls the Python executor on that same thread. The factory, health checks,
+and close run with the same thread state. Infinity retains admission and
+batching in the router. The Python factory and response API stay the same.</p>
+<p>A plugin can export a module-level <code>process_groups(config_json)</code> hook when it
+needs a different process layout. Return <code>None</code> for the default or a nonempty
+list with one entry per child. Each entry can supply an <code>env</code> mapping of string
+environment overrides and an ordered <code>devices</code> list of local device IDs.
+Omit <code>devices</code> to discover the group's devices using the existing
+<code>capabilities</code> hook in the child. An explicit list is checked against the
+child's reported device count, which defaults to one for plugins without a
+<code>capabilities</code> hook. Put devices that share a runtime or physical
+accelerator in the same group.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">process_groups</span><span class="p">(</span><span class="n">config_json</span><span class="p">):</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="k">return</span> <span class="p">[</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>        <span class="p">{</span><span class="s2">"env"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"MY_BACKEND_VISIBLE_DEVICES"</span><span class="p">:</span> <span class="s2">"0"</span><span class="p">},</span> <span class="s2">"devices"</span><span class="p">:</span> <span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">]},</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>        <span class="p">{</span><span class="s2">"env"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"MY_BACKEND_VISIBLE_DEVICES"</span><span class="p">:</span> <span class="s2">"1"</span><span class="p">},</span> <span class="s2">"devices"</span><span class="p">:</span> <span class="p">[</span><span class="mi">0</span><span class="p">]},</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>    <span class="p">]</span>
+</span></code></pre></div>
+<p>The router imports the plugin to look up this hook. Keep the module import and
+the hook free of accelerator initialization, and initialize the runtime in
+<code>capabilities</code> or the factory inside the child. Environment overrides are applied
+before exec. The existing router device selection indexes the concatenated
+groups in order. The example maps global replicas 0 and 1 to child 0 and
+global replica 2 to child 1.</p>
+<p>The router and worker block on iceoryx2 event notifications. Inference
+uses bounded binary frames with contiguous token and float arrays written
+directly into shared-memory loans. The child reads aligned input arrays
+from the loan and widens or pads directly into the executor's owned buffers.
+The router reserves host result memory before copying response rows out of the
+loan. Startup metadata and typed errors use MessagePack. Request frames are
+limited to 64 MiB and response frames to 256 MiB. The response cap accommodates
+16,384 tokens at width 3,072 in float32 plus framing. An over-limit batch
+returns HTTP 429 and the replica remains available.</p>
+<p>iceoryx2 grows each replica's shared-memory segments on demand. The single
+response buffer can round up to 512 MiB with headers and power-of-two sizing.
+For deployments where both request and response frames can approach their
+limits, budget 2 GiB of <code>/dev/shm</code> per active replica to cover concurrent
+request storage, segment growth, and IPC metadata. Add space for other
+shared-memory users in the same container.</p>
+<p>Inference RPCs have a one-minute deadline. Startup and warmup RPCs keep their
+one-hour deadline. If a child exits or times out during inference, the router
+reaps it and retires its replicas. Surviving children continue serving.
+Shutdown wakes pending IPC calls. Other operating systems use the in-process
+Python backend.</p>
 <h2 id="plugin-contract">Plugin contract</h2>
 <p>Install the <code>infinity-v3-python</code> package. It provides the protocol constants and
 the discovery helpers:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>pip<span class="w"> </span>install<span class="w"> </span>libs/infinity-v3/python
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>pip<span class="w"> </span>install<span class="w"> </span>libs/infinity-v3/python
 </span></code></pre></div>
 <p>For source checkouts, <code>INFINITY_PYTHONPATH=libs/infinity-v3/python</code> is enough
 while developing the plugin.</p>
 <p>An entry point points at a factory:</p>
-<div class="language-toml highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">[project.entry-points.</span><span class="s2">"infinity_v3.backends"</span><span class="k">]</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">my-backend</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my_backend.plugin:create_executor"</span>
+<div class="language-toml highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">[project.entry-points.</span><span class="s2">"infinity_v3.backends"</span><span class="k">]</span>
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">my-backend</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"my_backend.plugin:create_executor"</span>
 </span></code></pre></div>
 <p>The module must export <code>PROTOCOL_VERSION</code> matching <code>infinity_v3_python</code>:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">infinity_v3_python.api</span><span class="w"> </span><span class="kn">import</span> <span class="n">PROTOCOL_VERSION</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
-</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="k">def</span><span class="w"> </span><span class="nf">create_executor</span><span class="p">(</span><span class="o">**</span><span class="n">config</span><span class="p">):</span>
-</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>    <span class="k">return</span> <span class="n">MyExecutor</span><span class="p">(</span><span class="n">config</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">infinity_v3_python.api</span><span class="w"> </span><span class="kn">import</span> <span class="n">PROTOCOL_VERSION</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
+</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="k">def</span><span class="w"> </span><span class="nf">create_executor</span><span class="p">(</span><span class="o">**</span><span class="n">config</span><span class="p">):</span>
+</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="k">return</span> <span class="n">MyExecutor</span><span class="p">(</span><span class="n">config</span><span class="p">)</span>
 </span></code></pre></div>
 <p>The factory receives:</p>
 <ul>
@@ -1282,16 +1340,16 @@ while developing the plugin.</p>
 that keyword or <code>**config</code>. The same shared limits are available to native
 backends; they describe existing frontend bounds.</p>
 <p>The returned executor must implement:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyExecutor</span><span class="p">:</span>
-</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">submit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">route</span><span class="p">,</span> <span class="n">response</span><span class="p">,</span> <span class="n">payload</span><span class="p">):</span> <span class="o">...</span>
-</span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">healthy</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span> <span class="o">...</span>
-</span><span id="__span-6-4"><a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span> <span class="o">...</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">class</span><span class="w"> </span><span class="nc">MyExecutor</span><span class="p">:</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">submit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">route</span><span class="p">,</span> <span class="n">response</span><span class="p">,</span> <span class="n">payload</span><span class="p">):</span> <span class="o">...</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">healthy</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span> <span class="o">...</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="k">def</span><span class="w"> </span><span class="nf">close</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span> <span class="o">...</span>
 </span></code></pre></div>
 <p><code>route</code> is <code>embed</code> or <code>predict</code>. <code>payload</code> is a dictionary of numpy arrays and
 integers:</p>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>batch_size, seq_len, input_ids, attention_mask,
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>token_type_ids, position_ids, lengths,
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>pooled_indices, raw_indices
+<div class="language-text highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>batch_size, seq_len, input_ids, attention_mask,
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>token_type_ids, position_ids, lengths,
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>pooled_indices, raw_indices
 </span></code></pre></div>
 <p><code>response.set_result(array)</code> completes the Rust future. The array must be
 <code>float32</code>, C-contiguous, and shaped <code>[rows, width]</code> with <code>width &gt; 0</code>:</p>
@@ -1314,8 +1372,8 @@ own asynchronous work must drain it in <code>close</code> and release model reso
 <h3 id="optional-replica-capability-discovery">Optional replica capability discovery</h3>
 <p>The selected plugin module may export a <code>capabilities(config_json)</code> hook returning
 exactly <code>visible_device_count</code> and <code>supports_replication</code>:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">capabilities</span><span class="p">(</span><span class="n">config_json</span><span class="p">):</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">"visible_device_count"</span><span class="p">:</span> <span class="mi">4</span><span class="p">,</span> <span class="s2">"supports_replication"</span><span class="p">:</span> <span class="kc">True</span><span class="p">}</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">capabilities</span><span class="p">(</span><span class="n">config_json</span><span class="p">):</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>    <span class="k">return</span> <span class="p">{</span><span class="s2">"visible_device_count"</span><span class="p">:</span> <span class="mi">4</span><span class="p">,</span> <span class="s2">"supports_replication"</span><span class="p">:</span> <span class="kc">True</span><span class="p">}</span>
 </span></code></pre></div>
 <p>The hook receives the same <code>config_json</code> as the factory and runs synchronously
 before replica placement and model startup. It may run more than once, so keep
@@ -1379,8 +1437,8 @@ explicit ordinals must be visible, and each replica receives its own
 </ul>
 <h2 id="testing">Testing</h2>
 <p>The OSS package includes a deterministic CPU executor:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>--backend<span class="w"> </span>python-backend<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>--python-config<span class="w"> </span><span class="s1">'{"backend":"infinity_v3_python.testing:create_executor"}'</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>--backend<span class="w"> </span>python-backend<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>--python-config<span class="w"> </span><span class="s1">'{"backend":"infinity_v3_python.testing:create_executor"}'</span>
 </span></code></pre></div>
 <p>Use it for HTTP, batching, envelope, and lifecycle tests. Set
 <code>INFINITY_PYTHONPATH</code> when running from a source checkout; installed packages
