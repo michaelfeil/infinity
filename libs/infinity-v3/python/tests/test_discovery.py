@@ -5,10 +5,26 @@ import unittest
 from importlib.metadata import EntryPoint
 from unittest.mock import patch
 
-from infinity_v3_python.discovery import load_capabilities, load_factory
+from infinity_v3_python.discovery import load_capabilities, load_factory, load_factory_for_group
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_group_keywords_are_opt_in(self):
+        def strict(*, device_id):
+            return device_id
+
+        def forwarding(**kwargs):
+            return strict(**kwargs)
+
+        def count_only(*, device_id, process_group_count):
+            return device_id, process_group_count
+
+        for factory, expected in [(strict, 0), (forwarding, 0), (count_only, (0, 3))]:
+            with self.subTest(factory=factory.__name__):
+                with patch("infinity_v3_python.discovery.load_factory", return_value=factory):
+                    configured = load_factory_for_group(None, 2, 3)
+                    self.assertEqual(configured(device_id=0), expected)
+
     def test_reexported_factory_uses_selected_plugin_hooks(self):
         implementation = types.ModuleType("_discovery_implementation")
         exec(

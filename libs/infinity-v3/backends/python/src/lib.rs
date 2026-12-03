@@ -66,6 +66,18 @@ pub struct PythonBackend {
     admission: Arc<Semaphore>,
 }
 
+/// Position of a child in the ordered process layout for one model.
+#[derive(Clone, Copy)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct ProcessGroupPosition {
+    index: usize,
+    count: usize,
+}
+
+impl ProcessGroupPosition {
+    const SINGLE: Self = Self { index: 0, count: 1 };
+}
+
 impl PythonBackend {
     pub fn new(
         model_path: &Path,
@@ -82,7 +94,7 @@ impl PythonBackend {
             device_id,
             config,
             serving_limits,
-            false,
+            None,
         )
     }
 
@@ -93,7 +105,7 @@ impl PythonBackend {
         device_id: usize,
         config: PythonBackendConfig,
         serving_limits: ServingLimits,
-        inline: bool,
+        process_group: Option<ProcessGroupPosition>,
     ) -> Result<Self, BackendError> {
         let (pool, classifier, model_type) = match model_type {
             ModelType::Embedding(pool) => (pool, false, "embedding"),
@@ -115,8 +127,9 @@ impl PythonBackend {
                 device_id,
                 config_json: parsed.config_json,
                 serving_limits,
+                process_group: process_group.unwrap_or(ProcessGroupPosition::SINGLE),
             },
-            inline,
+            process_group.is_some(),
         )?;
         Ok(Self {
             executor,
@@ -411,7 +424,7 @@ def create_executor(**kwargs):
                         config: Some(config.to_string()),
                     },
                     serving_limits(),
-                    inline,
+                    inline.then_some(ProcessGroupPosition::SINGLE),
                 )
                 .unwrap();
                 for _ in 0..2 {

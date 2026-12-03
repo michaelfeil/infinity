@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 from importlib import import_module
 from importlib.metadata import entry_points
+from inspect import Parameter, signature
 from types import ModuleType
 from typing import Any, Callable
 
@@ -22,6 +24,28 @@ def load_factory(selector: str | None = None) -> Callable[..., Any]:
     """
 
     return _load_plugin(selector)[0]
+
+
+def load_factory_for_group(
+    selector: str | None, process_group_index: int, process_group_count: int
+) -> Callable[..., Any]:
+    """Bind placement keywords explicitly requested by a protocol-1 factory."""
+    factory = load_factory(selector)
+    try:
+        parameters = signature(factory).parameters
+    except (TypeError, ValueError):
+        return factory
+    placement = {
+        "process_group_index": process_group_index,
+        "process_group_count": process_group_count,
+    }
+    keywords = {
+        name: value
+        for name, value in placement.items()
+        if name in parameters
+        and parameters[name].kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+    }
+    return partial(factory, **keywords) if keywords else factory
 
 
 def _load_plugin(selector: str | None) -> tuple[Callable[..., Any], ModuleType]:

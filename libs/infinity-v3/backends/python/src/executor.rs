@@ -18,6 +18,7 @@ pub(crate) struct ExecutorConfig {
     pub device_id: usize,
     pub config_json: String,
     pub serving_limits: ServingLimits,
+    pub process_group: crate::ProcessGroupPosition,
 }
 
 /// Factory completion is separate from inference's numpy response envelope.
@@ -59,7 +60,7 @@ impl Executor {
         Python::initialize();
         let (inner, receiver) = Python::attach(|py| {
             add_python_paths(py);
-            let factory = load_factory(py, config.selector)?;
+            let factory = load_factory(py, config.selector, config.process_group)?;
             let kwargs = PyDict::new(py);
             kwargs
                 .set_item(
@@ -257,16 +258,27 @@ pub(crate) fn discover_capabilities(
 fn load_factory<'py>(
     py: Python<'py>,
     selector: Option<String>,
+    position: crate::ProcessGroupPosition,
 ) -> Result<Bound<'py, PyAny>, BackendError> {
     let discovery = PyModule::import(py, "infinity_v3_python.discovery").map_err(|error| {
         BackendError::Start(format!(
             "Could not import infinity_v3_python; install the Python backend package or set INFINITY_PYTHONPATH: {error}"
         ))
     })?;
-    discovery
-        .getattr("load_factory")
-        .and_then(|function| function.call1((selector,)))
-        .map_err(|error| BackendError::Start(format!("Could not load Python backend: {error}")))
+    if discovery
+        .hasattr("load_factory_for_group")
+        .map_err(start_error)?
+    {
+        discovery
+            .getattr("load_factory_for_group")
+            .and_then(|function| function.call1((selector, position.index, position.count)))
+    } else {
+        // Older protocol-1 Python packages expose only the original loader.
+        discovery
+            .getattr("load_factory")
+            .and_then(|function| function.call1((selector,)))
+    }
+    .map_err(|error| BackendError::Start(format!("Could not load Python backend: {error}")))
 }
 
 pub(crate) fn add_python_paths(py: Python<'_>) {
@@ -343,6 +355,7 @@ mod tests {
             pooling: "mean".into(),
             device_id: device,
             config_json: "{}".into(),
+            process_group: crate::ProcessGroupPosition::SINGLE,
             serving_limits: ServingLimits::new(8192, 512, Some(16)).unwrap(),
         }
     }

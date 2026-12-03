@@ -84,6 +84,14 @@ before exec. The existing router device selection indexes the concatenated
 groups in order. The example maps global replicas 0 and 1 to child 0 and
 global replica 2 to child 1.
 
+Executor factories can declare either or both optional keyword parameters
+`process_group_index` and `process_group_count`. The index is the zero-based
+position in the model's ordered group list and the count is the full list
+length, even when only selected devices are served. Every executor in a child
+receives the same pair. The default single group receives `(0, 1)`.
+Declare the desired keywords explicitly to opt in; a catch-all `**kwargs`
+alone preserves the existing factory arguments.
+
 The router and worker block on iceoryx2 event notifications. Inference
 uses bounded binary frames with contiguous token and float arrays written
 directly into shared-memory loans. The child reads aligned input arrays
