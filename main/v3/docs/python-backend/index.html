@@ -1266,7 +1266,7 @@ The response is one contiguous <code>float32</code> numpy array.</p>
 Each dedicated replica thread in the child receives batches over iceoryx2
 and calls the Python executor on that same thread. The factory, health checks,
 and close run with the same thread state. Infinity retains admission and
-batching in the router. The Python factory and response API stay the same.</p>
+batching in the router.</p>
 <p>A plugin can export a module-level <code>process_groups(config_json)</code> hook when it
 needs a different process layout. Return <code>None</code> for the default or a nonempty
 list with one entry per child. Each entry can supply an <code>env</code> mapping of string
@@ -1288,6 +1288,14 @@ the hook free of accelerator initialization, and initialize the runtime in
 before exec. The existing router device selection indexes the concatenated
 groups in order. The example maps global replicas 0 and 1 to child 0 and
 global replica 2 to child 1.</p>
+<p>Every executor factory receives <code>process_group_index</code> and <code>process_group_count</code>. The index is the zero-based
+position in the model's ordered group list and the count is the full list
+length, even when only selected devices are served. Every executor in a child
+receives the same pair. The default single group receives <code>(0, 1)</code>.
+The plugin protocol version remains 1. Factories with fixed signatures must add
+both parameters or accept <code>**kwargs</code> to work with the updated router.
+If a factory forwards its keywords to a fixed-signature constructor, consume the
+placement fields before forwarding.</p>
 <p>The router and worker block on iceoryx2 event notifications. Inference
 uses bounded binary frames with contiguous token and float arrays written
 directly into shared-memory loans. The child reads aligned input arrays
@@ -1332,6 +1340,8 @@ while developing the plugin.</p>
 <li><code>model_type</code>: <code>embedding</code> or <code>classifier</code></li>
 <li><code>pooling</code>: <code>cls</code>, <code>mean</code>, <code>last_token</code>, or <code>splade</code></li>
 <li><code>device_id</code>: replica/device ordinal</li>
+<li><code>process_group_index</code>: zero-based process group position for this model</li>
+<li><code>process_group_count</code>: total number of process groups for this model</li>
 <li><code>config_json</code>: the <code>--python-config</code> JSON string</li>
 <li><code>serving_limits</code>: resolved <code>max_input_length</code> (effective sequence length),
   <code>max_batch_tokens</code>, and <code>max_batch_requests</code> (<code>None</code> when uncapped)</li>
