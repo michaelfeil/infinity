@@ -51,6 +51,62 @@ buffers alive while the request is queued. Treat the arrays as read-only.
 The plugin owns model loading, device placement, and model-specific preprocessing.
 The response is one contiguous `float32` numpy array.
 
+## Python worker processes on Linux
+
+The Linux router starts one fresh child per Python-backed model by default.
+Each dedicated replica thread in the child receives batches over iceoryx2
+and calls the Python executor on that same thread. The factory, health checks,
+and close run with the same thread state. Infinity retains admission and
+batching in the router. The Python factory and response API stay the same.
+
+A plugin can export a module-level `process_groups(config_json)` hook when it
+needs a different process layout. Return `None` for the default or a nonempty
+list with one entry per child. Each entry can supply an `env` mapping of string
+environment overrides and an ordered `devices` list of local device IDs.
+Omit `devices` to discover the group's devices using the existing
+`capabilities` hook in the child. An explicit list is checked against the
+child's reported device count, which defaults to one for plugins without a
+`capabilities` hook. Put devices that share a runtime or physical
+accelerator in the same group.
+
+```python
+def process_groups(config_json):
+    return [
+        {"env": {"MY_BACKEND_VISIBLE_DEVICES": "0"}, "devices": [0, 1]},
+        {"env": {"MY_BACKEND_VISIBLE_DEVICES": "1"}, "devices": [0]},
+    ]
+```
+
+The router imports the plugin to look up this hook. Keep the module import and
+the hook free of accelerator initialization, and initialize the runtime in
+`capabilities` or the factory inside the child. Environment overrides are applied
+before exec. The existing router device selection indexes the concatenated
+groups in order. The example maps global replicas 0 and 1 to child 0 and
+global replica 2 to child 1.
+
+The router and worker block on iceoryx2 event notifications. Inference
+uses bounded binary frames with contiguous token and float arrays written
+directly into shared-memory loans. The child reads aligned input arrays
+from the loan and widens or pads directly into the executor's owned buffers.
+The router reserves host result memory before copying response rows out of the
+loan. Startup metadata and typed errors use MessagePack. Request frames are
+limited to 64 MiB and response frames to 256 MiB. The response cap accommodates
+16,384 tokens at width 3,072 in float32 plus framing. An over-limit batch
+returns HTTP 429 and the replica remains available.
+
+iceoryx2 grows each replica's shared-memory segments on demand. The single
+response buffer can round up to 512 MiB with headers and power-of-two sizing.
+For deployments where both request and response frames can approach their
+limits, budget 2 GiB of `/dev/shm` per active replica to cover concurrent
+request storage, segment growth, and IPC metadata. Add space for other
+shared-memory users in the same container.
+
+Inference RPCs have a one-minute deadline. Startup and warmup RPCs keep their
+one-hour deadline. If a child exits or times out during inference, the router
+reaps it and retires its replicas. Surviving children continue serving.
+Shutdown wakes pending IPC calls. Other operating systems use the in-process
+Python backend.
+
 ## Plugin contract
 
 Install the `infinity-v3-python` package. It provides the protocol constants and

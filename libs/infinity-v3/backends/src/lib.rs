@@ -1,7 +1,7 @@
 mod dtype;
 
 use hf_hub::api::tokio::{ApiError, ApiRepo};
-use infinity_v3_backend_core::{Backend as CoreBackend, Inference};
+use infinity_v3_backend_core::{Backend as CoreBackend, Inference, ShutdownHandle};
 use infinity_v3_config::{DynamicQuantization, DynamicQuantizationScope};
 use std::cmp::{max, min};
 use std::path::PathBuf;
@@ -47,6 +47,103 @@ impl Default for DeviceCapabilities {
         }
     }
 }
+
+/// Validated replica placement for a single model.
+#[derive(Debug)]
+pub struct BackendPlacement {
+    pub capabilities: DeviceCapabilities,
+    #[cfg(all(feature = "python-backend", target_os = "linux"))]
+    children: Option<infinity_v3_backend_python::process::Placement>,
+}
+
+impl BackendPlacement {
+    pub fn discover(
+        kind: BackendKind,
+        device: TorchDevice,
+        python: &PythonBackendConfig,
+    ) -> Result<Self, BackendError> {
+        #[cfg(all(feature = "python-backend", target_os = "linux"))]
+        if kind == BackendKind::PythonBackend {
+            let children = infinity_v3_backend_python::process::Placement::discover(python)?;
+            return Ok(Self {
+                capabilities: DeviceCapabilities {
+                    visible_device_count: children.replicas.len(),
+                    supports_replication: children.supports_replication,
+                },
+                children: Some(children),
+            });
+        }
+        Ok(Self {
+            capabilities: kind.device_capabilities(device, python)?,
+            #[cfg(all(feature = "python-backend", target_os = "linux"))]
+            children: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn initialize(
+        &self,
+        model_path: PathBuf,
+        api_repo: Option<Arc<ApiRepo>>,
+        dtype: DType,
+        model_type: ModelType,
+        dense_path: Option<String>,
+        device_id: usize,
+        dynamic_quantization: DynamicQuantization,
+        dynamic_quantization_scope: DynamicQuantizationScope,
+        kind: BackendKind,
+        torch_device: TorchDevice,
+        python: PythonBackendConfig,
+        runtime_limits: ServingLimits,
+    ) -> Result<Backend, BackendError> {
+        #[cfg(all(feature = "python-backend", target_os = "linux"))]
+        if let Some(children) = &self.children {
+            validate_dynamic_quantization_request(
+                dynamic_quantization,
+                dynamic_quantization_scope,
+                kind,
+                &dtype,
+                torch_device,
+            )?;
+            let replica = children.replicas.get(device_id).cloned().ok_or_else(|| {
+                BackendError::Start(format!("Python replica {device_id} was not discovered"))
+            })?;
+            prepare_python_weights(api_repo, dense_path).await?;
+            let local_type = model_type.clone();
+            let backend = tokio::task::spawn_blocking(move || {
+                replica.initialize(
+                    model_path,
+                    dtype.to_string(),
+                    local_type,
+                    python,
+                    runtime_limits,
+                )
+            })
+            .await
+            .map_err(|error| BackendError::Start(format!("Python replica failed: {error}")))??;
+            return Ok(Backend::from_backend(Box::new(backend), model_type));
+        }
+
+        Backend::new_selected(
+            model_path,
+            api_repo,
+            dtype,
+            model_type,
+            dense_path,
+            device_id,
+            dynamic_quantization,
+            dynamic_quantization_scope,
+            kind,
+            torch_device,
+            python,
+            runtime_limits,
+        )
+        .await
+    }
+}
+
+#[cfg(all(feature = "python-backend", target_os = "linux"))]
+pub use infinity_v3_backend_python::process::child_from_environment as python_child_from_environment;
 
 /// A completed result or an owned completion handle after dispatch.
 /// Deferred results have already been handed to the bounded completion worker,
@@ -380,8 +477,6 @@ impl Backend {
             torch_device,
         )?;
         kind.ensure_compiled()?;
-        let (backend_sender, backend_receiver) = mpsc::channel(8);
-
         let backend = init_backend(
             model_path,
             api_repo,
@@ -397,6 +492,11 @@ impl Backend {
             runtime_limits,
         )
         .await?;
+        Ok(Self::from_backend(backend, model_type))
+    }
+
+    fn from_backend(backend: Box<dyn CoreBackend + Send>, model_type: ModelType) -> Self {
+        let (backend_sender, backend_receiver) = mpsc::channel(8);
         let radix_mlp_supported = backend.supports_radix_mlp();
         let max_batch_size = backend.max_batch_size();
 
@@ -404,14 +504,14 @@ impl Backend {
         let _backend_thread =
             Arc::new(BackendThread::new(backend, backend_receiver, health_sender));
 
-        Ok(Self {
+        Self {
             backend_sender,
             health_receiver,
             _backend_thread,
             radix_mlp_supported,
             max_batch_size,
             model_type,
-        })
+        }
     }
 
     #[instrument(skip(self))]
@@ -493,9 +593,14 @@ impl Backend {
         receiver.await.map_err(|_| BackendError::Unhealthy)?
     }
 
+    pub fn interrupt(&self) {
+        self._backend_thread.interrupt();
+    }
+
     #[instrument(skip(self))]
     /// Stop the native model worker and drain deferred completions before returning.
     pub async fn shutdown(&self) {
+        self.interrupt();
         let _guard = self._backend_thread.shutdown.lock().await;
         if self._backend_thread.handle.lock().unwrap().is_none() {
             return;
@@ -625,6 +730,25 @@ impl Backend {
     }
 }
 
+#[cfg(feature = "python-backend")]
+async fn prepare_python_weights(
+    api_repo: Option<Arc<ApiRepo>>,
+    dense_path: Option<String>,
+) -> Result<(), BackendError> {
+    if let Some(repo) = api_repo.as_ref() {
+        if download_safetensors(repo.clone()).await.is_err() {
+            tracing::warn!("safetensors weights not found; falling back to pytorch_model.bin");
+            download_file(repo, "pytorch_model.bin")
+                .await
+                .map_err(|e| BackendError::WeightsNotFound(e.to_string()))?;
+        }
+        download_dense_modules(repo, dense_path.clone())
+            .await
+            .map_err(|e| BackendError::WeightsNotFound(e.to_string()))?;
+    }
+    Ok(())
+}
+
 #[allow(unused, clippy::too_many_arguments)]
 async fn init_backend(
     model_path: PathBuf,
@@ -650,19 +774,7 @@ async fn init_backend(
     if kind == BackendKind::PythonBackend {
         #[cfg(feature = "python-backend")]
         {
-            if let Some(repo) = api_repo.as_ref() {
-                if download_safetensors(repo.clone()).await.is_err() {
-                    tracing::warn!(
-                        "safetensors weights not found; falling back to pytorch_model.bin"
-                    );
-                    download_file(repo, "pytorch_model.bin")
-                        .await
-                        .map_err(|e| BackendError::WeightsNotFound(e.to_string()))?;
-                }
-                download_dense_modules(repo, dense_path.clone())
-                    .await
-                    .map_err(|e| BackendError::WeightsNotFound(e.to_string()))?;
-            }
+            prepare_python_weights(api_repo, dense_path).await?;
             let path = model_path.clone();
             let dtype = dtype.to_string();
             let backend = tokio::task::spawn_blocking(move || {
@@ -850,6 +962,7 @@ fn deliver<T: Send + 'static>(
 
 #[derive(Debug)]
 struct BackendThread {
+    shutdown_handle: Option<Arc<dyn ShutdownHandle>>,
     handle: std::sync::Mutex<Option<JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<()>,
 }
@@ -860,6 +973,7 @@ impl BackendThread {
         mut backend_receiver: mpsc::Receiver<BackendCommand>,
         health_sender: watch::Sender<bool>,
     ) -> Self {
+        let shutdown_handle = backend.shutdown_handle();
         let handle = std::thread::spawn(move || {
             let mut completion = None;
             while let Some(cmd) = backend_receiver.blocking_recv() {
@@ -918,14 +1032,22 @@ impl BackendThread {
             drop(completion);
         });
         Self {
+            shutdown_handle,
             handle: std::sync::Mutex::new(Some(handle)),
             shutdown: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn interrupt(&self) {
+        if let Some(handle) = &self.shutdown_handle {
+            handle.interrupt();
         }
     }
 }
 
 impl Drop for BackendThread {
     fn drop(&mut self) {
+        self.interrupt();
         if let Some(handle) = self.handle.get_mut().unwrap().take() {
             if handle.join().is_err() {
                 tracing::error!("Native backend worker panicked");

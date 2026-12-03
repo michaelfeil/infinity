@@ -40,6 +40,10 @@ impl ResponseEnvelope {
         Ok((envelope, receiver))
     }
 
+    pub(crate) fn fail(&mut self, error: PyErr) -> PyResult<()> {
+        self.complete(Err(error))
+    }
+
     fn complete(&mut self, result: ForwardResult) -> PyResult<()> {
         let sender = self
             .sender
@@ -137,8 +141,7 @@ impl ResponseEnvelope {
     }
 
     fn set_exception(&mut self, error: Bound<'_, PyAny>) -> PyResult<()> {
-        let error = PyErr::from_value(error);
-        self.complete(Err(error))
+        self.fail(PyErr::from_value(error))
     }
 }
 

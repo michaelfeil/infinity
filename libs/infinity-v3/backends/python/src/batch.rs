@@ -30,61 +30,37 @@ struct PaddedInputOwner {
 
 impl PaddedInputs {
     pub(crate) fn to_python<'py>(
-        inputs: Arc<Self>,
+        self: &Arc<Self>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let owner = Bound::new(
             py,
             PaddedInputOwner {
-                _inputs: inputs.clone(),
+                _inputs: self.clone(),
             },
         )?
         .into_any();
         let payload = PyDict::new(py);
-        payload.set_item("batch_size", inputs.batch_size)?;
-        payload.set_item("seq_len", inputs.seq_len)?;
-        payload.set_item("input_ids", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.input_ids[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("attention_mask", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.attention_mask[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("token_type_ids", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.token_type_ids[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("position_ids", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.position_ids[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("lengths", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.lengths[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("pooled_indices", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.pooled_indices[..]),
-                owner.clone(),
-            )
-        })?;
-        payload.set_item("raw_indices", unsafe {
-            PyArray1::borrow_from_array(
-                &numpy::ndarray::ArrayView1::from(&inputs.raw_indices[..]),
-                owner,
-            )
-        })?;
+        payload.set_item("batch_size", self.batch_size)?;
+        payload.set_item("seq_len", self.seq_len)?;
+        for (name, values) in [
+            ("input_ids", &self.input_ids),
+            ("attention_mask", &self.attention_mask),
+            ("token_type_ids", &self.token_type_ids),
+            ("position_ids", &self.position_ids),
+            ("lengths", &self.lengths),
+            ("pooled_indices", &self.pooled_indices),
+            ("raw_indices", &self.raw_indices),
+        ] {
+            // SAFETY: the NumPy base owns the immutable Rust buffers.
+            let view = unsafe {
+                PyArray1::borrow_from_array(
+                    &numpy::ndarray::ArrayView1::from(values.as_slice()),
+                    owner.clone(),
+                )
+            };
+            payload.set_item(name, view)?;
+        }
         Ok(payload)
     }
 
@@ -106,20 +82,10 @@ impl PaddedInputs {
     }
 }
 
-pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
-    if batch.cumulative_seq_lengths.len() < 2 {
+fn validate_text_layout(batch: &Batch) -> Result<(), BackendError> {
+    if batch.multimodal.iter().any(Option::is_some) {
         return Err(BackendError::Inference(
-            "Python backend batch has no sequences".into(),
-        ));
-    }
-    if batch.cumulative_seq_lengths.first() != Some(&0) {
-        return Err(BackendError::Inference(
-            "Python backend batch cumulative lengths must start at zero".into(),
-        ));
-    }
-    if !batch.multimodal.is_empty() && batch.multimodal.iter().any(Option::is_some) {
-        return Err(BackendError::Inference(
-            "Python backend backend does not support multimodal inputs".into(),
+            "Python backend does not support multimodal inputs".into(),
         ));
     }
     if batch.compact_input_ids.is_some()
@@ -128,104 +94,123 @@ pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
         || batch.scatter_unfold.is_some()
     {
         return Err(BackendError::Inference(
-            "Python backend backend does not support folded/compact token layouts".into(),
+            "Python backend does not support folded/compact token layouts".into(),
         ));
     }
-    let tokens = batch.input_ids.len();
-    if batch.token_type_ids.len() != tokens || batch.position_ids.len() != tokens {
-        return Err(BackendError::Inference(
-            "Python backend batch tensor lengths disagree".into(),
-        ));
+    Ok(())
+}
+
+/// Text inputs may borrow the local Batch or the aligned request loan.
+pub(crate) struct PackedInputs<'a> {
+    pub input_ids: &'a [u32],
+    pub token_type_ids: &'a [u32],
+    pub position_ids: &'a [u32],
+    pub cumulative_seq_lengths: &'a [u32],
+    pub pooled_indices: &'a [u32],
+    pub raw_indices: &'a [u32],
+}
+
+impl<'a> TryFrom<&'a Batch> for PackedInputs<'a> {
+    type Error = BackendError;
+
+    fn try_from(batch: &'a Batch) -> Result<Self, Self::Error> {
+        validate_text_layout(batch)?;
+        Ok(Self {
+            input_ids: &batch.input_ids,
+            token_type_ids: &batch.token_type_ids,
+            position_ids: &batch.position_ids,
+            cumulative_seq_lengths: &batch.cumulative_seq_lengths,
+            pooled_indices: &batch.pooled_indices,
+            raw_indices: &batch.raw_indices,
+        })
     }
-    let mut previous = 0_u32;
-    let mut lengths = Vec::with_capacity(batch.cumulative_seq_lengths.len() - 1);
-    for &end in batch.cumulative_seq_lengths.iter().skip(1) {
-        if end < previous || end as usize > tokens {
-            return Err(BackendError::Inference(
-                "Python backend batch cumulative lengths are invalid".into(),
+}
+
+pub(crate) fn pad_batch(batch: &Batch) -> Result<PaddedInputs, BackendError> {
+    PackedInputs::try_from(batch)?.pad()
+}
+
+impl PackedInputs<'_> {
+    pub(crate) fn pad(self) -> Result<PaddedInputs, BackendError> {
+        let Self {
+            input_ids,
+            token_type_ids,
+            position_ids,
+            cumulative_seq_lengths: offsets,
+            pooled_indices,
+            raw_indices,
+        } = self;
+        let invalid = |message: &str| BackendError::Inference(message.into());
+        if offsets.len() < 2 || offsets.first() != Some(&0) {
+            return Err(invalid(
+                "Python backend requires sequences with offsets starting at zero",
             ));
         }
-        lengths.push((end - previous) as usize);
-        previous = end;
-    }
-    let seq_len = lengths.iter().copied().max().unwrap_or(0);
-    if seq_len == 0 {
-        return Err(BackendError::Inference(
-            "Python backend batch contains an empty sequence".into(),
-        ));
-    }
-    let batch_size = lengths.len();
-    for index in batch.pooled_indices.iter().chain(&batch.raw_indices) {
-        if *index as usize >= batch_size {
-            return Err(BackendError::Inference(
-                "Python backend output index is out of range".into(),
-            ));
+        let tokens = input_ids.len();
+        if token_type_ids.len() != tokens || position_ids.len() != tokens {
+            return Err(invalid("Python backend batch tensor lengths disagree"));
         }
-    }
-    let total = batch_size.checked_mul(seq_len).ok_or_else(|| {
-        BackendError::Inference("Python backend padded batch size overflow".into())
-    })?;
-    let mut input_ids = vec![0_i64; total];
-    let mut attention_mask = vec![0_i64; total];
-    let mut token_type_ids = vec![0_i64; total];
-    let mut position_ids = vec![0_i64; total];
-    let mut source_offset = 0usize;
-    for (row, &length) in lengths.iter().enumerate() {
-        let target_offset = row
+        let batch_size = offsets.len() - 1;
+        let lengths = offsets
+            .windows(2)
+            .map(|range| {
+                range[1]
+                    .checked_sub(range[0])
+                    .filter(|_| range[1] as usize <= tokens)
+                    .map(i64::from)
+                    .ok_or_else(|| invalid("Python backend batch cumulative lengths are invalid"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let seq_len = lengths.iter().copied().max().unwrap_or_default() as usize;
+        if seq_len == 0 {
+            return Err(invalid("Python backend batch contains an empty sequence"));
+        }
+        if pooled_indices
+            .iter()
+            .chain(raw_indices)
+            .any(|&index| index as usize >= batch_size)
+        {
+            return Err(invalid("Python backend output index is out of range"));
+        }
+        let total = batch_size
             .checked_mul(seq_len)
-            .ok_or_else(|| BackendError::Inference("Python backend row offset overflow".into()))?;
-        for column in 0..length {
-            let source = source_offset + column;
-            let target = target_offset + column;
-            let input_id = batch.input_ids.get(source).ok_or_else(|| {
-                BackendError::Inference("Python backend input token is missing".into())
-            })?;
-            let token_type = batch.token_type_ids.get(source).ok_or_else(|| {
-                BackendError::Inference("Python backend token type is missing".into())
-            })?;
-            let position = batch.position_ids.get(source).ok_or_else(|| {
-                BackendError::Inference("Python backend position is missing".into())
-            })?;
-            let target_input = input_ids.get_mut(target).ok_or_else(|| {
-                BackendError::Inference("Python backend input slot is missing".into())
-            })?;
-            let target_type = token_type_ids.get_mut(target).ok_or_else(|| {
-                BackendError::Inference("Python backend type slot is missing".into())
-            })?;
-            let target_position = position_ids.get_mut(target).ok_or_else(|| {
-                BackendError::Inference("Python backend position slot is missing".into())
-            })?;
-            let target_mask = attention_mask.get_mut(target).ok_or_else(|| {
-                BackendError::Inference("Python backend mask slot is missing".into())
-            })?;
-            *target_input = i64::from(*input_id);
-            *target_type = i64::from(*token_type);
-            *target_position = i64::from(*position);
-            *target_mask = 1;
+            .ok_or_else(|| invalid("Python backend padded batch size overflow"))?;
+        let [mut ids, mut types, mut positions, mut attention_mask] =
+            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for values in [&mut ids, &mut types, &mut positions, &mut attention_mask] {
+            values
+                .try_reserve_exact(total)
+                .map_err(|error| BackendError::Overloaded(error.to_string()))?;
         }
-        source_offset = source_offset.checked_add(length).ok_or_else(|| {
-            BackendError::Inference("Python backend source offset overflow".into())
-        })?;
+        for range in offsets.windows(2) {
+            let start = range[0] as usize;
+            let end = range[1] as usize;
+            let row_start = attention_mask.len();
+            let row_end = row_start + seq_len;
+            // Offsets and all three source lengths were validated above.
+            for (src, dst) in [
+                (input_ids, &mut ids),
+                (token_type_ids, &mut types),
+                (position_ids, &mut positions),
+            ] {
+                dst.extend(src[start..end].iter().copied().map(i64::from));
+                dst.resize(row_end, 0);
+            }
+            attention_mask.resize(row_start + (end - start), 1);
+            attention_mask.resize(row_end, 0);
+        }
+        Ok(PaddedInputs {
+            batch_size,
+            seq_len,
+            input_ids: ids,
+            attention_mask,
+            token_type_ids: types,
+            position_ids: positions,
+            lengths,
+            pooled_indices: pooled_indices.iter().copied().map(i64::from).collect(),
+            raw_indices: raw_indices.iter().copied().map(i64::from).collect(),
+        })
     }
-    Ok(PaddedInputs {
-        batch_size,
-        seq_len,
-        input_ids,
-        attention_mask,
-        token_type_ids,
-        position_ids,
-        lengths: lengths.iter().map(|&length| length as i64).collect(),
-        pooled_indices: batch
-            .pooled_indices
-            .iter()
-            .map(|&index| i64::from(index))
-            .collect(),
-        raw_indices: batch
-            .raw_indices
-            .iter()
-            .map(|&index| i64::from(index))
-            .collect(),
-    })
 }
 
 /// Private, immutable Rust allocation backing shared float rows.
@@ -417,7 +402,7 @@ mod tests {
         let inputs = Arc::new(pad_batch(&batch()).unwrap());
         let input_ptr = inputs.input_ids.as_ptr();
         Python::attach(|py| {
-            let payload = PaddedInputs::to_python(inputs.clone(), py).unwrap();
+            let payload = inputs.to_python(py).unwrap();
             let array = payload
                 .get_item("input_ids")
                 .unwrap()

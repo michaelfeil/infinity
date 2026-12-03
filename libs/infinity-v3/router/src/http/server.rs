@@ -2484,7 +2484,7 @@ pub async fn run(
     metrics::set_global_recorder(recorder).context("Failed to set global recorder")?;
 
     let app = build_router(
-        registry,
+        registry.clone(),
         prom_handle,
         payload_limit,
         api_key,
@@ -2500,7 +2500,10 @@ pub async fn run(
     tracing::info!("Ready");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown::shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown::shutdown_signal().await;
+            registry.interrupt_backends();
+        })
         .await?;
 
     Ok(())
@@ -3243,7 +3246,10 @@ mod multi_model_test {
             config.priority_queue_bonus_ms = bonus;
             config.flex_queue_offset_ms = offset;
             config.max_sequence_length = std::num::NonZeroUsize::new(128);
-            let runtime = Arc::new(initialize_model(config, None, None, &mut None).await?);
+            let runtime = Arc::new(
+                initialize_model(config, None, None, &mut crate::StartupValidation::default())
+                    .await?,
+            );
             let app = build_router(
                 ModelRegistry::new(vec![runtime.clone()])?,
                 PrometheusBuilder::new().build_recorder().handle(),
@@ -3426,8 +3432,12 @@ mod multi_model_test {
         );
         crate::model_registry::validate_configs(&[a.clone(), b.clone()])?;
         assert!(crate::model_registry::validate_configs(&[a.clone(), a.clone()]).is_err());
-        let embedding = Arc::new(initialize_model(a, None, None, &mut None).await?);
-        let reranker = Arc::new(initialize_model(b, None, None, &mut None).await?);
+        let embedding = Arc::new(
+            initialize_model(a, None, None, &mut crate::StartupValidation::default()).await?,
+        );
+        let reranker = Arc::new(
+            initialize_model(b, None, None, &mut crate::StartupValidation::default()).await?,
+        );
         let registry = ModelRegistry::new(vec![embedding.clone(), reranker.clone()])?;
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();

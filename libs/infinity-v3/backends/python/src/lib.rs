@@ -8,6 +8,8 @@
 mod batch;
 mod envelope;
 mod executor;
+#[cfg(target_os = "linux")]
+pub mod process;
 
 use batch::{pack_embeddings, pack_predictions, pad_batch, PaddedInputs};
 use envelope::{OutputSnapshot, ResponseEnvelope};
@@ -73,6 +75,26 @@ impl PythonBackend {
         config: PythonBackendConfig,
         serving_limits: ServingLimits,
     ) -> Result<Self, BackendError> {
+        Self::new_with_dispatch(
+            model_path,
+            dtype,
+            model_type,
+            device_id,
+            config,
+            serving_limits,
+            false,
+        )
+    }
+
+    pub(crate) fn new_with_dispatch(
+        model_path: &Path,
+        dtype: &str,
+        model_type: ModelType,
+        device_id: usize,
+        config: PythonBackendConfig,
+        serving_limits: ServingLimits,
+        inline: bool,
+    ) -> Result<Self, BackendError> {
         let (pool, classifier, model_type) = match model_type {
             ModelType::Embedding(pool) => (pool, false, "embedding"),
             ModelType::Classifier => (Pool::Cls, true, "classifier"),
@@ -83,16 +105,19 @@ impl PythonBackend {
             }
         };
         let parsed = parse_config(&config)?;
-        let executor = Executor::new(ExecutorConfig {
-            selector: parsed.selector,
-            model_path: model_path.to_owned(),
-            dtype: dtype.to_owned(),
-            model_type: model_type.to_owned(),
-            pooling: pool.to_string(),
-            device_id,
-            config_json: parsed.config_json,
-            serving_limits,
-        })?;
+        let executor = Executor::new(
+            ExecutorConfig {
+                selector: parsed.selector,
+                model_path: model_path.to_owned(),
+                dtype: dtype.to_owned(),
+                model_type: model_type.to_owned(),
+                pooling: pool.to_string(),
+                device_id,
+                config_json: parsed.config_json,
+                serving_limits,
+            },
+            inline,
+        )?;
         Ok(Self {
             executor,
             classifier,
@@ -108,14 +133,12 @@ impl PythonBackend {
         executor::discover_capabilities(parsed.selector, &parsed.config_json)
     }
 
-    fn submit(
+    fn submit<T: Send + 'static>(
         &self,
         route: &str,
         inputs: Arc<PaddedInputs>,
-        complete: impl FnOnce(OutputSnapshot, &PaddedInputs) -> Result<InferenceResult, BackendError>
-            + Send
-            + 'static,
-    ) -> Result<Inference<InferenceResult>, BackendError> {
+        complete: impl FnOnce(OutputSnapshot, &PaddedInputs) -> Result<T, BackendError> + Send + 'static,
+    ) -> Result<Inference<T>, BackendError> {
         let permit =
             self.admission.clone().try_acquire_owned().map_err(|_| {
                 BackendError::Overloaded("Python backend pending queue is full".into())
@@ -123,13 +146,13 @@ impl PythonBackend {
         let receiver = Python::attach(|py| {
             let (envelope, receiver) = ResponseEnvelope::channel(py, Some(permit))
                 .map_err(|error| BackendError::Inference(error.to_string()))?;
-            let payload = PaddedInputs::to_python(inputs.clone(), py)
+            let payload = inputs
+                .to_python(py)
                 .map_err(|error| BackendError::Inference(error.to_string()))?;
             self.executor
                 .submit(py, route, envelope, payload)
                 .map(|_| receiver)
         })?;
-        let owned = inputs.clone();
         Ok(Inference::Queued(Box::new(move || {
             let result = receiver
                 .blocking_recv()
@@ -157,57 +180,49 @@ impl PythonBackend {
                         )
                     })
                 })?;
-            complete(result, &owned)
+            complete(result, &inputs)
         })))
     }
-}
-
-enum InferenceResult {
-    Embeddings(Embeddings),
-    Predictions(Predictions),
-}
-
-impl Backend for PythonBackend {
-    fn submit_embed(&self, batch: Batch) -> Result<Inference<Embeddings>, BackendError> {
+    pub(crate) fn submit_padded_embed(
+        &self,
+        inputs: PaddedInputs,
+    ) -> Result<Inference<Embeddings>, BackendError> {
         if self.classifier {
             return Err(BackendError::Inference(
                 "Python checkpoint is a classifier".into(),
             ));
         }
-        let inputs = Arc::new(pad_batch(&batch)?);
         if inputs.pooled_indices.is_empty() && inputs.raw_indices.is_empty() {
             return Err(BackendError::Inference(
                 "Python embedding batch has no requested rows".into(),
             ));
         }
-        self.submit("embed", inputs, |output, inputs| {
-            pack_embeddings(output, inputs).map(InferenceResult::Embeddings)
-        })?
-        .try_map(|result| match result {
-            InferenceResult::Embeddings(value) => Ok(value),
-            InferenceResult::Predictions(_) => Err(BackendError::Inference(
-                "Python backend returned predictions for an embedding request".into(),
-            )),
-        })
+        self.submit("embed", Arc::new(inputs), pack_embeddings)
     }
 
-    fn submit_predict(&self, batch: Batch) -> Result<Inference<Predictions>, BackendError> {
+    pub(crate) fn submit_padded_predict(
+        &self,
+        inputs: PaddedInputs,
+    ) -> Result<Inference<Predictions>, BackendError> {
         if !self.classifier {
             return Err(BackendError::Inference(
                 "Python checkpoint has no classification head".into(),
             ));
         }
-        let inputs = Arc::new(pad_batch(&batch)?);
-        self.submit("predict", inputs, |output, inputs| {
+        self.submit("predict", Arc::new(inputs), |output, inputs| {
             let pool = infinity_v3_backend_core::result_memory::global_pool()?;
-            pack_predictions(output, inputs, &pool).map(InferenceResult::Predictions)
-        })?
-        .try_map(|result| match result {
-            InferenceResult::Predictions(value) => Ok(value),
-            InferenceResult::Embeddings(_) => Err(BackendError::Inference(
-                "Python backend returned embeddings for a prediction request".into(),
-            )),
+            pack_predictions(output, inputs, &pool)
         })
+    }
+}
+
+impl Backend for PythonBackend {
+    fn submit_embed(&self, batch: Batch) -> Result<Inference<Embeddings>, BackendError> {
+        self.submit_padded_embed(pad_batch(&batch)?)
+    }
+
+    fn submit_predict(&self, batch: Batch) -> Result<Inference<Predictions>, BackendError> {
+        self.submit_padded_predict(pad_batch(&batch)?)
     }
 
     fn submit_predict_tokens(
@@ -368,6 +383,7 @@ class Executor:
         self.last_response = response
         if self.memory:
             response.set_exception(MemoryError("result budget exhausted"))
+            raise RuntimeError("exception after completion")
         else:
             raise RuntimeError("queue is full")
     def healthy(self):
@@ -379,29 +395,33 @@ def create_executor(**kwargs):
     return Executor(json.loads(kwargs["config_json"])["memory"])
 "#,
         );
-        for (memory, expected) in [(false, "queue is full"), (true, "result budget exhausted")] {
-            let config = serde_json::json!({
-                "backend": "_infinity_submit_error_test:create_executor",
-                "memory": memory,
-            });
-            let backend = PythonBackend::new(
-                Path::new("."),
-                "float32",
-                ModelType::Embedding(Pool::Mean),
-                0,
-                PythonBackendConfig {
-                    config: Some(config.to_string()),
-                },
-                serving_limits(),
-            )
-            .unwrap();
-            for _ in 0..2 {
-                let result = backend.submit_embed(batch()).unwrap().complete();
-                assert!(matches!(result, Err(BackendError::Overloaded(message))
-                if message.contains(expected)));
-                assert_eq!(backend.admission.available_permits(), 1);
+        for inline in [false, true] {
+            for (memory, expected) in [(false, "queue is full"), (true, "result budget exhausted")]
+            {
+                let config = serde_json::json!({
+                    "backend": "_infinity_submit_error_test:create_executor",
+                    "memory": memory,
+                });
+                let backend = PythonBackend::new_with_dispatch(
+                    Path::new("."),
+                    "float32",
+                    ModelType::Embedding(Pool::Mean),
+                    0,
+                    PythonBackendConfig {
+                        config: Some(config.to_string()),
+                    },
+                    serving_limits(),
+                    inline,
+                )
+                .unwrap();
+                for _ in 0..2 {
+                    let result = backend.submit_embed(batch()).unwrap().complete();
+                    assert!(matches!(result, Err(BackendError::Overloaded(message))
+                    if message.contains(expected)));
+                    assert_eq!(backend.admission.available_permits(), 1);
+                }
+                backend.shutdown();
             }
-            backend.shutdown();
         }
     }
 

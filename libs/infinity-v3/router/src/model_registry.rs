@@ -12,9 +12,12 @@ pub struct ModelRegistry {
     names: Arc<HashMap<String, usize>>,
 }
 
-pub(crate) fn validate_configs(configs: &[ModelSettings]) -> Result<()> {
+pub(crate) fn validate_configs(
+    configs: &[ModelSettings],
+) -> Result<std::collections::VecDeque<infinity_v3_backend::BackendPlacement>> {
     ensure!(!configs.is_empty(), "At least one model is required");
     let mut names = HashSet::new();
+    let mut placements = std::collections::VecDeque::with_capacity(configs.len());
     for config in configs {
         ensure!(
             !config.model_id.trim().is_empty(),
@@ -69,15 +72,15 @@ pub(crate) fn validate_configs(configs: &[ModelSettings]) -> Result<()> {
             .ensure_compiled()
             .with_context(|| format!("Model {name}"))?;
         let torch = config.backend_kind.resolve_device(config.torch_device)?;
-        let capabilities = config
-            .backend_kind
-            .device_capabilities(
-                torch,
-                &infinity_v3_backend::PythonBackendConfig {
-                    config: config.python_config.clone(),
-                },
-            )
-            .with_context(|| format!("Model {name}"))?;
+        let placement = infinity_v3_backend::BackendPlacement::discover(
+            config.backend_kind,
+            torch,
+            &infinity_v3_backend::PythonBackendConfig {
+                config: config.python_config.clone(),
+            },
+        )
+        .with_context(|| format!("Model {name}"))?;
+        let capabilities = placement.capabilities;
         if configs.len() > 1 && capabilities.supports_replication {
             ensure!(config.device_id.is_some() || config.backend_device_ids.is_some(), "Model {name}: multi-model replicated deployments require explicit device-id or backend-device-ids");
         }
@@ -92,8 +95,9 @@ pub(crate) fn validate_configs(configs: &[ModelSettings]) -> Result<()> {
                 "Model {name}: CPU does not support backend-device-ids"
             );
         }
+        placements.push_back(placement);
     }
-    Ok(())
+    Ok(placements)
 }
 
 impl ModelRegistry {
@@ -145,7 +149,14 @@ impl ModelRegistry {
             .into_iter()
             .all(|healthy| healthy)
     }
+    pub(crate) fn interrupt_backends(&self) {
+        for model in self.models.iter() {
+            model.infer.interrupt_backend();
+        }
+    }
+
     pub async fn shutdown(&self) {
+        self.interrupt_backends();
         for model in self.models.iter() {
             model.shutdown().await;
         }

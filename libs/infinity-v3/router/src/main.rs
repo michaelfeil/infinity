@@ -569,6 +569,10 @@ fn args_from_matches(matches: &clap::ArgMatches) -> Result<Args> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(feature = "python-backend", target_os = "linux"))]
+    if let Some(result) = infinity_v3_backend::python_child_from_environment() {
+        return result.map_err(Into::into);
+    }
     // Pattern match configuration
     let args = args_from_matches(&command_with_environment().get_matches())?;
     infinity_v3_config::validate_retired_dynamic_quantization_env(|name| std::env::var_os(name))

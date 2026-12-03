@@ -123,7 +123,14 @@ impl BackendPool {
         }
     }
 
+    pub fn interrupt(&self) {
+        for backend in &self.inner.backends {
+            backend.interrupt();
+        }
+    }
+
     pub fn close(&self) {
+        self.interrupt();
         let mut state = self.inner.state.lock().unwrap();
         state.closed = true;
         self.inner.signal(&state);
@@ -245,7 +252,7 @@ impl BackendPool {
                 execution.finish(0, 0, &result);
             }
             let state = pool.inner.state.lock().unwrap();
-            if state.closed || state.healthy() != state.replicas.len() {
+            if state.closed || state.healthy() == 0 {
                 Err(BackendError::Unhealthy)
             } else {
                 Ok(())
@@ -439,6 +446,9 @@ impl Execution {
             if !self.released && !state.closed {
                 state.idle.push_back(self.id);
             }
+        } else if matches!(result, Err(BackendError::ReplicaLost)) {
+            state.closed |= state.healthy() == 0;
+            tracing::warn!(replica = self.id, "Removed an exited process replica");
         } else {
             state.closed = true;
             tracing::error!(

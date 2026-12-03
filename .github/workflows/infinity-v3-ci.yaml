@@ -159,14 +159,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake protobuf-compiler libssl-dev pkg-config
           python -m pip install ./python
-      - name: Build Python CPU server without LibTorch
-        run: cargo build --locked -p infinity_v3-router --no-default-features --features python-backend,http
       - name: Run Python backend and shared frontend tests
         run: |
           python -m unittest discover -s python/tests -v
           cargo test --locked -p infinity-v3-backend-python -p infinity_v3-backend-core \
             -p infinity_v3-backend -p infinity_v3-core -p infinity_v3-router \
-            --no-default-features --features python-backend,http --lib --bins
+            --no-default-features --features python-backend,http --lib --bins --test python_process
       - name: Check frontend without a compiled backend
         run: cargo check --locked -p infinity_v3-router --no-default-features --features http
       - name: Check Python feature lints
