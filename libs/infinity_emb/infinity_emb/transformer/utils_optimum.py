@@ -89,6 +89,9 @@ def sentence_transformers_pooling(
         for key, value in config.items()
         if key.startswith("pooling_mode_") and value is True
     }
+    # the compact form, e.g. {"pooling_mode": "mean"}, also accepted by sentence-transformers
+    if isinstance(config.get("pooling_mode"), str):
+        modes.add(config["pooling_mode"].removesuffix("_tokens").removesuffix("_token"))
     if modes == {"mean"}:
         return PoolingMethod.mean
     if modes == {"cls"}:
