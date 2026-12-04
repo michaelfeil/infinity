@@ -420,7 +420,7 @@ Supported model families and protocols (LibTorch):
 
 - **Laya**: ModernBERT-based decision checkpoints with `rl_agent_config.json` and trained decision heads. Accepts text or structured state; native conversations are unsupported.
 - **OneJev**, including **Elephant and Mammoth**: Qwen3.5 dense/MoE decision checkpoints using `--decision-protocol onejev`. Supports block-attention question batches and image inputs when the checkpoint includes its vision tower.
-- **Perplexity Decider / Pplx**: [v1.1-27b](https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b) and [flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2). Flash v1.2 supports shared text/images, joint question readouts and calibrated answers. The short model aliases select the protocol automatically.
+- **Perplexity Decider / Pplx** supports v1.1-27B and the standard and Flash v1.2 and v1.3 checkpoints. Use the short model alias or `--decision-protocol pplx`. See the [model catalog](docs/supported-models.md#typed-decisions) for request formats and execution modes.
 - **Rune**: Gemma4-based decision checkpoints using `--decision-protocol rune`.
 - **Clef**: dense Qwen3.5 checkpoints with `joint_head_config.json`, using `--decision-protocol clef`.
 - **D3**: [vllm-sr/d3](https://huggingface.co/vllm-sr/d3), [vllm-sr/d3-mini](https://huggingface.co/vllm-sr/d3-mini), and [vllm-sr/d3-ultra](https://huggingface.co/vllm-sr/d3-ultra), dense Qwen3.5 decision models with code-readout heads. Their short aliases select `--decision-protocol d3` automatically. D3 Ultra supports choice, yes/no, and score decisions with shared text/images/video; see the [model catalog](docs/supported-models.md#typed-decisions) for its supported inputs.
@@ -432,8 +432,8 @@ For example:
 infinity_v3 --model-id pplx-decider-flash-v1.2 --backend libtorch --dtype bfloat16
 ```
 
-Use the request schema for the checkpoint's protocol: OneJev, Laya and Perplexity
-joint v1.2 do not share an interchangeable payload format. See the running
+Use the request schema for the checkpoint's protocol. OneJev, Laya and
+Perplexity use different payloads. See the running
 server's `/docs`, [decision inputs](docs/cli.md#structured-decision-inputs) and
 [OneJev configuration](docs/libtorch-backend.md#onejev-block-attention).
 

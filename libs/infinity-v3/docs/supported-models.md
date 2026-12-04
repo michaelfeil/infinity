@@ -314,16 +314,24 @@ Use `/v1/systemone` and retain the checkpoint's trained heads and protocol
 sidecars. Set the protocol explicitly as shown; Laya is detected from its
 `rl_agent_config.json` and needs no decoder protocol flag. A local path or custom
 served model name does not select a protocol by its name. The `d3`, `d3-mini`, `d3-ultra`,
-`pplx-decider-v1.1-27b` and `pplx-decider-flash-v1.2` short aliases select their
-registered checkpoints and protocols automatically.
+and Perplexity Decider short aliases select their registered checkpoints and
+protocols automatically.
 
 The protocol determines supported question types, media and request semantics;
 do not assume every model accepts the same payload. Laya accepts text/JSON state
 and rejects native message conversations. OneJev supports image inputs when the
-vision tower is present; Perplexity Flash v1.2 supports shared text/images and
-calibrated joint readouts. See [decision inputs](cli.md#structured-decision-inputs),
+vision tower is present. Perplexity v1.2 and v1.3 support shared top-level images,
+choice, yes/no, and score questions. V1.2 uses joint marker readouts. V1.3 uses
+Perplexity's default separate-question execution, with one sequence per question.
+The v1.3 isolated mode and Locate span adapter are outside this implementation.
+See [decision inputs](cli.md#structured-decision-inputs),
 [OneJev configuration](libtorch-backend.md#onejev-block-attention), and the running
 server's `/docs` for the selected protocol.
+
+For Perplexity v1.2 and v1.3, the startup log includes the detected protocol
+and execution mode. Set
+`LOG_LEVEL=info,infinity_v3_router::http::systemone::pplx_joint=debug`
+to log question, sequence, and input token counts after request preparation.
 
 | Checkpoint | Native implementation / support basis | Additional launch settings |
 | --- | --- | --- |
@@ -337,6 +345,8 @@ server's `/docs` for the selected protocol.
 | [perplexity-ai/pplx-decider-flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) | Qwen3.5 + Perplexity decision readouts | `--decision-protocol pplx --max-batch-tokens 8192` |
 | [perplexity-ai/pplx-decider-v1.1-27b](https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b) | Qwen3.5 + Perplexity decision readouts | `--decision-protocol pplx --max-batch-tokens 8192` |
 | [perplexity-ai/pplx-decider-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-v1.2) | Qwen3.5 + Perplexity decision readouts | `--decision-protocol pplx --max-batch-tokens 8192` |
+| [perplexity-ai/pplx-decider-flash-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3) | Qwen3.5 + Perplexity chunked readouts | `--decision-protocol pplx --max-batch-tokens 32768` |
+| [perplexity-ai/pplx-decider-v1.3](https://huggingface.co/perplexity-ai/pplx-decider-v1.3) | Qwen3.5 + Perplexity chunked readouts | `--decision-protocol pplx --max-batch-tokens 32768` |
 | [vllm-sr/d3](https://huggingface.co/vllm-sr/d3) | Qwen3.5 + D3 code-readout head | `--decision-protocol d3 --max-batch-tokens 32768` |
 | [vllm-sr/d3-mini](https://huggingface.co/vllm-sr/d3-mini) | Qwen3.5 + D3 code-readout head | `--decision-protocol d3 --max-batch-tokens 32768` |
 | [vllm-sr/d3-ultra](https://huggingface.co/vllm-sr/d3-ultra) | Qwen3.5-27B + D3 prefix-bidirectional code-readout head | `--decision-protocol d3 --dtype bfloat16 --max-batch-tokens 8192` |

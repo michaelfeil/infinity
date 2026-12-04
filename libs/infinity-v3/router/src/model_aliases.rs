@@ -22,6 +22,16 @@ pub(crate) fn resolve(
             "perplexity-ai/pplx-decider-flash-v1.2",
             DecisionProtocol::Pplx,
         ),
+        "pplx-decider-v1.2" | "perplexity-ai/pplx-decider-v1.2" => {
+            ("perplexity-ai/pplx-decider-v1.2", DecisionProtocol::Pplx)
+        }
+        "pplx-decider-v1.3" | "perplexity-ai/pplx-decider-v1.3" => {
+            ("perplexity-ai/pplx-decider-v1.3", DecisionProtocol::Pplx)
+        }
+        "pplx-decider-flash-v1.3" | "perplexity-ai/pplx-decider-flash-v1.3" => (
+            "perplexity-ai/pplx-decider-flash-v1.3",
+            DecisionProtocol::Pplx,
+        ),
         "d3" | "vllm-sr/d3" => ("vllm-sr/d3", DecisionProtocol::D3),
         "d3-mini" | "vllm-sr/d3-mini" => ("vllm-sr/d3-mini", DecisionProtocol::D3),
         "d3-ultra" | "vllm-sr/d3-ultra" => ("vllm-sr/d3-ultra", DecisionProtocol::D3),
@@ -61,15 +71,20 @@ mod tests {
     }
 
     #[test]
-    fn flash_decider_alias_selects_the_joint_checkpoint() -> Result<()> {
-        for id in [
+    fn modern_decider_aliases_select_the_checkpoint_and_protocol() -> Result<()> {
+        for short in [
+            "pplx-decider-v1.2",
             "pplx-decider-flash-v1.2",
-            "perplexity-ai/pplx-decider-flash-v1.2",
+            "pplx-decider-v1.3",
+            "pplx-decider-flash-v1.3",
         ] {
-            let (target, protocol) = resolve(id.into(), None, None)?;
-            assert_eq!(target, "perplexity-ai/pplx-decider-flash-v1.2");
-            assert_eq!(protocol, Some(DecisionProtocol::Pplx));
-            assert!(resolve(id.into(), Some(DecisionProtocol::D3), None).is_err());
+            let full = format!("perplexity-ai/{short}");
+            for id in [short, full.as_str()] {
+                let (target, protocol) = resolve(id.into(), None, None)?;
+                assert_eq!(target, full);
+                assert_eq!(protocol, Some(DecisionProtocol::Pplx));
+                assert!(resolve(id.into(), Some(DecisionProtocol::D3), None).is_err());
+            }
         }
         Ok(())
     }
