@@ -68,7 +68,7 @@ impl<'s> utoipa::ToSchema<'s> for SystemOneRequestBody {
         utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
     ) {
         ("SystemOneRequestBody", serde_json::from_value(json!({
-            "description": "Use the schema for the selected model's decision protocol. OneJev (Elephant/Mammoth), Rune, Clef, Laya and Perplexity v1.1 use SystemOneRequest. D3 and Vela3 core decisions use D3SystemOneRequest; Vela3 encoders support choice/noul only, and fast-vision accepts up to three images and no videos. Vela3 task adapters and span extraction are not enabled. Perplexity joint v1.2 uses its top-level media format. Model is required when multiple models are loaded.",
+            "description": "Use the schema for the selected model's decision protocol. OneJev (Elephant/Mammoth), Rune, Clef, Laya and Perplexity v1.1 use SystemOneRequest. D3 and Vela3 core decisions use D3SystemOneRequest; Vela3 encoders support choice/noul only, and fast-vision accepts up to three images and no videos. Vela3 task adapters and span extraction are not enabled. Perplexity Decider v1.2 and v1.3 use top-level media. Model is required when multiple models are loaded.",
             "anyOf": [
                 {"$ref": "#/components/schemas/SystemOneRequest"},
                 {"$ref": "#/components/schemas/D3SystemOneRequest"},
@@ -80,7 +80,7 @@ impl<'s> utoipa::ToSchema<'s> for SystemOneRequestBody {
 
 pub use d3::Request as D3SystemOneRequest;
 
-/// Perplexity joint v1.2 accepts shared images, but only an empty videos array.
+/// Perplexity Decider v1.2 and v1.3 accept shared images and reject videos.
 pub struct PplxJointSystemOneRequest;
 
 impl<'s> utoipa::ToSchema<'s> for PplxJointSystemOneRequest {
@@ -92,7 +92,7 @@ impl<'s> utoipa::ToSchema<'s> for PplxJointSystemOneRequest {
         let RefOr::T(Schema::Object(mut schema)) = D3SystemOneRequest::schema().1 else {
             unreachable!("D3 request schema is an object");
         };
-        schema.description = Some("Perplexity joint v1.2 (pplx-decider-flash-v1.2): arbitrary JSON state and shared top-level images. Nonempty videos are rejected. Native state.messages is serialized as JSON, not interpreted as a conversation.".into());
+        schema.description = Some("Perplexity Decider v1.2 and v1.3: arbitrary JSON state and shared top-level images. Nonempty videos are rejected. Native state.messages is serialized as JSON, not interpreted as a conversation.".into());
         let Some(RefOr::T(Schema::Array(videos))) = schema.properties.get_mut("videos") else {
             unreachable!("D3 videos schema is an array");
         };
@@ -929,6 +929,9 @@ pub(crate) async fn systemone_inner(
     let compute_chars = questions.iter().map(|q| q.compute_chars).sum();
     let input_tokens = input_token_count(&questions);
     let sequences = questions.len();
+    if let SystemOne::PplxJoint(model) = service.as_ref() {
+        model.log_plan(answer_count, sequences, input_tokens);
+    }
     let batch_counter = Arc::new(std::sync::atomic::AtomicUsize::new(sequences));
     let output_tokens = if matches!(
         service.as_ref(),

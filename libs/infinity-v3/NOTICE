@@ -20,3 +20,7 @@ follow pplx-decider-flash-v1.2 (Apache License 2.0):
 https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2
 Upstream model notice: Derived from Qwen/Qwen3.5-4B, revision
 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a, under Apache License 2.0.
+The v1.3 prompt constants and chunked readout protocol follow Perplexity's
+pplx-decider-v1.3 and pplx-decider-flash-v1.3 (Apache License 2.0):
+https://huggingface.co/perplexity-ai/pplx-decider-v1.3
+https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3
