@@ -283,7 +283,7 @@ impl D3 {
                 encoding: ValidEncoding { multimodal: None, input_ids: ids, token_type_ids: vec![0;length],
                     position_ids: (0..length as u32).collect(), tokens: vec![], offsets: vec![] },
                 input: match prefix_length {
-                    Some(prefix_length) => DecisionInput::BlockOptionTokens { token_ids: (0..count as u32).collect(), prefix_length },
+                    Some(prefix_length) => DecisionInput::BlockOptionTokens { token_ids: (0..count as u32).collect(), prefix_length, group: None, },
                     None => DecisionInput::OptionTokens { token_ids: (0..count as u32).collect() }
                 } })
         }).collect()

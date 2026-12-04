@@ -1225,6 +1225,7 @@ mod tests {
         entry.metadata.decision = Some(infinity_v3_backend::DecisionInput::BlockOptionTokens {
             token_ids: vec![7, 8],
             prefix_length: prefix,
+            group: None,
         });
         (entry, response)
     }
@@ -1372,6 +1373,7 @@ mod tests {
                         Some(infinity_v3_backend::DecisionInput::BlockOptionTokens {
                             token_ids: vec![7, 8],
                             prefix_length: 5,
+                            group: None,
                         })
                 }
             }

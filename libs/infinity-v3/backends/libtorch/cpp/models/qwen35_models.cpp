@@ -46,6 +46,7 @@ class Qwen35 final : public Model {
     at::Tensor kv_cumulative, history_cumulative;
     std::vector<int32_t> history_offsets;
     const BlockPages* pages = nullptr;
+    const BlockLayout* layout = nullptr;
   };
 
   /// Per-block attention and recurrent buffers paired with their packed boundaries.
@@ -55,6 +56,7 @@ class Qwen35 final : public Model {
     /// [prefixes,value_heads,128,128]. history retains raw QKV rows
     /// preceding each suffix convolution.
     at::Tensor key, value, state, history;
+    at::Tensor suffix_key, suffix_value;
     /// Host boundaries index the representative prefix rows and their separately packed convolution
     /// histories; suffixes select a prefix through block_prefix_sources.
     std::vector<int32_t> offsets, history_offsets;
@@ -614,7 +616,9 @@ class Qwen35 final : public Model {
     // and rotate only query/key channels; the gate is applied after attention.
     auto qg = projections[0].view({tokens, heads, 2 * dim});
     auto q = norm_rotate(qg.narrow(-1, 0, dim), p + "q_norm", input);
-    auto k = norm_rotate(projections[1].view({tokens, kv_heads, dim}), p + "k_norm", input);
+    auto k = cache && !prefill && cache->suffix_key.defined()
+                 ? cache->suffix_key
+                 : norm_rotate(projections[1].view({tokens, kv_heads, dim}), p + "k_norm", input);
     auto v = projections[2].view({tokens, kv_heads, dim});
     auto unfolded = radix_unfold_qkv(q, k, v, input);
     q = unfolded[0];
@@ -632,30 +636,39 @@ class Qwen35 final : public Model {
     } else if (cache) {
       cache->key = k;
       cache->value = v;
+      const auto& layout = *cache->metadata.layout;
+      const auto cross_question = layout.state_kv_rows.defined();
+      auto key = k, value = v;
+      if (cross_question) {
+        key = at::cat({k, cache->suffix_key}, 0).index_select(0, layout.state_kv_rows);
+        value = at::cat({v, cache->suffix_value}, 0).index_select(0, layout.state_kv_rows);
+      }
       if (device.is_cuda()) {
-        attention = packed_cuda_attention(q,
-                                          k,
-                                          v,
-                                          input.cumulative,
-                                          input.cumulative,
-                                          input.max_sequence,
-                                          input.max_sequence,
-                                          1. / std::sqrt(double(dim)));
+        attention =
+            packed_cuda_attention(q,
+                                  key,
+                                  value,
+                                  input.cumulative,
+                                  cross_question ? layout.state_kv_cumulative : input.cumulative,
+                                  input.max_sequence,
+                                  cross_question ? layout.max_state_kv : input.max_sequence,
+                                  1. / std::sqrt(double(dim)));
       } else {
         std::vector<at::Tensor> rows;
-        const auto* offsets = input.offsets;
+        const auto* offsets = cross_question ? layout.state_kv_offsets.data() : input.offsets;
         for (int64_t row = 0; row < input.batch; ++row) {
           auto qq = q.narrow(0, input.offsets[row], input.offsets[row + 1] - input.offsets[row])
                         .transpose(0, 1)
                         .unsqueeze(0);
           auto kk =
               at::repeat_interleave(
-                  k.narrow(0, offsets[row], offsets[row + 1] - offsets[row]), heads / kv_heads, 1)
+                  key.narrow(0, offsets[row], offsets[row + 1] - offsets[row]), heads / kv_heads, 1)
                   .transpose(0, 1)
                   .unsqueeze(0);
           auto vv =
-              at::repeat_interleave(
-                  v.narrow(0, offsets[row], offsets[row + 1] - offsets[row]), heads / kv_heads, 1)
+              at::repeat_interleave(value.narrow(0, offsets[row], offsets[row + 1] - offsets[row]),
+                                    heads / kv_heads,
+                                    1)
                   .transpose(0, 1)
                   .unsqueeze(0);
           rows.push_back(
@@ -1026,7 +1039,8 @@ class Qwen35 final : public Model {
     BlockMetadata metadata{input.block_layout->kv_cumulative,
                            input.block_layout->history_cumulative,
                            input.block_layout->history_offsets,
-                           &input.block_layout->pages};
+                           &input.block_layout->pages,
+                           input.block_layout.get()};
     auto normalized = norm(hidden, "layers.0.input_layernorm");
     QuantizedRows attention_rows;
     for (int64_t layer = 0; layer < layer_count; ++layer) {
@@ -1044,6 +1058,17 @@ class Qwen35 final : public Model {
                             input,
                             linear,
                             attention_rows.first.defined() ? &attention_rows : nullptr);
+      if (!linear && input.block_layout->state_kv_rows.defined()) {
+        const auto suffix_tokens = hidden.size(0) - prefix_tokens;
+        cache.suffix_key = norm_rotate(projections[1]
+                                           .narrow(0, prefix_tokens, suffix_tokens)
+                                           .view({suffix_tokens, kv_heads, dim}),
+                                       ap + "k_norm",
+                                       suffixes);
+        cache.suffix_value = projections[2]
+                                 .narrow(0, prefix_tokens, suffix_tokens)
+                                 .view({suffix_tokens, kv_heads, dim});
+      }
       const auto output_name = ap + (linear ? "out_proj" : "o_proj");
       const auto output_projection = fp8_projections.find(output_name);
       QuantizedRows output_rows;
@@ -1412,7 +1437,7 @@ public:
   }
 
   void prepare_input(PackedInput& input) const override {
-    if (!block_attention() || input.block_layout)
+    if ((!block_attention() && input.block_prefix_lengths.empty()) || input.block_layout)
       return;
     TORCH_CHECK(input.block_prefix_lengths.size() == size_t(input.batch) &&
                     input.block_prefix_sources.size() == size_t(input.batch),
@@ -1449,6 +1474,28 @@ public:
     layout->kv_cumulative = at::tensor(kv, input.cumulative.options());
     layout->history_cumulative = at::tensor(layout->history_offsets, input.cumulative.options());
     layout->cache_sources = at::tensor(sources, input.ids.options());
+    if (cfg.string("_decision.kind") == "pplx" && !sources.empty()) {
+      // Projection rows are packed as representative states followed by question suffixes.
+      // Assemble a K/V segment for each state with only that group's suffixes.
+      std::vector<std::vector<int64_t>> group_suffixes(prefixes.size() - 1);
+      for (size_t i = 0; i < sources.size(); ++i)
+        for (int64_t row = suffixes[i]; row < suffixes[i + 1]; ++row)
+          group_suffixes[sources[i]].push_back(prefixes.back() + row);
+      std::vector<int64_t> rows;
+      rows.reserve(int64_t(prefixes.back()) + suffixes.back());
+      layout->state_kv_offsets = {0};
+      for (size_t group = 0; group < group_suffixes.size(); ++group) {
+        for (int64_t row = prefixes[group]; row < prefixes[group + 1]; ++row)
+          rows.push_back(row);
+        rows.insert(rows.end(), group_suffixes[group].begin(), group_suffixes[group].end());
+        const auto length = int64_t(rows.size()) - layout->state_kv_offsets.back();
+        layout->max_state_kv = std::max(layout->max_state_kv, length);
+        layout->state_kv_offsets.push_back(rows.size());
+      }
+      layout->state_kv_rows = at::tensor(rows, input.ids.options());
+      layout->state_kv_cumulative =
+          at::tensor(layout->state_kv_offsets, input.cumulative.options());
+    }
     if (block_paged && device.is_cuda() && !sources.empty())
       layout->pages = prepare_block_pages(prefixes, suffixes, sources, input.ids.options());
     input.block_layout = std::move(layout);
@@ -1464,7 +1511,7 @@ public:
   at::Tensor forward_pooled(const PackedInput& input, bool last) const override {
     if (radix_enabled(input) || input.prefix || input.capture_prefix)
       return {};
-    if (block_attention()) {
+    if (block_attention() || !input.block_prefix_lengths.empty()) {
       auto prepared = input;
       prepare_input(prepared);
       return block_forward(prepared, last);
@@ -1475,7 +1522,7 @@ public:
   }
 
   at::Tensor forward_impl(const PackedInput& input, const at::Tensor& output_rows = {}) const {
-    if (block_attention()) {
+    if (block_attention() || !input.block_prefix_lengths.empty()) {
       auto prepared = input;
       prepare_input(prepared);
       return block_forward(prepared);

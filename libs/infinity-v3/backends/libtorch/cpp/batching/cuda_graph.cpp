@@ -538,7 +538,8 @@ at::Tensor CudaGraphCache::forward(const Model& model,
                fits(input.scatter_unfold) && fits(input.fold_gather);
   if (input.block_layout) {
     const auto& layout = *input.block_layout;
-    inputs_fit = inputs_fit && fits(layout.prefix_cumulative) && fits(layout.suffix_cumulative) &&
+    inputs_fit = inputs_fit && fits(layout.state_kv_rows) && fits(layout.state_kv_cumulative) &&
+                 fits(layout.prefix_cumulative) && fits(layout.suffix_cumulative) &&
                  fits(layout.kv_cumulative) && fits(layout.history_cumulative) &&
                  fits(layout.cache_sources) && fits(layout.prefix_rows) &&
                  fits(layout.suffix_rows) && fits(layout.suffix_kv_rows) &&
@@ -766,6 +767,8 @@ at::Tensor CudaGraphCache::forward(const Model& model,
   charge(entry->input.fold_gather);
   if (entry->input.block_layout) {
     const auto& layout = *entry->input.block_layout;
+    charge(layout.state_kv_rows);
+    charge(layout.state_kv_cumulative);
     charge(layout.prefix_cumulative);
     charge(layout.suffix_cumulative);
     charge(layout.kv_cumulative);

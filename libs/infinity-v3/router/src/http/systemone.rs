@@ -198,7 +198,11 @@ impl SystemOne {
                 max_input_length,
                 multimodal_config,
             )?)))
-        } else if matches!(protocol, Some(crate::DecisionProtocol::Pplx)) {
+        } else if matches!(
+            protocol,
+            Some(crate::DecisionProtocol::Pplx | crate::DecisionProtocol::PplxIsolated)
+        ) {
+            let isolated = matches!(protocol, Some(crate::DecisionProtocol::PplxIsolated));
             let config: Value =
                 serde_json::from_slice(&std::fs::read(path.join("decision_config.json"))?)?;
             if config["format_version"] == 2 {
@@ -207,8 +211,13 @@ impl SystemOne {
                     tokenizer,
                     max_input_length,
                     multimodal_config,
+                    isolated,
                 )?)));
             }
+            anyhow::ensure!(
+                !isolated,
+                "Perplexity isolated mode requires a v1.3 checkpoint"
+            );
             Ok(Self::Pplx(pplx::Pplx::load(
                 path,
                 tokenizer,
@@ -927,11 +936,27 @@ pub(crate) async fn systemone_inner(
     }
     let tokenization = start.elapsed();
     let compute_chars = questions.iter().map(|q| q.compute_chars).sum();
-    let input_tokens = input_token_count(&questions);
+    let (report_sequences, input_tokens, isolated_groups) = match service.as_ref() {
+        SystemOne::PplxJoint(model) => {
+            let groups = model.isolated_groups(&questions, d3_max_len);
+            let (sequences, tokens) = groups.as_ref().map_or_else(
+                || (questions.len(), input_token_count(&questions)),
+                |groups| {
+                    (
+                        groups.len(),
+                        groups
+                            .iter()
+                            .map(|range| input_token_count(&questions[range.clone()]))
+                            .sum(),
+                    )
+                },
+            );
+            model.log_plan(answer_count, sequences, tokens);
+            (sequences, tokens, groups)
+        }
+        _ => (questions.len(), input_token_count(&questions), None),
+    };
     let sequences = questions.len();
-    if let SystemOne::PplxJoint(model) = service.as_ref() {
-        model.log_plan(answer_count, sequences, input_tokens);
-    }
     let batch_counter = Arc::new(std::sync::atomic::AtomicUsize::new(sequences));
     let output_tokens = if matches!(
         service.as_ref(),
@@ -947,49 +972,68 @@ pub(crate) async fn systemone_inner(
         "laya-rl-agent"
     };
     let mut questions = questions;
-    let grouped_outputs = if questions.len() > 1
-        && questions.iter().all(|q| {
-            matches!(
-                q.input,
-                infinity_v3_backend::DecisionInput::BlockOptionTokens { .. }
-            )
-        }) {
-        let inputs = questions
-            .iter_mut()
-            .map(|q| {
-                let encoding = std::mem::replace(
-                    &mut q.encoding,
-                    ValidEncoding {
-                        multimodal: None,
-                        input_ids: vec![],
-                        token_type_ids: vec![],
-                        position_ids: vec![],
-                        tokens: vec![],
-                        offsets: vec![],
-                    },
-                );
-                (encoding, q.input.clone())
-            })
-            .collect();
-        infer
-            .decide_group(inputs, tokenization)
-            .await
-            .map_err(|e| {
-                let status = match &e {
-                    infinity_v3_core::TextEmbeddingsError::Validation(_) => {
-                        StatusCode::UNPROCESSABLE_ENTITY
+    let pplx_isolated = isolated_groups.is_some();
+    let group_sizes = isolated_groups
+        .map(|ranges| {
+            ranges
+                .into_iter()
+                .map(|range| range.len())
+                .collect::<Vec<_>>()
+        })
+        .or_else(|| {
+            (questions.len() > 1
+                && questions
+                    .iter()
+                    .all(|q| matches!(q.input, DecisionInput::BlockOptionTokens { .. })))
+            .then(|| vec![questions.len()])
+        });
+    let mut grouped_outputs = Vec::new();
+    if let Some(group_sizes) = group_sizes {
+        let mut questions = questions.iter_mut();
+        for size in group_sizes {
+            static NEXT_GROUP: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+            let group = pplx_isolated
+                .then(|| NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            let inputs = questions
+                .by_ref()
+                .take(size)
+                .map(|q| {
+                    let encoding = std::mem::replace(
+                        &mut q.encoding,
+                        ValidEncoding {
+                            multimodal: None,
+                            input_ids: vec![],
+                            token_type_ids: vec![],
+                            position_ids: vec![],
+                            tokens: vec![],
+                            offsets: vec![],
+                        },
+                    );
+                    if let DecisionInput::BlockOptionTokens { group: scope, .. } = &mut q.input {
+                        *scope = group;
                     }
-                    infinity_v3_core::TextEmbeddingsError::QueueFull { .. }
-                    | infinity_v3_core::TextEmbeddingsError::Backend(
-                        infinity_v3_backend::BackendError::Overloaded(_),
-                    ) => StatusCode::TOO_MANY_REQUESTS,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                inference_error(status, e)
-            })?
-    } else {
-        Vec::new()
-    };
+                    (encoding, q.input.clone())
+                })
+                .collect();
+            let outputs = infer
+                .decide_group(inputs, tokenization)
+                .await
+                .map_err(|e| {
+                    let status = match &e {
+                        infinity_v3_core::TextEmbeddingsError::Validation(_) => {
+                            StatusCode::UNPROCESSABLE_ENTITY
+                        }
+                        infinity_v3_core::TextEmbeddingsError::QueueFull { .. }
+                        | infinity_v3_core::TextEmbeddingsError::Backend(
+                            infinity_v3_backend::BackendError::Overloaded(_),
+                        ) => StatusCode::TOO_MANY_REQUESTS,
+                        _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    };
+                    inference_error(status, e)
+                })?;
+            grouped_outputs.extend(outputs);
+        }
+    }
     let mut grouped_outputs = grouped_outputs.into_iter();
     let answers = futures::future::try_join_all(questions.into_iter().map(|mut question| {
         let grouped_output = grouped_outputs.next();
@@ -1104,7 +1148,7 @@ pub(crate) async fn systemone_inner(
         ResultValue::fields([
             ("input_tokens", ResultValue::integer(input_tokens)),
             ("output_tokens", ResultValue::integer(output_tokens)),
-            ("sequences", ResultValue::integer(sequences)),
+            ("sequences", ResultValue::integer(report_sequences)),
         ])
     } else {
         ResultValue::fields([
@@ -1176,6 +1220,7 @@ pub(crate) mod tests {
             input: DecisionInput::BlockOptionTokens {
                 token_ids: vec![11, 12],
                 prefix_length: prefix,
+                group: None,
             },
         }
     }

@@ -163,10 +163,12 @@ pub enum DecisionInput {
         markers: Vec<usize>,
         option_counts: Vec<usize>,
     },
-    /// OneJev block attention: prefix tokens followed by one question block.
+    /// Block attention: prefix tokens followed by one question block.
     BlockOptionTokens {
         token_ids: Vec<u32>,
         prefix_length: usize,
+        /// A question-dependent Perplexity prefix can only be shared within its group.
+        group: Option<i64>,
     },
     Clef {
         fields: Vec<ClefField>,

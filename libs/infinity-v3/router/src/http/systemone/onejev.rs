@@ -551,7 +551,7 @@ impl Onejev {
             Ok(Question { id, kind: kind.into(), labels, criteria, compute_chars: prompt.chars().count(),
                 encoding: ValidEncoding { multimodal: None, input_ids: ids, token_type_ids: vec![0; length], position_ids: (0..length as u32).collect(), tokens: vec![], offsets: vec![] },
                 input: if self.block_attention {
-                    DecisionInput::BlockOptionTokens { token_ids: self.token_ids[..n].to_vec(), prefix_length }
+                    DecisionInput::BlockOptionTokens { token_ids: self.token_ids[..n].to_vec(), prefix_length, group: None }
                 } else { DecisionInput::OptionTokens { token_ids: self.token_ids[..n].to_vec() } } })
         }).collect()
     }
@@ -613,6 +613,7 @@ mod tests {
                 DecisionInput::BlockOptionTokens {
                     token_ids,
                     prefix_length,
+                    group: None,
                 } => (token_ids.clone(), *prefix_length),
                 _ => panic!("Missing block metadata"),
             };
@@ -789,6 +790,7 @@ mod tests {
                     DecisionInput::BlockOptionTokens {
                         token_ids,
                         prefix_length,
+                        group: None,
                     } => (token_ids.clone(), *prefix_length),
                     _ => panic!("Missing block metadata"),
                 };
@@ -891,6 +893,7 @@ mod tests {
             input: DecisionInput::BlockOptionTokens {
                 token_ids: vec![11, 12],
                 prefix_length,
+                group: None,
             },
         };
         for (original, expanded) in [(5, 8), (3, 4)] {
@@ -1112,6 +1115,7 @@ mod tests {
             input: DecisionInput::BlockOptionTokens {
                 token_ids: vec![11, 12],
                 prefix_length,
+                group: None,
             },
         };
         for (original, expanded) in [(2, 4), (4, 11), (5, 12)] {
@@ -1184,6 +1188,7 @@ mod tests {
             let DecisionInput::BlockOptionTokens {
                 token_ids,
                 prefix_length,
+                group: None,
             } = &questions[0].input
             else {
                 panic!("Missing block metadata")

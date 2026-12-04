@@ -323,7 +323,15 @@ and rejects native message conversations. OneJev supports image inputs when the
 vision tower is present. Perplexity v1.2 and v1.3 support shared top-level images,
 choice, yes/no, and score questions. V1.2 uses joint marker readouts. V1.3 uses
 Perplexity's default separate-question execution, with one sequence per question.
-The v1.3 isolated mode and Locate span adapter are outside this implementation.
+For standard or Flash v1.3, set `--decision-protocol pplx-isolated` to reuse the
+state across questions with block attention. Use `--max-batch-expanded-tokens`
+to bound the logical question rows before prefix compaction. Set
+`--max-sequence-length` to cover the shared state plus the question suffixes
+that should run together. Requests above that compact length bisect the
+questions into groups, following the reference. For example,
+`--max-sequence-length 16384 --max-batch-tokens 32768 --max-batch-expanded-tokens 3500000`
+allows a 6,000-token state and 100 short questions to run in one group.
+The Locate span adapter remains outside this implementation.
 See [decision inputs](cli.md#structured-decision-inputs),
 [OneJev configuration](libtorch-backend.md#onejev-block-attention), and the running
 server's `/docs` for the selected protocol.

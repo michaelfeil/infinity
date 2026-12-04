@@ -142,8 +142,10 @@ impl OwnedDecision {
             DecisionInput::BlockOptionTokens {
                 token_ids,
                 prefix_length,
+                group,
             } => {
                 result.kind = 4;
+                result.markers.extend(group.iter().copied());
                 result.question_type = i64::try_from(*prefix_length).map_err(inference)?;
                 result.token_ids = collect_fallible(token_ids.iter().map(|&n| i64::from(n)))?;
             }

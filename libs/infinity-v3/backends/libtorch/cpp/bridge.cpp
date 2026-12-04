@@ -1196,12 +1196,15 @@ int32_t infinity_torch_decide_radix(void* handle,
                                                     audios,
                                                     audio_count,
                                                     radix);
-    const bool blocks = engine.options.string("_decision_attention_mode") == "block_bidirectional";
-    TORCH_CHECK(!blocks || !image_count || media_positions,
-                "OneJev block images require mRoPE coordinates");
     TORCH_CHECK(engine.decision && batch > 0, "Model was not loaded for typed decisions");
     infinity::validate_decision_metadata_budget(
         requests, batch, input_upload_limit(engine), input_bytes);
+    const bool isolated =
+        requests[0].kind == 4 && engine.options.string("_decision.kind") == "pplx";
+    const bool blocks =
+        isolated || engine.options.string("_decision_attention_mode") == "block_bidirectional";
+    TORCH_CHECK(!blocks || !image_count || media_positions,
+                "Block decision images require mRoPE coordinates");
     auto converted = decision_requests(requests, batch);
     size_t expected = 0;
     for (const auto& request : converted) {
@@ -1240,10 +1243,14 @@ int32_t infinity_torch_decide_radix(void* handle,
         const auto boundary = requests[row].kind == 3 ? length : requests[row].question_type;
         TORCH_CHECK((requests[row].kind == 4 || requests[row].kind == 3) && boundary > 0 &&
                         boundary <= length,
-                    "OneJev block attention requires an explicit valid prefix boundary");
+                    "Block attention requires an explicit valid prefix boundary");
+        // Isolated Perplexity uses the kind-4 marker slot to scope prefix sharing.
+        TORCH_CHECK(!isolated || (requests[row].kind == 4 && requests[row].marker_count == 1),
+                    "Isolated Perplexity blocks require a group ID");
         int64_t source = row;
         for (int64_t prev = 0; prev < row; ++prev)
-          if (packed.block_prefix_lengths[prev] == boundary &&
+          if ((!isolated || requests[row].markers[0] == requests[prev].markers[0]) &&
+              packed.block_prefix_lengths[prev] == boundary &&
               infinity::same_block_prefix(row,
                                           prev,
                                           boundary,
