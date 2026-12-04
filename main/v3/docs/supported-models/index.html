@@ -2562,15 +2562,30 @@ supply labels or turn an embedding model into a classifier.</p>
 sidecars. Set the protocol explicitly as shown; Laya is detected from its
 <code>rl_agent_config.json</code> and needs no decoder protocol flag. A local path or custom
 served model name does not select a protocol by its name. The <code>d3</code>, <code>d3-mini</code>, <code>d3-ultra</code>,
-<code>pplx-decider-v1.1-27b</code> and <code>pplx-decider-flash-v1.2</code> short aliases select their
-registered checkpoints and protocols automatically.</p>
+and Perplexity Decider short aliases select their registered checkpoints and
+protocols automatically.</p>
 <p>The protocol determines supported question types, media and request semantics;
 do not assume every model accepts the same payload. Laya accepts text/JSON state
 and rejects native message conversations. OneJev supports image inputs when the
-vision tower is present; Perplexity Flash v1.2 supports shared text/images and
-calibrated joint readouts. See <a href="../cli/#structured-decision-inputs">decision inputs</a>,
+vision tower is present. Perplexity v1.2 and v1.3 support shared top-level images,
+choice, yes/no, and score questions. V1.2 uses joint marker readouts. V1.3 uses
+Perplexity's default separate-question execution, with one sequence per question.
+For standard or Flash v1.3, set <code>--decision-protocol pplx-isolated</code> to reuse the
+state across questions with block attention. Use <code>--max-batch-expanded-tokens</code>
+to bound the logical question rows before prefix compaction. Set
+<code>--max-sequence-length</code> to cover the shared state plus the question suffixes
+that should run together. Requests above that compact length bisect the
+questions into groups, following the reference. For example,
+<code>--max-sequence-length 16384 --max-batch-tokens 32768 --max-batch-expanded-tokens 3500000</code>
+allows a 6,000-token state and 100 short questions to run in one group.
+The Locate span adapter remains outside this implementation.
+See <a href="../cli/#structured-decision-inputs">decision inputs</a>,
 <a href="../libtorch-backend/#onejev-block-attention">OneJev configuration</a>, and the running
 server's <code>/docs</code> for the selected protocol.</p>
+<p>For Perplexity v1.2 and v1.3, the startup log includes the detected protocol
+and execution mode. Set
+<code>LOG_LEVEL=info,infinity_v3_router::http::systemone::pplx_joint=debug</code>
+to log question, sequence, and input token counts after request preparation.</p>
 <table>
 <thead>
 <tr>
@@ -2629,6 +2644,16 @@ server's <code>/docs</code> for the selected protocol.</p>
 <td><a href="https://huggingface.co/perplexity-ai/pplx-decider-v1.2">perplexity-ai/pplx-decider-v1.2</a></td>
 <td>Qwen3.5 + Perplexity decision readouts</td>
 <td><code>--decision-protocol pplx --max-batch-tokens 8192</code></td>
+</tr>
+<tr>
+<td><a href="https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3">perplexity-ai/pplx-decider-flash-v1.3</a></td>
+<td>Qwen3.5 + Perplexity chunked readouts</td>
+<td><code>--decision-protocol pplx --max-batch-tokens 32768</code></td>
+</tr>
+<tr>
+<td><a href="https://huggingface.co/perplexity-ai/pplx-decider-v1.3">perplexity-ai/pplx-decider-v1.3</a></td>
+<td>Qwen3.5 + Perplexity chunked readouts</td>
+<td><code>--decision-protocol pplx --max-batch-tokens 32768</code></td>
 </tr>
 <tr>
 <td><a href="https://huggingface.co/vllm-sr/d3">vllm-sr/d3</a></td>

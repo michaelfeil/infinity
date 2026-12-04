@@ -1851,7 +1851,7 @@ These checkpoints require their trained decision heads and protocol metadata.</p
 <ul>
 <li><strong>Laya</strong>: ModernBERT-based decision checkpoints with <code>rl_agent_config.json</code> and trained decision heads. Accepts text or structured state; native conversations are unsupported.</li>
 <li><strong>OneJev</strong>, including <strong>Elephant and Mammoth</strong>: Qwen3.5 dense/MoE decision checkpoints using <code>--decision-protocol onejev</code>. Supports block-attention question batches and image inputs when the checkpoint includes its vision tower.</li>
-<li><strong>Perplexity Decider / Pplx</strong>: <a href="https://huggingface.co/perplexity-ai/pplx-decider-v1.1-27b">v1.1-27b</a> and <a href="https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2">flash-v1.2</a>. Flash v1.2 supports shared text/images, joint question readouts and calibrated answers. The short model aliases select the protocol automatically.</li>
+<li><strong>Perplexity Decider / Pplx</strong> supports v1.1-27B and the standard and Flash v1.2 and v1.3 checkpoints. Use the short model alias or <code>--decision-protocol pplx</code>. See the <a href="docs/supported-models/#typed-decisions">model catalog</a> for request formats and execution modes.</li>
 <li><strong>Rune</strong>: Gemma4-based decision checkpoints using <code>--decision-protocol rune</code>.</li>
 <li><strong>Clef</strong>: dense Qwen3.5 checkpoints with <code>joint_head_config.json</code>, using <code>--decision-protocol clef</code>.</li>
 <li><strong>D3</strong>: <a href="https://huggingface.co/vllm-sr/d3">vllm-sr/d3</a>, <a href="https://huggingface.co/vllm-sr/d3-mini">vllm-sr/d3-mini</a>, and <a href="https://huggingface.co/vllm-sr/d3-ultra">vllm-sr/d3-ultra</a>, dense Qwen3.5 decision models with code-readout heads. Their short aliases select <code>--decision-protocol d3</code> automatically. D3 Ultra supports choice, yes/no, and score decisions with shared text/images/video; see the <a href="docs/supported-models/#typed-decisions">model catalog</a> for its supported inputs.</li>
@@ -1860,8 +1860,8 @@ These checkpoints require their trained decision heads and protocol metadata.</p
 <p>For example:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>infinity_v3<span class="w"> </span>--model-id<span class="w"> </span>pplx-decider-flash-v1.2<span class="w"> </span>--backend<span class="w"> </span>libtorch<span class="w"> </span>--dtype<span class="w"> </span>bfloat16
 </span></code></pre></div>
-<p>Use the request schema for the checkpoint's protocol: OneJev, Laya and Perplexity
-joint v1.2 do not share an interchangeable payload format. See the running
+<p>Use the request schema for the checkpoint's protocol. OneJev, Laya and
+Perplexity use different payloads. See the running
 server's <code>/docs</code>, <a href="docs/cli/#structured-decision-inputs">decision inputs</a> and
 <a href="docs/libtorch-backend/#onejev-block-attention">OneJev configuration</a>.</p>
 </details>
