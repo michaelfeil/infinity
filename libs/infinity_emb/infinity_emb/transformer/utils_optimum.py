@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2023-now michaelfeil
 
+import json
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import numpy as np
-from huggingface_hub import HfApi, get_token  # type: ignore
+from huggingface_hub import HfApi, get_token, hf_hub_download  # type: ignore
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE  # type: ignore
 
 from infinity_emb._optional_imports import CHECK_ONNXRUNTIME, CHECK_OPTIMUM_AMD
 
 from infinity_emb.log_handler import logger
-from infinity_emb.primitives import Device
+from infinity_emb.primitives import Device, PoolingMethod
 
 if CHECK_ONNXRUNTIME.is_available:
     try:
@@ -37,6 +38,84 @@ def mean_pooling(last_hidden_states: np.ndarray, attention_mask: np.ndarray):
 
 def cls_token_pooling(model_output, *args):
     return model_output[:, 0]
+
+
+def _read_model_json(
+    model_name_or_path: Union[str, Path], filename: str, revision: Optional[str]
+) -> Optional[dict]:
+    """Read a json file from a local model directory or the Hugging Face Hub, None if absent."""
+    local = Path(model_name_or_path)
+    if local.is_dir():
+        path: Optional[Path] = local / filename
+    else:
+        try:
+            path = Path(
+                hf_hub_download(str(model_name_or_path), filename=filename, revision=revision)
+            )
+        except Exception:
+            path = None
+    if path is None or not path.is_file():
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def sentence_transformers_pooling(
+    model_name_or_path: Union[str, Path], revision: Optional[str] = None
+) -> Optional[PoolingMethod]:
+    """The pooling of the model's sentence-transformers config (modules.json), if it has one.
+
+    Returns None without a config, and also for pooling modes infinity does not implement here
+    (e.g. lasttoken or max), so the caller can warn instead of guessing.
+    """
+    modules = _read_model_json(model_name_or_path, "modules.json", revision)
+    if not modules:
+        return None
+    pooling_dir = next(
+        (
+            module.get("path", "")
+            for module in modules
+            if module.get("type", "").endswith("models.Pooling")
+        ),
+        None,
+    )
+    if not pooling_dir:
+        return None
+    config = _read_model_json(model_name_or_path, f"{pooling_dir}/config.json", revision)
+    if not config:
+        return None
+    modes = {
+        key[len("pooling_mode_") :].removesuffix("_tokens").removesuffix("_token")
+        for key, value in config.items()
+        if key.startswith("pooling_mode_") and value is True
+    }
+    # the compact form, e.g. {"pooling_mode": "mean"}, also accepted by sentence-transformers
+    if isinstance(config.get("pooling_mode"), str):
+        modes.add(config["pooling_mode"].removesuffix("_tokens").removesuffix("_token"))
+    if modes == {"mean"}:
+        return PoolingMethod.mean
+    if modes == {"cls"}:
+        return PoolingMethod.cls
+    logger.warning(
+        f"{model_name_or_path} uses sentence-transformers pooling {sorted(modes)}, which "
+        "is not supported by this engine. Falling back to cls pooling."
+    )
+    return None
+
+
+def select_pooling(
+    model_name_or_path: Union[str, Path],
+    pooling_method: PoolingMethod,
+    revision: Optional[str] = None,
+) -> Callable[..., np.ndarray]:
+    """Pick the pooling function. `auto` follows the model's sentence-transformers config,
+    and falls back to cls pooling when the model has none."""
+    if pooling_method == PoolingMethod.auto:
+        pooling_method = (
+            sentence_transformers_pooling(model_name_or_path, revision) or PoolingMethod.cls
+        )
+        logger.info(f"Resolved pooling_method=auto to {pooling_method.value} pooling")
+    return mean_pooling if pooling_method == PoolingMethod.mean else cls_token_pooling
 
 
 def normalize(input_array, p=2, dim=1, eps=1e-12):
