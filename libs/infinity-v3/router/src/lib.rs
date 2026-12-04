@@ -47,6 +47,7 @@ pub enum DecisionProtocol {
     Onejev,
     Clef,
     Pplx,
+    PplxIsolated,
     D3,
     Vela3,
 }
@@ -357,7 +358,10 @@ async fn initialize_model(
     let clef = matches!(decision_protocol, Some(DecisionProtocol::Clef));
     let rune = matches!(decision_protocol, Some(DecisionProtocol::Rune));
     let onejev = matches!(decision_protocol, Some(DecisionProtocol::Onejev));
-    let pplx = matches!(decision_protocol, Some(DecisionProtocol::Pplx));
+    let pplx = matches!(
+        decision_protocol,
+        Some(DecisionProtocol::Pplx | DecisionProtocol::PplxIsolated)
+    );
     let d3 = matches!(decision_protocol, Some(DecisionProtocol::D3));
     anyhow::ensure!(
         !d3 || backend_kind == infinity_v3_backend::BackendKind::Libtorch,

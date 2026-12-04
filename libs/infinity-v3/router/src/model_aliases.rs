@@ -49,11 +49,15 @@ pub(crate) fn resolve(
         pooling.is_none(),
         "Decision model aliases cannot be used with --pooling"
     );
+    let isolated = matches!(
+        target,
+        "perplexity-ai/pplx-decider-v1.3" | "perplexity-ai/pplx-decider-flash-v1.3"
+    ) && protocol == Some(DecisionProtocol::PplxIsolated);
     anyhow::ensure!(
-        protocol.as_ref().is_none_or(|p| p == &expected),
+        isolated || protocol.as_ref().is_none_or(|p| p == &expected),
         "Model alias requires its native decision protocol {expected:?}"
     );
-    Ok((target.into(), Some(expected)))
+    Ok((target.into(), protocol.or(Some(expected))))
 }
 
 #[cfg(test)]
@@ -84,6 +88,15 @@ mod tests {
                 assert_eq!(target, full);
                 assert_eq!(protocol, Some(DecisionProtocol::Pplx));
                 assert!(resolve(id.into(), Some(DecisionProtocol::D3), None).is_err());
+                let explicit = resolve(id.into(), Some(DecisionProtocol::PplxIsolated), None);
+                if short.ends_with("v1.3") {
+                    assert_eq!(
+                        explicit?,
+                        (full.clone(), Some(DecisionProtocol::PplxIsolated))
+                    );
+                } else {
+                    assert!(explicit.is_err());
+                }
             }
         }
         Ok(())

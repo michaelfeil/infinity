@@ -52,6 +52,7 @@ fn metadata(cases: &[&Case]) -> Vec<DecisionInput> {
         .map(|c| DecisionInput::BlockOptionTokens {
             token_ids: c.token_ids.clone(),
             prefix_length: c.prefix_length,
+            group: None,
         })
         .collect()
 }
@@ -150,7 +151,8 @@ fn block_decisions_match_full_transformers() -> Result<(), Box<dyn std::error::E
                 batch(&[first]),
                 vec![DecisionInput::BlockOptionTokens {
                     token_ids: first.token_ids.clone(),
-                    prefix_length
+                    prefix_length,
+                    group: None,
                 }]
             )
             .is_err());

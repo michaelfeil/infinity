@@ -1,5 +1,5 @@
 // Prompt constants follow Perplexity’s Apache-2.0 checkpoint; see NOTICE.
-//! Perplexity v1.2 joint and v1.3 separate-question inline readouts.
+//! Perplexity v1.2 joint and v1.3 chunked inline readouts.
 use super::super::result_value::{AnswerError, ResultValue};
 use super::*;
 use infinity_v3_backend::ImagePatches;
@@ -15,21 +15,24 @@ type ImageSpans = Vec<(usize, Arc<ImagePatches>)>;
 
 enum Layout {
     Numbered,
-    Separate { separator: u32 },
+    Chunked { separator: u32, isolated: bool },
 }
 
 impl Layout {
     fn protocol(&self) -> &'static str {
         match self {
             Self::Numbered => "joint-question-inline-readout-v1",
-            Self::Separate { .. } => "joint-chunked-readout-v1",
+            Self::Chunked { .. } => "joint-chunked-readout-v1",
         }
     }
 
     fn forward_mode(&self) -> &'static str {
         match self {
             Self::Numbered => "joint",
-            Self::Separate { .. } => "separate",
+            Self::Chunked { isolated: true, .. } => "isolated",
+            Self::Chunked {
+                isolated: false, ..
+            } => "separate",
         }
     }
 }
@@ -48,6 +51,7 @@ impl PplxJoint {
         tokenizer: Tokenizer,
         max_input_length: usize,
         media_config: infinity_v3_core::multimodal::MultimodalConfig,
+        isolated: bool,
     ) -> anyhow::Result<Self> {
         let metadata: Value =
             serde_json::from_slice(&std::fs::read(path.join("decision_config.json"))?)?;
@@ -78,10 +82,11 @@ impl PplxJoint {
         };
         let marker = single_token(MARKER)?;
         let layout = match (joint["version"].as_u64(), joint["template"].as_str()) {
-            (Some(3), Some("joint-question-inline-readout-v1")) => Layout::Numbered,
+            (Some(3), Some("joint-question-inline-readout-v1")) if !isolated => Layout::Numbered,
             (Some(4), Some("joint-chunked-readout-v1")) if joint["separator"] == SEPARATOR => {
-                Layout::Separate {
+                Layout::Chunked {
                     separator: single_token(SEPARATOR)?,
+                    isolated,
                 }
             }
             _ => anyhow::bail!("Unsupported Perplexity joint readout protocol"),
@@ -118,7 +123,7 @@ impl PplxJoint {
             }
         }
         escapes.push(MARKER.into());
-        if matches!(layout, Layout::Separate { .. }) {
+        if matches!(layout, Layout::Chunked { .. }) {
             escapes.push(SEPARATOR.into());
         }
         escapes.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -166,8 +171,8 @@ impl PplxJoint {
             .min(self.base.max_input_length);
         match self.layout {
             Layout::Numbered => self.plan_joint(&state, &request.questions, None, limit),
-            Layout::Separate { separator } => {
-                self.plan_separate(&state, &request.questions, limit, separator)
+            Layout::Chunked { separator, .. } => {
+                self.plan_chunked(&state, &request.questions, limit, separator)
             }
         }
     }
@@ -261,7 +266,7 @@ impl PplxJoint {
         ))
     }
 
-    fn plan_separate(
+    fn plan_chunked(
         &self,
         state: &str,
         questions: &Map<String, Value>,
@@ -307,13 +312,21 @@ impl PplxJoint {
                     .chain([self.marker])
                     .collect();
                 let specs = Map::from_iter([(id.clone(), spec.clone())]);
-                self.sequence(
+                let mut sequence = self.sequence(
                     ids,
                     vec![count],
                     context_chars + text.chars().count() + MARKER.len(),
                     json!({"questions": specs}),
                     None,
-                )
+                )?;
+                if matches!(self.layout, Layout::Chunked { isolated: true, .. }) {
+                    sequence.input = DecisionInput::BlockOptionTokens {
+                        token_ids: (0..count as u32).collect(),
+                        prefix_length: prefix.len(),
+                        group: None,
+                    };
+                }
+                Ok(sequence)
             })
             .collect()
     }
@@ -406,6 +419,24 @@ impl PplxJoint {
         })
     }
 
+    /// An isolated sequence is a shared context followed by complete questions.
+    /// Apply the reference's bisection after including the expanded image positions.
+    pub(super) fn isolated_groups(
+        &self,
+        questions: &[Question],
+        max_len: Option<usize>,
+    ) -> Option<Vec<std::ops::Range<usize>>> {
+        if !matches!(self.layout, Layout::Chunked { isolated: true, .. }) {
+            return None;
+        }
+        let limit = max_len
+            .unwrap_or(self.base.max_input_length)
+            .min(self.base.max_input_length);
+        let mut groups = Vec::new();
+        split_isolated(questions, 0, limit, &mut groups);
+        Some(groups)
+    }
+
     pub(super) fn log_plan(&self, questions: usize, sequences: usize, input_tokens: usize) {
         tracing::debug!(
             protocol = self.layout.protocol(),
@@ -433,13 +464,26 @@ impl PplxJoint {
         let limit = max_len
             .unwrap_or(self.base.max_input_length)
             .min(self.base.max_input_length);
-        if matches!(self.layout, Layout::Separate { .. }) {
+        if matches!(self.layout, Layout::Chunked { .. }) {
             for question in questions.iter_mut() {
-                let DecisionInput::InlineOptions { option_counts, .. } = &mut question.input else {
-                    return Err("Invalid Perplexity readout metadata".into());
+                let (option_counts, block) = match &mut question.input {
+                    DecisionInput::InlineOptions { option_counts, .. } => {
+                        (std::mem::take(option_counts), None)
+                    }
+                    DecisionInput::BlockOptionTokens {
+                        token_ids,
+                        prefix_length,
+                        group: None,
+                    } => (
+                        vec![token_ids.len()],
+                        Some((std::mem::take(token_ids), *prefix_length)),
+                    ),
+                    _ => return Err("Invalid Perplexity readout metadata".into()),
                 };
                 let mut ids = std::mem::take(&mut question.encoding.input_ids);
+                let old_length = ids.len();
                 let images = self.insert_images(&mut ids, Some(&media))?;
+                let media_tokens = ids.len() - old_length;
                 if ids.len() > limit {
                     return Err(format!(
                         "Perplexity prompt has {} tokens, exceeding max_len {limit}; prompts are never truncated",
@@ -448,11 +492,18 @@ impl PplxJoint {
                 }
                 *question = self.sequence(
                     ids,
-                    std::mem::take(option_counts),
+                    option_counts,
                     question.compute_chars,
                     std::mem::take(&mut question.criteria),
                     Some((&media, images)),
                 )?;
+                if let Some((token_ids, prefix_length)) = block {
+                    question.input = DecisionInput::BlockOptionTokens {
+                        token_ids,
+                        prefix_length: prefix_length + media_tokens,
+                        group: None,
+                    };
+                }
             }
             return Ok(());
         }
@@ -488,6 +539,22 @@ impl PplxJoint {
             self.base.config.temperature,
         )
     }
+}
+
+fn split_isolated(
+    questions: &[Question],
+    offset: usize,
+    limit: usize,
+    groups: &mut Vec<std::ops::Range<usize>>,
+) {
+    if questions.len() <= 1 || super::input_token_count(questions) <= limit {
+        groups.push(offset..offset + questions.len());
+        return;
+    }
+    let middle = questions.len() / 2;
+    let (left, right) = questions.split_at(middle);
+    split_isolated(left, offset, limit, groups);
+    split_isolated(right, offset + middle, limit, groups);
 }
 
 fn answer(
@@ -526,7 +593,7 @@ mod tests {
         let path = Path::new(&path);
         let tokenizer = Tokenizer::from_file(path.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let model = PplxJoint::load(path, tokenizer, 4096, Default::default())?;
+        let model = PplxJoint::load(path, tokenizer.clone(), 4096, Default::default(), false)?;
         let request = || {
             serde_json::from_value::<super::d3::Request>(fixture["request"].clone())?
                 .into_pplx_common()
@@ -561,6 +628,33 @@ mod tests {
                 - 1,
         );
         assert!(model.prepare(too_short).is_err());
+
+        let isolated = PplxJoint::load(path, tokenizer, 4096, Default::default(), true)?;
+        let rows = isolated.prepare(request()?).map_err(anyhow::Error::msg)?;
+        for (row, separate) in rows.iter().zip(&planned) {
+            assert_eq!(row.encoding.input_ids, separate.encoding.input_ids);
+            let DecisionInput::BlockOptionTokens {
+                token_ids,
+                prefix_length,
+                group: None,
+            } = &row.input
+            else {
+                anyhow::bail!("Expected isolated block readout");
+            };
+            assert_eq!(
+                row.encoding.input_ids[*prefix_length - 1],
+                isolated.base.tokenizer.token_to_id(SEPARATOR).unwrap()
+            );
+            assert_eq!(token_ids, &[0, 1]);
+        }
+        let compact = super::super::input_token_count(&rows);
+        let groups = isolated.isolated_groups(&rows, Some(compact)).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], 0..2);
+        assert_eq!(
+            isolated.isolated_groups(&rows, Some(compact - 1)),
+            Some(vec![0..1, 1..2])
+        );
         Ok(())
     }
 
