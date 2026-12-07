@@ -117,8 +117,14 @@ class TorchAudioModel(BaseAudioEmbedModel):
                 text_embeds = None  # type: ignore
 
             if "input_features" in features:
+                # CLAP models with `enable_fusion=True` (e.g. laion/clap-htsat-fused)
+                # need `is_longer` to pick the fused path for each clip.
+                audio_kwargs = {}
+                if "is_longer" in features:
+                    audio_kwargs["is_longer"] = features["is_longer"]
                 audio_embeds = self.model.get_audio_features(
                     input_features=features.get("input_features"),
+                    **audio_kwargs,
                 )
             else:
                 audio_embeds = None
