@@ -423,6 +423,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#graceful-shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Graceful shutdown
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#quantization" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1275,6 +1286,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#graceful-shutdown" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Graceful shutdown
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#quantization" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1434,6 +1456,13 @@ missing from the image; startup errors list the compiled choices.</p>
 schema is available at <code>/api-doc/openapi.json</code>.</p>
 <p>CUDA inference requires SM80 (Ampere) or newer. SM75/Turing
 is unsupported; use a CPU build on hosts without a supported GPU.</p>
+<h2 id="graceful-shutdown">Graceful shutdown</h2>
+<p>On Ctrl+C or SIGTERM, the server stops accepting new connections and gives
+active HTTP requests and worker cleanup a combined 120 seconds by default.
+Set <code>INFINITY_SHUTDOWN_GRACE_PERIOD_SECONDS</code> to a positive integer to override
+the deadline. Builds with a custom environment prefix use that prefix instead
+of <code>INFINITY</code>. If the deadline expires, the process exits with status 1.
+Python subprocess backends interrupt pending calls as soon as shutdown starts.</p>
 <h2 id="quantization">Quantization</h2>
 <p><code>--dynamic-quantization none|fp8|mxfp8|nvfp4</code> selects a format independently of
 <code>--dtype</code>. It defaults to <code>none</code>. <code>fp8</code> uses rowwise FP8 projections; <code>mxfp8</code>
