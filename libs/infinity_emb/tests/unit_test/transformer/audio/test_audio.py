@@ -47,3 +47,27 @@ def test_clap_like_model(audio_sample):
     )
 
     torch.testing.assert_close(embeddings[0], embeddings[2])
+
+
+def test_clap_text_longer_than_20_tokens():
+    """CLAP's RoBERTa text tower takes 512 tokens; text must not be cut at 20."""
+    model_name = "hf-internal-testing/tiny-random-ClapModel"
+    model = TorchAudioModel(engine_args=EngineArgs(model_name_or_path=model_name))
+    prefix = (
+        "the sound of a dog barking loudly in a quiet park while children play and birds sing, "
+    )
+    texts = [prefix + "recorded in the morning", prefix + "recorded during a storm at night"]
+
+    embeddings = model.encode_post(model.encode_core(model.encode_pre(texts)))
+
+    reference = ClapModel.from_pretrained(model_name).eval()
+    processor = ClapProcessor.from_pretrained(model_name)
+    with torch.no_grad():
+        expected = reference.get_text_features(
+            **processor(text=texts, return_tensors="pt", padding=True)
+        )
+    expected = torch.nn.functional.normalize(expected, dim=-1)
+
+    torch.testing.assert_close(torch.tensor(np.stack(embeddings)), expected, rtol=0, atol=1e-4)
+    assert not np.allclose(embeddings[0], embeddings[1])
+    assert model.max_length == 512
