@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::signal;
 
-const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(120);
+const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(295);
 const GRACE_PERIOD_ENV: &str = infinity_v3_config::infinity_env!("SHUTDOWN_GRACE_PERIOD_SECONDS");
 
 /// Keep the deadline independent of Tokio and any native workers it is joining.
