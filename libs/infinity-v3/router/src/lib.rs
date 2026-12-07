@@ -1004,6 +1004,7 @@ pub async fn run_models(
 ) -> Result<()> {
     billing_headers()?;
     anyhow::ensure!(!configs.is_empty(), "At least one model is required");
+    let shutdown_deadline = shutdown::ShutdownDeadline::new()?;
     // CUDA discovery can block on the driver. Overlap it with frontend setup
     // without blocking a Tokio worker or starting unvalidated weight loading.
     let multiple = configs.len() > 1;
@@ -1083,6 +1084,7 @@ pub async fn run_models(
         let prom_builder = prometheus::prometheus_builer(addr, prometheus_port, max_input_length)?;
         http::server::run(
             registry.clone(),
+            shutdown_deadline.clone(),
             addr,
             prom_builder,
             payload_limit,
@@ -1093,6 +1095,7 @@ pub async fn run_models(
     }
     .await;
     registry.shutdown().await;
+    drop(shutdown_deadline);
     result
 }
 
