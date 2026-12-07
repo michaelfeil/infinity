@@ -2470,6 +2470,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     registry: ModelRegistry,
+    shutdown_deadline: shutdown::ShutdownDeadline,
     addr: SocketAddr,
     prom_builder: PrometheusBuilder,
     payload_limit: usize,
@@ -2501,7 +2502,7 @@ pub async fn run(
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown::shutdown_signal().await;
+            shutdown::shutdown_signal(shutdown_deadline).await;
             registry.interrupt_backends();
         })
         .await?;
