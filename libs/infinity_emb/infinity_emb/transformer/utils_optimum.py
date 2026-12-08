@@ -2,7 +2,7 @@
 # Copyright (c) 2023-now michaelfeil
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import numpy as np
 from huggingface_hub import HfApi, get_token  # type: ignore
@@ -33,6 +33,43 @@ def mean_pooling(last_hidden_states: np.ndarray, attention_mask: np.ndarray):
     mask_sum = np.maximum(np.sum(input_mask_expanded, axis=1), 1e-9)
 
     return sum_embeddings / mask_sum
+
+
+# model types whose position ids start at `pad_token_id + 1`, so the last
+# `pad_token_id + 1` rows of the position table can never be used by a token.
+_PADDING_OFFSET_POSITION_MODELS = {
+    "camembert",
+    "data2vec-text",
+    "ibert",
+    "longformer",
+    "mpnet",
+    "roberta",
+    "roberta-prelayernorm",
+    "xlm-roberta",
+    "xlm-roberta-xl",
+}
+
+
+def get_max_input_length(tokenizer: Any, config: Any, default: int = 512) -> int:
+    """Longest token sequence (special tokens included) the model accepts.
+
+    `config.max_position_embeddings` alone is too long for RoBERTa-style models:
+    XLM-R has 514 positions but only 512 usable tokens.
+    """
+    limits = []
+    model_max_length = getattr(tokenizer, "model_max_length", None)
+    # tokenizers without a configured limit report a huge sentinel (int(1e30))
+    if isinstance(model_max_length, int) and 0 < model_max_length < 1_000_000:
+        limits.append(model_max_length)
+    max_positions = getattr(config, "max_position_embeddings", None)
+    if isinstance(max_positions, int) and max_positions > 0:
+        pad_token_id = getattr(config, "pad_token_id", None)
+        if getattr(config, "model_type", None) in _PADDING_OFFSET_POSITION_MODELS and isinstance(
+            pad_token_id, int
+        ):
+            max_positions -= pad_token_id + 1
+        limits.append(max_positions)
+    return min(limits) if limits else default
 
 
 def cls_token_pooling(model_output, *args):
