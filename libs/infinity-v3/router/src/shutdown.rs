@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::signal;
 
-const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(120);
+const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(295);
 const GRACE_PERIOD_ENV: &str = infinity_v3_config::infinity_env!("SHUTDOWN_GRACE_PERIOD_SECONDS");
 
 /// Keep the deadline independent of Tokio and any native workers it is joining.
@@ -122,7 +122,7 @@ mod tests {
     fn grace_period_uses_default_and_validates_override() {
         assert_eq!(
             grace_period(Err(VarError::NotPresent)).unwrap(),
-            Duration::from_secs(120)
+            Duration::from_secs(295)
         );
         assert_eq!(
             grace_period(Ok("30".into())).unwrap(),
