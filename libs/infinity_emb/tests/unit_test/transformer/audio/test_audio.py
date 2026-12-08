@@ -71,3 +71,7 @@ def test_clap_text_longer_than_20_tokens():
     torch.testing.assert_close(torch.tensor(np.stack(embeddings)), expected, rtol=0, atol=1e-4)
     assert not np.allclose(embeddings[0], embeddings[1])
     assert model.max_length == 512
+    # usage counts the real tokens, not the padded context length
+    assert model.tokenize_lengths(["a dog", prefix]) == [
+        len(processor.tokenizer(t)["input_ids"]) for t in ["a dog", prefix]
+    ]
