@@ -194,7 +194,7 @@ struct Args {
     #[clap(
         long,
         env = infinity_v3_config::infinity_env!("IMAGE_MEMORY_BUDGET_MIB"),
-        default_value = "1024",
+        default_value = "4096",
         value_delimiter = ';'
     )]
     image_memory_budget_mib: Vec<usize>,
