@@ -39,7 +39,7 @@ is unsupported; use a CPU build on hosts without a supported GPU.
 ## Graceful shutdown
 
 On Ctrl+C or SIGTERM, the server stops accepting new connections and gives
-active HTTP requests and worker cleanup a combined 120 seconds by default.
+active HTTP requests and worker cleanup a combined 295 seconds by default.
 Set `INFINITY_SHUTDOWN_GRACE_PERIOD_SECONDS` to a positive integer to override
 the deadline. Builds with a custom environment prefix use that prefix instead
 of `INFINITY`. If the deadline expires, the process exits with status 1.

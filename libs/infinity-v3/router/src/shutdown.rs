@@ -122,7 +122,7 @@ mod tests {
     fn grace_period_uses_default_and_validates_override() {
         assert_eq!(
             grace_period(Err(VarError::NotPresent)).unwrap(),
-            Duration::from_secs(120)
+            Duration::from_secs(295)
         );
         assert_eq!(
             grace_period(Ok("30".into())).unwrap(),
