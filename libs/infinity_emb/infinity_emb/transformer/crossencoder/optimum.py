@@ -10,6 +10,7 @@ from infinity_emb.args import EngineArgs
 from infinity_emb.transformer.abstract import BaseCrossEncoder
 from infinity_emb.transformer.utils_optimum import (
     device_to_onnx,
+    get_max_input_length,
     get_onnx_files,
     optimize_model,
 )
@@ -57,11 +58,12 @@ class OptimumCrossEncoder(BaseCrossEncoder):
             trust_remote_code=engine_args.trust_remote_code,
         )
         self._infinity_tokenizer = copy.deepcopy(self.tokenizer)
+        self._max_length = get_max_input_length(self.tokenizer, self.config)
 
     def encode_pre(self, queries_docs: list[tuple[str, str]]) -> dict[str, np.ndarray]:
         encoded = self.tokenizer(
             queries_docs,
-            max_length=self.config.max_position_embeddings,
+            max_length=self._max_length,
             padding=True,
             truncation="longest_first",
             return_tensors="np",
