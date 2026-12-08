@@ -231,7 +231,7 @@ See [sequence limits](docs/cli.md#sequence-length-and-batch-capacity) for detail
 | `--hostname`, `--port` | HTTP bind address and port; defaults to `0.0.0.0:3000`. |
 | `--api-key` | Require `Authorization: Bearer …` on API requests. Can also be supplied through `INFINITY_API_KEY`. |
 | `--image-allowed-hosts` | Comma-separated host allowlist replacing the defaults; `--image-allowed-hosts=` permits inline media only. |
-| `--image-memory-budget-mib` | Memory budget for encoded images, preprocessing and prepared patches. |
+| `--image-memory-budget-mib` | Memory budget for encoded images, preprocessing and prepared patches. Defaults to 4096 MiB (4 GiB) per model. |
 | `--json-output` | Write structured JSON logs. |
 | `--prometheus-port` | Prometheus metrics port; defaults to `9000`. |
 | `--huggingface-hub-cache` | Model download cache directory. |

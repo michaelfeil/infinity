@@ -39,7 +39,7 @@ impl Default for MultimodalConfig {
             max_images: 16,
             max_image_bytes: 20 * 1024 * 1024,
             max_decoded_pixels: 16_777_216,
-            memory_budget_bytes: 1024 * 1024 * 1024,
+            memory_budget_bytes: 4096 * 1024 * 1024,
             workers: 2,
             download_concurrency: 8,
             timeout: Duration::from_secs(30),
