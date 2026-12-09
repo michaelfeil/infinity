@@ -1,5 +1,7 @@
+#include "helpers/prefix_linear.h"
 #include "kernels/qwen35_delta_chunks.h"
 #include "models/qwen35_models.h"
+#include "prefix_cache_test.h"
 #include <ATen/ATen.h>
 #include <set>
 #include <cmath>
@@ -8,7 +10,7 @@
 #include <vector>
 
 namespace {
-/// Token-by-token gated-delta recurrence in FP64, in the CPU reference operation order.
+/// Reference token-by-token gated-delta recurrence in FP64.
 std::pair<at::Tensor, at::Tensor> sequential(const at::Tensor& q,
                                              const at::Tensor& k,
                                              const at::Tensor& v,
@@ -165,9 +167,19 @@ void shared_prefix_plan() {
               "Rows without host ids must not share");
 }
 
+/// Off CUDA the suffix linear plans fall back to ATen linear, which must not see an undefined bias.
+void plan_fallback_without_bias(const c10::Device& device) {
+  infinity::PrefixLinearPlans plans;
+  auto x = at::randn({5, 16}), weight = at::randn({8, 16});
+  auto actual = plans.forward(x.to(device), weight.to(device), at::Tensor(), 37);
+  TORCH_CHECK(relative(actual, at::linear(x, weight)) < 1e-5,
+              "Prefix linear fallback without bias differs from linear");
+}
+
 /// Batched rows with a 70-token common prefix must match the rows run alone, for causal and
 /// noncausal full attention ahead of the gated-delta layer. Noncausal document states depend on
-/// each row's own later tokens, so those rows must not share their recurrence.
+/// each row's own later tokens, so those rows must not share their recurrence. Prefix-cache
+/// checkpoints and hits must reproduce uncached outputs.
 void batched_rows_match_single_rows(const c10::Device& device) {
   using namespace infinity;
   Options cfg;
@@ -247,8 +259,8 @@ void batched_rows_match_single_rows(const c10::Device& device) {
       loader[name] = value.to(device);
     auto model = create_qwen35(options, loader, device, at::kFloat);
     model->ready();
-    auto run = [&](const std::vector<std::vector<int64_t>>& sequences) {
-      std::vector<int32_t> ends;
+    auto packed = [&](const std::vector<std::vector<int64_t>>& sequences,
+                      std::vector<int32_t>& ends) {
       auto [ids, positions] = pack(sequences, ends);
       PackedInput input{ids.to(device),
                         at::zeros_like(ids).to(device),
@@ -259,7 +271,11 @@ void batched_rows_match_single_rows(const c10::Device& device) {
                         int64_t(sequences.back().size())};
       input.host_ids = ids;
       input.host_positions = positions;
-      return model->forward(input).to(at::kCPU);
+      return input;
+    };
+    auto run = [&](const std::vector<std::vector<int64_t>>& sequences) {
+      std::vector<int32_t> ends;
+      return model->forward(packed(sequences, ends)).to(at::kCPU);
     };
     auto batched = run(rows);
     auto single = at::cat({run({rows[0]}), run({rows[1]})}, 0);
@@ -269,6 +285,8 @@ void batched_rows_match_single_rows(const c10::Device& device) {
                 causal,
                 " error=",
                 error);
+    std::vector<int32_t> ends;
+    check_prefix_cache(*model, packed(rows, ends));
   }
 }
 }
@@ -283,9 +301,8 @@ int main(int argc, char** argv) {
   for (bool correlated : {false, true})
     recurrence_matches_sequential(device, correlated);
   shared_prefix_plan();
-  // Only MPS runs the chunked recurrence and its prefix sharing inside the model.
-  if (device.is_mps())
-    batched_rows_match_single_rows(device);
+  plan_fallback_without_bias(device);
+  batched_rows_match_single_rows(device);
   std::cout << "Qwen3.5 chunked gated delta matches the sequential recurrence on " << device
             << '\n';
 }
