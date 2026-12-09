@@ -421,7 +421,8 @@ class Gemma final : public Model {
 #endif
 #ifdef INFINITY_TORCH_MOE_MXFP8
                  ,
-                 const GemmaMoeMxfp8* mx_moe = nullptr
+                 const GemmaMoeMxfp8* mx_moe = nullptr,
+                 bool* epilogue_fused = nullptr
 #endif
   ) const {
     // Precomputed inputs reuse the shared pre-feedforward RMS statistic; the
@@ -446,8 +447,22 @@ class Gemma final : public Model {
     auto act = string("hidden_activation", "gelu_pytorch_tanh");
 #ifdef INFINITY_TORCH_MOE_MXFP8
     if (mx_moe) {
-      auto output = mx_moe->forward(
-          input, logits, weight(router_f32, prefix + p + "router.per_expert_scale"));
+      const auto& expert_scales = weight(router_f32, prefix + p + "router.per_expert_scale");
+      if (epilogue_fused) {
+        GemmaMoeMxfp8Epilogue epilogue{
+            residual,
+            dense,
+            weight(norm_scales, prefix + p + "post_feedforward_layernorm_1.weight"),
+            weight(norm_scales, prefix + p + "post_feedforward_layernorm_2.weight"),
+            weight(norm_scales, prefix + p + "post_feedforward_layernorm.weight"),
+            w(p + "layer_scalar"),
+            epsilon};
+        if (mx_moe->can_fuse_epilogue(epilogue)) {
+          *epilogue_fused = true;
+          return mx_moe->forward(input, logits, expert_scales, &epilogue);
+        }
+      }
+      auto output = mx_moe->forward(input, logits, expert_scales);
       return norm(dense, p + "post_feedforward_layernorm_1") +
              norm(output, p + "post_feedforward_layernorm_2");
     }
@@ -2779,6 +2794,10 @@ public:
       };
       auto mlp = layer.dense_mlp.forward(normalized, mlp_context);
 
+#ifdef INFINITY_TORCH_MOE_MXFP8
+      const bool allow_moe_epilogue = !legacy && !embedding2 && ple_width == 0 && !ple.defined();
+      bool moe_epilogue_fused = false;
+#endif
       if (boolean("enable_moe_block", false))
         mlp = moe(states,
                   mlp,
@@ -2792,9 +2811,16 @@ public:
 #endif
 #ifdef INFINITY_TORCH_MOE_MXFP8
                       ,
-                  layer.mx_moe.get()
+                  layer.mx_moe.get(),
+                  allow_moe_epilogue ? &moe_epilogue_fused : nullptr
 #endif
         );
+#ifdef INFINITY_TORCH_MOE_MXFP8
+      if (moe_epilogue_fused) {
+        states = std::move(mlp);
+        continue;
+      }
+#endif
 #ifdef INFINITY_TORCH_CUDA_KERNELS
       const auto* layer_scale =
           publisher_sequence && ple_width == 0 ? &w(p + "layer_scalar") : nullptr;

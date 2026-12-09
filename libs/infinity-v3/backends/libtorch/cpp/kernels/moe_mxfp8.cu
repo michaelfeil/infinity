@@ -24,6 +24,154 @@ constexpr int64_t kPaddedExpertRows = 128;
 constexpr int64_t kScaleVector = 32;
 constexpr int64_t kScaleBlock = 4;
 constexpr int64_t kScaleTile = 128;
+constexpr unsigned int kNormLanes = 1024;
+constexpr unsigned int kNormThreads = 128;
+constexpr unsigned int kColumnsPerThread = kNormLanes / kNormThreads;
+
+struct alignas(16) NormValues {
+  __nv_bfloat16 values[kColumnsPerThread];
+};
+
+struct EpilogueOperands {
+  const NormValues* residual;
+  const NormValues* dense;
+  const float* dense_scale;
+  const float* routed_scale;
+  const float* output_scale;
+  const __nv_bfloat16* layer_scalar;
+  float epsilon;
+};
+
+template <bool Pair>
+__device__ __forceinline__ void rms_denominators(const float (&partial)[kColumnsPerThread],
+                                                 const float (&second_partial)[kColumnsPerThread],
+                                                 float* sums,
+                                                 float* second_sums,
+                                                 unsigned int width,
+                                                 float epsilon) {
+  // These leaves have the same logical order as the Gemma BF16 reference RMS.
+  // Unused leaves add zero when the width is smaller than 1024.
+#pragma unroll
+  for (unsigned int i = 0; i < kColumnsPerThread; ++i) {
+    const auto lane = threadIdx.x * kColumnsPerThread + i;
+    sums[lane] = partial[i];
+    if constexpr (Pair)
+      second_sums[lane] = second_partial[i];
+  }
+  for (unsigned int step = kNormLanes / 2; step >= 32; step /= 2) {
+    __syncthreads();
+    for (auto lane = threadIdx.x; lane < step; lane += blockDim.x) {
+      sums[lane] += sums[lane + step];
+      if constexpr (Pair)
+        second_sums[lane] += second_sums[lane + step];
+    }
+  }
+  if (threadIdx.x < 32) {
+    float sum = sums[threadIdx.x];
+    float second = Pair ? second_sums[threadIdx.x] : 0.f;
+    for (int step = 16; step > 0; step /= 2) {
+      sum += __shfl_down_sync(0xffffffff, sum, step);
+      if constexpr (Pair)
+        second += __shfl_down_sync(0xffffffff, second, step);
+    }
+    if (threadIdx.x == 0) {
+      const float reciprocal = static_cast<float>(1.0 / static_cast<double>(width));
+      sums[0] = sqrtf(__fadd_rn(__fmul_rn(sum, reciprocal), epsilon));
+      if constexpr (Pair)
+        second_sums[0] = sqrtf(__fadd_rn(__fmul_rn(second, reciprocal), epsilon));
+    }
+  }
+  __syncthreads();
+}
+
+// Preserve the expert order and BF16 rounding of the existing MIT-licensed
+// Candle Gemma combine. Keep its result within the block for the three norms,
+// residual add and layer scalar, rounding at the original tensor boundaries.
+__global__ void gemma4_moe_combine_epilogue(const float* expert_output,
+                                            const uint32_t* mapping,
+                                            const float* weights,
+                                            EpilogueOperands operands,
+                                            NormValues* output,
+                                            unsigned int width) {
+  extern __shared__ NormValues routed_rows[];
+  __shared__ float dense_sums[kNormLanes], routed_sums[kNormLanes];
+  __shared__ size_t expert_offsets[kTopK];
+  __shared__ float route_weights[kTopK];
+  const size_t token = blockIdx.x;
+  const size_t row = token * (width / kColumnsPerThread);
+  if (threadIdx.x < kTopK) {
+    const size_t slot = token * kTopK + threadIdx.x;
+    expert_offsets[threadIdx.x] = static_cast<size_t>(mapping[slot]) * width;
+    route_weights[threadIdx.x] = weights[slot];
+  }
+  __syncthreads();
+
+  float dense_partial[kColumnsPerThread]{}, routed_partial[kColumnsPerThread]{};
+  for (auto col = threadIdx.x * kColumnsPerThread; col < width; col += kNormLanes) {
+    float weighted[kColumnsPerThread]{};
+#pragma unroll
+    for (int expert = 0; expert < kTopK; ++expert) {
+      const float* values = expert_output + expert_offsets[expert] + col;
+      const float4 first = *reinterpret_cast<const float4*>(values);
+      const float4 last = *reinterpret_cast<const float4*>(values + 4);
+      const float elements[kColumnsPerThread] = {
+          first.x, first.y, first.z, first.w, last.x, last.y, last.z, last.w};
+#pragma unroll
+      for (unsigned int i = 0; i < kColumnsPerThread; ++i)
+        weighted[i] += __bfloat162float(__float2bfloat16_rn(elements[i] * route_weights[expert]));
+    }
+    const auto vec = col / kColumnsPerThread;
+    const auto dense = operands.dense[row + vec];
+    NormValues routed;
+#pragma unroll
+    for (unsigned int i = 0; i < kColumnsPerThread; ++i) {
+      routed.values[i] = __float2bfloat16_rn(weighted[i]);
+      const float d = __bfloat162float(dense.values[i]);
+      const float r = __bfloat162float(routed.values[i]);
+      dense_partial[i] = __fmaf_rn(d, d, dense_partial[i]);
+      routed_partial[i] = __fmaf_rn(r, r, routed_partial[i]);
+    }
+    routed_rows[vec] = routed;
+  }
+  rms_denominators<true>(
+      dense_partial, routed_partial, dense_sums, routed_sums, width, operands.epsilon);
+  const float dense_denom = dense_sums[0], routed_denom = routed_sums[0];
+  float combined_partial[kColumnsPerThread]{};
+  for (auto col = threadIdx.x * kColumnsPerThread; col < width; col += kNormLanes) {
+    const auto vec = col / kColumnsPerThread;
+    const auto dense = operands.dense[row + vec];
+    auto combined = routed_rows[vec];
+#pragma unroll
+    for (unsigned int i = 0; i < kColumnsPerThread; ++i) {
+      const auto d = __float2bfloat16_rn((__bfloat162float(dense.values[i]) / dense_denom) *
+                                         operands.dense_scale[col + i]);
+      const auto r = __float2bfloat16_rn((__bfloat162float(combined.values[i]) / routed_denom) *
+                                         operands.routed_scale[col + i]);
+      combined.values[i] = __hadd(d, r);
+      const float v = __bfloat162float(combined.values[i]);
+      combined_partial[i] = __fmaf_rn(v, v, combined_partial[i]);
+    }
+    routed_rows[vec] = combined;
+  }
+  // Every thread must finish reading the first denominator before we reuse it.
+  __syncthreads();
+  rms_denominators<false>(
+      combined_partial, combined_partial, dense_sums, nullptr, width, operands.epsilon);
+  const float output_denom = dense_sums[0];
+  const auto scalar = *operands.layer_scalar;
+  for (auto col = threadIdx.x * kColumnsPerThread; col < width; col += kNormLanes) {
+    const auto vec = col / kColumnsPerThread;
+    const auto residual = operands.residual[row + vec];
+    auto combined = routed_rows[vec];
+#pragma unroll
+    for (unsigned int i = 0; i < kColumnsPerThread; ++i) {
+      const auto normalized = __float2bfloat16_rn(
+          (__bfloat162float(combined.values[i]) / output_denom) * operands.output_scale[col + i]);
+      combined.values[i] = __hmul(__hadd(residual.values[i], normalized), scalar);
+    }
+    output[row + vec] = combined;
+  }
+}
 
 size_t checked_mul(size_t lhs, size_t rhs, const char* label) {
   TORCH_CHECK(rhs == 0 || lhs <= static_cast<size_t>(-1) / rhs, label);
@@ -234,9 +382,33 @@ size_t GemmaMoeMxfp8::workspace_bytes(int64_t tokens) const {
   return required_bytes(tokens, capacity_rows(tokens, experts_), hidden_, intermediate_, experts_);
 }
 
+bool GemmaMoeMxfp8::can_fuse_epilogue(const GemmaMoeMxfp8Epilogue& epilogue) const {
+  if (!defined() || hidden_ > 8192 || !epilogue.residual.defined() ||
+      epilogue.residual.dim() != 2 || epilogue.residual.size(1) != hidden_)
+    return false;
+  const auto device = gate_up_.device();
+  auto valid = [&](const at::Tensor& tensor, at::ScalarType dtype) {
+    return tensor.defined() && tensor.device() == device && tensor.scalar_type() == dtype &&
+           tensor.is_contiguous();
+  };
+  for (const auto* states : {&epilogue.residual, &epilogue.dense}) {
+    if (!valid(*states, at::kBFloat16) || states->sizes() != epilogue.residual.sizes() ||
+        reinterpret_cast<uintptr_t>(states->const_data_ptr()) % alignof(NormValues) != 0)
+      return false;
+  }
+  for (const auto* scale :
+       {&epilogue.dense_norm_scale, &epilogue.routed_norm_scale, &epilogue.output_norm_scale}) {
+    if (!valid(*scale, at::kFloat) || scale->dim() != 1 || scale->numel() != hidden_)
+      return false;
+  }
+  return valid(epilogue.layer_scalar, at::kBFloat16) && epilogue.layer_scalar.dim() == 1 &&
+         epilogue.layer_scalar.numel() == 1;
+}
+
 at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
                                   const at::Tensor& logits,
-                                  const at::Tensor& expert_scales) const {
+                                  const at::Tensor& expert_scales,
+                                  const GemmaMoeMxfp8Epilogue* epilogue) const {
   TORCH_CHECK(defined() && input.is_cuda() && input.dim() == 2 && input.is_contiguous() &&
                   input.scalar_type() == at::kBFloat16 && input.size(1) == hidden_,
               "Gemma MoE MXFP8 input must be contiguous CUDA BF16 [tokens,hidden]");
@@ -254,14 +426,15 @@ at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
   TORCH_CHECK(tokens <= INT_MAX / kTopK, "Gemma MoE MXFP8 token count exceeds the routing limit");
   const auto bytes = workspace_bytes(tokens);
   auto scratch = at::empty({static_cast<int64_t>(bytes)}, input.options().dtype(at::kByte));
-  return forward(input, logits, expert_scales, scratch.data_ptr(), bytes);
+  return forward(input, logits, expert_scales, scratch.data_ptr(), bytes, epilogue);
 }
 
 at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
                                   const at::Tensor& logits,
                                   const at::Tensor& expert_scales,
                                   void* scratch,
-                                  size_t scratch_bytes) const {
+                                  size_t scratch_bytes,
+                                  const GemmaMoeMxfp8Epilogue* epilogue) const {
   TORCH_CHECK(defined() && input.is_cuda() && input.dim() == 2 && input.is_contiguous() &&
                   input.scalar_type() == at::kBFloat16 && input.size(1) == hidden_,
               "Gemma MoE MXFP8 input must be contiguous CUDA BF16 [tokens,hidden]");
@@ -277,6 +450,10 @@ at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
   if (tokens == 0)
     return at::empty_like(input);
   TORCH_CHECK(tokens <= INT_MAX / kTopK, "Gemma MoE MXFP8 token count exceeds the routing limit");
+  TORCH_CHECK(!epilogue ||
+                  (can_fuse_epilogue(*epilogue) && epilogue->residual.sizes() == input.sizes() &&
+                   epilogue->residual.device() == input.device()),
+              "Invalid Gemma MoE MXFP8 fused epilogue operands");
   const auto capacity = capacity_rows(tokens, experts_);
   const auto required = required_bytes(tokens, capacity, hidden_, intermediate_, experts_);
   TORCH_CHECK(scratch && scratch_bytes >= required,
@@ -375,7 +552,23 @@ at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   auto output = at::empty_like(input);
-  if (hidden_ % 8 == 0 && (reinterpret_cast<uintptr_t>(output.const_data_ptr()) & 15) == 0) {
+  if (epilogue) {
+    const EpilogueOperands operands{
+        reinterpret_cast<const NormValues*>(epilogue->residual.const_data_ptr()),
+        reinterpret_cast<const NormValues*>(epilogue->dense.const_data_ptr()),
+        epilogue->dense_norm_scale.const_data_ptr<float>(),
+        epilogue->routed_norm_scale.const_data_ptr<float>(),
+        epilogue->output_norm_scale.const_data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16*>(epilogue->layer_scalar.const_data_ptr()),
+        static_cast<float>(epilogue->epsilon)};
+    gemma4_moe_combine_epilogue<<<tokens, kNormThreads, hidden_ * sizeof(__nv_bfloat16), stream>>>(
+        b.expert_output,
+        b.mapping,
+        b.weights,
+        operands,
+        reinterpret_cast<NormValues*>(output.mutable_data_ptr()),
+        hidden_);
+  } else if (hidden_ % 8 == 0 && (reinterpret_cast<uintptr_t>(output.const_data_ptr()) & 15) == 0) {
     gemma4_moe_combine_vec8<<<static_cast<unsigned>((tokens * (hidden_ / 8) + 255) / 256),
                               256,
                               0,
