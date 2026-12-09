@@ -191,7 +191,7 @@ GPUs as replicas; each GPU loads a complete model, rather than a shard.
 | `--model-id` | Hugging Face model ID or local checkpoint directory. Repeat to serve multiple models. |
 | `--revision` | Pin a Hugging Face commit, tag or branch. |
 | `--served-model-name` | Public model name accepted by the API; defaults to the checkpoint ID. |
-| `--torch-device` | `auto`, `cpu` or `cuda`. |
+| `--torch-device` | `auto`, `cpu`, `cuda` or `mps` (Apple GPU, never chosen by `auto`). |
 | `--dtype` | `auto`, `float32`, `float16` or `bfloat16`; CUDA attention requires FP16/BF16. |
 | `--device-id` | Run on one visible accelerator ordinal, such as `0`. |
 | `--backend-device-ids` | Select CUDA replicas, such as `0,1`, or `auto`. |

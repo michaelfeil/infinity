@@ -1969,8 +1969,8 @@ public:
                 "Block-bidirectional attention requires a causal Gemma4 option-token model");
     if (boolean("enable_moe_block", false))
       TORCH_CHECK(!legacy && !embedding2, "Gemma4 expert routing requires Gemma4 architecture");
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(),
-                "Gemma packed attention supports CPU/CUDA only");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "Gemma packed attention supports CPU, CUDA and MPS only");
     if (device.is_cuda())
       TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16,
                   "Packed CUDA Gemma requires half/bfloat16");

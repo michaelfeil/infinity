@@ -1243,7 +1243,8 @@ public:
     TORCH_CHECK(integer("linear_key_head_dim", 128) == 128 &&
                     integer("linear_value_head_dim", 128) == 128,
                 "Qwen3.5 DeltaNet requires head dimension128");
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(), "Native Qwen3.5 supports CPU/CUDA");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "Native Qwen3.5 supports CPU, CUDA and MPS");
     if (device.is_cuda())
       TORCH_CHECK(dtype == at::kBFloat16, "Native Qwen3.5 CUDA DeltaNet requires BF16");
     auto theta = real("rope_parameters.rope_theta", 10000.);
