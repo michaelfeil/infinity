@@ -1119,7 +1119,7 @@ at::Tensor PrefixCache::run(const Model& model,
                       key.media.end());
       key.media.shrink_to_fit();
       key.fingerprints.resize(
-          std::min(key.fingerprints.size(), key.tokens.size() / prefix_block_tokens));
+          std::min<size_t>(key.fingerprints.size(), key.tokens.size() / prefix_block_tokens));
       bool resident_exact =
           resident && !key.image_context && key.media.empty()
               ? bool(resident->exact(key, operation, reuse_layout, false))

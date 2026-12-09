@@ -1189,8 +1189,9 @@ class Gemma final : public Model {
         for (const auto& image : input.images) {
           auto it =
               std::upper_bound(input.offsets, input.offsets + input.batch + 1, image.token_start);
-          auto row = it - input.offsets - 1,
-               relative = image.token_start - input.offsets[row] + input.prefix->hits[row];
+          // Two declarations: on macOS ptrdiff_t (long) and int64_t (long long) differ.
+          auto row = it - input.offsets - 1;
+          int64_t relative = image.token_start - input.offsets[row] + input.prefix->hits[row];
           auto start = std::max<int64_t>(0, relative - (layer.window - 1));
           auto count = relative + image.token_count - start;
           auto iq = q.narrow(0, image.token_start, image.token_count);
