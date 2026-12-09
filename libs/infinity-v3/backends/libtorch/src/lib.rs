@@ -390,7 +390,9 @@ fn resolve_device_with(
         }),
         "cpu" => Ok("cpu".into()),
         device if device.starts_with("cuda:") => Ok(device.into()),
-        _ => Err(start("LibTorch 2.14.1 varlen attention requires CUDA; only CPU reference and CUDA are supported")),
+        // Apple GPU: the CPU reference paths run with MPS tensors.
+        "mps" | "mps:0" => Ok("mps:0".into()),
+        _ => Err(start("LibTorch 2.14.1 varlen attention requires CUDA; only CPU reference, CUDA and MPS are supported")),
     }
 }
 
@@ -2955,10 +2957,19 @@ mod tests {
         assert_eq!(resolve("cuda:0", false).unwrap(), "cuda:0");
         assert_eq!(resolve("cuda:3", true).unwrap(), "cuda:3");
         assert_eq!(resolve("cpu", true).unwrap(), "cpu");
+        assert_eq!(resolve("mps", true).unwrap(), "mps:0");
+        assert_eq!(resolve("mps:0", false).unwrap(), "mps:0");
+        assert!(resolve("mps:1", false).is_err());
         assert!(resolve("tpu", true)
             .unwrap_err()
             .to_string()
-            .contains("only CPU reference and CUDA are supported"));
+            .contains("only CPU reference, CUDA and MPS are supported"));
+        assert!(validate_dynamic_quantization(
+            DynamicQuantization::Fp8,
+            "bfloat16",
+            &resolve("mps", false).unwrap()
+        )
+        .is_err());
         assert!(validate_dynamic_quantization(
             DynamicQuantization::Fp8,
             "bfloat16",

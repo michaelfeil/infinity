@@ -409,8 +409,8 @@ struct Encoder final : Model {
                     activation == "tanh",
                 "Unsupported encoder activation: ",
                 activation);
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(),
-                "Packed encoders currently support CPU and CUDA");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "Packed encoders currently support CPU, CUDA and MPS");
     if (device.is_cuda())
       TORCH_CHECK(
           (dtype == at::kHalf || dtype == at::kBFloat16) && (hidden / heads) % 8 == 0 &&
@@ -1156,7 +1156,8 @@ struct Mpnet final : Model {
   void ready() override {
     TORCH_CHECK(hidden > 0 && heads > 0 && hidden % heads == 0 && layers > 0,
                 "Invalid MPNet dimensions");
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(), "MPNet supports CPU and CUDA");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "MPNet supports CPU, CUDA and MPS");
     prefix = weights.count("mpnet.embeddings.word_embeddings.weight") ? "mpnet." : "";
     w("embeddings.word_embeddings.weight");
     w("embeddings.position_embeddings.weight");
@@ -1371,7 +1372,8 @@ struct Deberta final : Model {
   void ready() override {
     TORCH_CHECK(hidden > 0 && heads > 0 && dim > 0 && layers > 0 && span > 0,
                 "Invalid DeBERTa configuration");
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(), "DeBERTa supports CPU and CUDA");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "DeBERTa supports CPU, CUDA and MPS");
     prefix = weights.count("deberta.embeddings.word_embeddings.weight") ? "deberta." : "";
     auto relative =
         o.boolean("relative_attention", false) ? w("encoder.rel_embeddings.weight") : at::Tensor();

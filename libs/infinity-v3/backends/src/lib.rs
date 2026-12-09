@@ -278,6 +278,8 @@ pub enum TorchDevice {
     Auto,
     Cpu,
     Cuda,
+    /// Apple GPU through Metal Performance Shaders: one device, never selected by `auto`.
+    Mps,
 }
 impl TorchDevice {
     pub fn resolved(self) -> Result<Self, BackendError> {
@@ -314,6 +316,7 @@ impl TorchDevice {
             Self::Auto => "auto".into(),
             Self::Cpu => "cpu".into(),
             Self::Cuda => format!("cuda:{index}"),
+            Self::Mps => "mps:0".into(),
         }
     }
 }
@@ -353,7 +356,7 @@ fn validate_dynamic_quantization_request(
             dynamic_quantization.as_str()
         )));
     }
-    if torch_device == TorchDevice::Cpu {
+    if matches!(torch_device, TorchDevice::Cpu | TorchDevice::Mps) {
         return Err(BackendError::Start(format!(
             "{} dynamic quantization requires CUDA",
             dynamic_quantization.as_str()
@@ -1674,6 +1677,18 @@ mod backend_selection_tests {
     }
 
     #[test]
+    fn explicit_devices_resolve_without_queries() {
+        for device in [TorchDevice::Cpu, TorchDevice::Cuda, TorchDevice::Mps] {
+            assert_eq!(device.resolved().unwrap(), device);
+        }
+        assert_eq!(TorchDevice::Cpu.name(3), "cpu");
+        assert_eq!(TorchDevice::Cuda.name(3), "cuda:3");
+        // MPS exposes a single device; replica indices never select another one.
+        assert_eq!(TorchDevice::Mps.name(0), "mps:0");
+        assert_eq!(TorchDevice::Mps.name(3), "mps:0");
+    }
+
+    #[test]
     fn unavailable_backend_reports_compiled_choices() {
         for kind in [BackendKind::Libtorch, BackendKind::PythonBackend] {
             let result = kind.ensure_compiled();
@@ -1731,16 +1746,18 @@ mod backend_selection_tests {
             .unwrap_err()
             .to_string()
             .contains("LibTorch"));
-            assert!(validate_dynamic_quantization_request(
-                dynamic_quantization,
-                DynamicQuantizationScope::Auto,
-                BackendKind::Libtorch,
-                &DType::Bfloat16,
-                TorchDevice::Cpu,
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("CUDA"));
+            for device in [TorchDevice::Cpu, TorchDevice::Mps] {
+                assert!(validate_dynamic_quantization_request(
+                    dynamic_quantization,
+                    DynamicQuantizationScope::Auto,
+                    BackendKind::Libtorch,
+                    &DType::Bfloat16,
+                    device,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("CUDA"));
+            }
             assert!(validate_dynamic_quantization_request(
                 dynamic_quantization,
                 DynamicQuantizationScope::Auto,

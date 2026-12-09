@@ -70,7 +70,9 @@ at::Tensor prefix_linear(const at::Tensor& input,
   if (packed.prefix && packed.prefix->linear)
     return packed.prefix->linear->forward(
         input, weight, bias, radix_ids(packed.prefix->original).numel());
-  return at::linear(input, weight, bias);
+  // An undefined bias must be absent: LibTorch's linear kernels treat any present optional as a
+  // bias tensor.
+  return at::linear(input, weight, bias.defined() ? std::optional<at::Tensor>(bias) : std::nullopt);
 }
 
 const PrefixLayer* PrefixContext::previous(int64_t row, int64_t layer) const {
@@ -1119,7 +1121,7 @@ at::Tensor PrefixCache::run(const Model& model,
                       key.media.end());
       key.media.shrink_to_fit();
       key.fingerprints.resize(
-          std::min(key.fingerprints.size(), key.tokens.size() / prefix_block_tokens));
+          std::min<size_t>(key.fingerprints.size(), key.tokens.size() / prefix_block_tokens));
       bool resident_exact =
           resident && !key.image_context && key.media.empty()
               ? bool(resident->exact(key, operation, reuse_layout, false))
