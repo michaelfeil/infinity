@@ -163,19 +163,11 @@ protocols built on them. CUDA-only features remain unavailable: dynamic
 quantization, FlashAttention and InfinityFA4, custom CUDA kernels and CUDA
 graphs. Use `float16` or `bfloat16`; `float32` gives reference results.
 
-Qwen3.5 gated-delta layers evaluate the recurrence in chunks of 64 tokens on
-MPS instead of the per-token reference loop, whose many small operations are
-dominated by launch overhead on the GPU. For models with causal attention, rows
-of one batch that share at least 64 leading tokens, such as several decision
-questions about one document, reuse the shared part of the recurrence.
-Noncausal and block-attention models never share it. Two switches, read when
-the model loads:
-
-- `INFINITY_TORCH_MPS_DELTA_REFERENCE=1` selects the per-token reference
-  recurrence.
-- `INFINITY_TORCH_MPS_PREFIX_SHARING=0` disables in-batch prefix sharing.
-
-Both follow the compile-time `ENV_VAR_BASE` setting.
+Without the CUDA kernels, on CPU and MPS alike, Qwen3.5 gated-delta layers
+evaluate the recurrence in chunks of 64 tokens rather than token by token. For
+models with causal attention, rows of one batch that share at least 64 leading
+tokens, such as several decision questions about one document, reuse the shared
+part of the recurrence. Noncausal and block-attention models never share it.
 
 ### Build on macOS
 

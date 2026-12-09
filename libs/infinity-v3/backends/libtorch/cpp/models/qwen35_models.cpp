@@ -80,7 +80,6 @@ class Qwen35 final : public Model {
   int64_t block_kv_chunk_tokens = 500000;
   bool block_paged = true;
   bool delta_prefill = false;
-  bool mps_delta_reference = false, mps_prefix_sharing = true;
   at::Tensor cos_cache, sin_cache;
 
   /// Dense, routed, and shared-expert projections for one Qwen3.5 feed-forward block.
@@ -706,118 +705,17 @@ class Qwen35 final : public Model {
                                 : prefix_projection(gated, p + "o_proj", input);
   }
 
-  /// Evaluate sequence-local convolution and gated-delta updates
-  /// on CPU with explicit recurrent state.
-  at::Tensor delta_cpu(const at::Tensor& qkv,
-                       const at::Tensor& z,
-                       const at::Tensor& ab,
-                       const std::string& p,
-                       const PackedInput& input,
-                       BlockCache* cache = nullptr,
-                       bool prefill = false,
-                       int64_t cache_layer = -1) const {
-    // Exact-length reference recurrence. No sequence padding and no persistent state.
-    auto kh = integer("linear_num_key_heads"), vh = integer("linear_num_value_heads");
-    auto channels = (2 * kh + vh) * 128;
-    auto conv = w(p + "conv1d.weight").view({channels, -1});
-    auto kernel = conv.size(-1);
-    auto alog = w(p + "A_log").to(at::kFloat), dt = w(p + "dt_bias").to(at::kFloat);
-    std::vector<at::Tensor> outputs;
-    std::vector<at::Tensor> states;
-    for (int64_t row = 0; row < input.batch; ++row) {
-      auto start = input.offsets[row], length = input.offsets[row + 1] - start;
-      auto prior = input.prefix ? input.prefix->previous(row, cache_layer) : nullptr;
-      TORCH_CHECK(!input.prefix || !input.prefix->hits[row] ||
-                      (prior && prior->recurrent.defined()),
-                  "Missing recurrent prefix checkpoint");
-      const auto source = cache && !prefill ? input.block_prefix_sources[row] : row;
-      auto history = prior && prior->convolution.defined() ? prior->convolution
-                     : cache && !prefill
-                         ? cache->history.narrow(0,
-                                                 cache->history_offsets[source],
-                                                 cache->history_offsets[source + 1] -
-                                                     cache->history_offsets[source])
-                         : at::Tensor();
-      const auto previous = history.defined() ? history.size(0) : 0;
-      auto raw = history.defined() ? at::cat({history, qkv.narrow(0, start, length)}, 0)
-                                   : qkv.narrow(0, start, length);
-      std::vector<at::Tensor> convolved;
-      for (int64_t t = 0; t < length; ++t) {
-        auto sum = at::zeros({channels}, qkv.options().dtype(at::kFloat));
-        for (int64_t j = 0; j < kernel; ++j) {
-          auto source = previous + t + j - kernel + 1;
-          if (source >= 0)
-            sum = sum + raw.select(0, source).to(at::kFloat) * conv.select(1, j).to(at::kFloat);
-        }
-        convolved.push_back(at::silu(sum.to(dtype)).to(dtype));
-      }
-      auto values = at::stack(convolved, 0);
-      // Depthwise-convolved rows contain [Q, K, V] with fixed feature width 128 per head. Q/K are
-      // normalized in FP32, then repeated to match the larger value-head count.
-      auto q = values.narrow(-1, 0, kh * 128).view({length, kh, 128}).to(at::kFloat);
-      auto k = values.narrow(-1, kh * 128, kh * 128).view({length, kh, 128}).to(at::kFloat);
-      auto v = values.narrow(-1, 2 * kh * 128, vh * 128).view({length, vh, 128}).to(at::kFloat);
-      q = q * at::rsqrt(q.square().sum(-1, true) + 1e-6) / std::sqrt(128.);
-      k = k * at::rsqrt(k.square().sum(-1, true) + 1e-6);
-      q = at::repeat_interleave(q, vh / kh, 1);
-      k = at::repeat_interleave(k, vh / kh, 1);
-      auto alpha = ab.narrow(0, start, length).narrow(-1, 0, vh).to(at::kFloat) + dt;
-      auto decay = at::exp(-at::exp(alog) * at::softplus(alpha));
-      auto beta = at::sigmoid(ab.narrow(0, start, length).narrow(-1, vh, vh).to(at::kFloat))
-                      .to(dtype)
-                      .to(at::kFloat);
-      // The FP32 state is [value_heads, key_dim, value_dim]. Clone retained state before mutation
-      // so separate suffixes never overwrite their representative prefix checkpoint.
-      auto state = prior && prior->recurrent.defined() ? prior->recurrent.clone()
-                   : cache && !prefill                 ? cache->state.select(0, source).clone()
-                                                       : at::zeros({vh, 128, 128}, q.options());
-      for (int64_t t = 0; t < length; ++t) {
-        auto kt = k.select(0, t), qt = q.select(0, t);
-        // Decay old memory first, compute the value prediction at K, then apply the beta-weighted
-        // rank-one correction before reading the updated state with Q.
-        state = state * decay.select(0, t).view({vh, 1, 1});
-        auto memory = (state * kt.unsqueeze(-1)).sum(1);
-        auto delta = (v.select(0, t) - memory) * beta.select(0, t).unsqueeze(-1);
-        state = state + kt.unsqueeze(-1) * delta.unsqueeze(1);
-        if (input.prefix && input.prefix->writers[row] &&
-            input.prefix->hits[row] + t + 1 ==
-                int64_t(input.prefix->writers[row]->identity.tokens.size())) {
-          auto history = qkv.narrow(0, start, t + 1);
-          if (prior && prior->convolution.defined())
-            history = at::cat({prior->convolution, history}, 0);
-          history = history.narrow(0,
-                                   std::max<int64_t>(0, history.size(0) - (kernel - 1)),
-                                   std::min<int64_t>(history.size(0), kernel - 1));
-          input.prefix->checkpoint(row, cache_layer, state, history);
-        }
-        auto out = (state * qt.unsqueeze(-1)).sum(1).to(dtype);
-        auto f = out.to(at::kFloat);
-        out = (f * at::rsqrt(f.square().mean(-1, true) + epsilon)).to(dtype);
-        out = (out * w(p + "norm.weight")).to(dtype);
-        outputs.push_back(
-            (out.to(at::kFloat) * at::silu(z.select(0, start + t).view({vh, 128}).to(at::kFloat)))
-                .to(dtype)
-                .reshape({vh * 128}));
-      }
-      if (cache && prefill)
-        states.push_back(state);
-    }
-    if (cache && prefill)
-      cache->state = at::stack(states, 0);
-    return at::stack(outputs, 0);
-  }
-
-  /// Evaluate delta_cpu's math without per-token operations, for MPS: the causal depthwise
-  /// convolution as one unfold, the recurrence in chunks (split where a prefix checkpoint or a row
-  /// sharing this row's prefix needs the state), normalization and gate over all tokens at once.
-  at::Tensor delta_mps(const at::Tensor& qkv,
-                       const at::Tensor& z,
-                       const at::Tensor& ab,
-                       const std::string& p,
-                       const PackedInput& input,
-                       BlockCache* cache = nullptr,
-                       bool prefill = false,
-                       int64_t cache_layer = -1) const {
+  /// Evaluate sequence-local convolution and gated-delta updates without CUDA kernels: the causal
+  /// depthwise convolution tap by tap, the recurrence in chunks (split where a prefix checkpoint or
+  /// a row sharing this row's prefix needs the state), normalization and gate over all tokens.
+  at::Tensor delta_chunked(const at::Tensor& qkv,
+                           const at::Tensor& z,
+                           const at::Tensor& ab,
+                           const std::string& p,
+                           const PackedInput& input,
+                           BlockCache* cache = nullptr,
+                           bool prefill = false,
+                           int64_t cache_layer = -1) const {
     auto kh = integer("linear_num_key_heads"), vh = integer("linear_num_value_heads");
     auto channels = (2 * kh + vh) * 128;
     auto conv = w(p + "conv1d.weight").view({channels, -1}).to(at::kFloat);
@@ -827,8 +725,7 @@ class Qwen35 final : public Model {
     // Only causal rows without block caches can share a prefix: noncausal full attention makes
     // prefix states depend on each row's later tokens, and block-cache rows resume from their
     // representative prefix state.
-    const auto plan =
-        qwen35_shared_prefixes(input, !cache && mps_prefix_sharing && supports_radix());
+    const auto plan = qwen35_shared_prefixes(input, !cache && supports_radix());
     std::vector<at::Tensor> outputs;
     std::vector<at::Tensor> states;
     std::vector<at::Tensor> recurrences(input.batch);              // pre-norm outputs of sources
@@ -854,12 +751,14 @@ class Qwen35 final : public Model {
       const auto missing = std::max<int64_t>(0, kernel - 1 - previous);
       auto padded =
           missing ? at::cat({at::zeros({missing, channels}, raw.options()), raw}, 0) : raw;
-      // Accumulate tap by tap in delta_cpu's order, without a [length, channels, kernel] copy.
+      // Accumulate tap by tap, without a [length, channels, kernel] copy.
       const auto window = missing + previous - (kernel - 1);
       auto mixed = at::zeros({length, channels}, raw.options().dtype(at::kFloat));
       for (int64_t j = 0; j < kernel; ++j)
         mixed = mixed + padded.narrow(0, window + j, length).to(at::kFloat) * conv.select(1, j);
       auto values = at::silu(mixed.to(dtype)).to(dtype);
+      // Depthwise-convolved rows contain [Q, K, V] with fixed feature width 128 per head. Q/K are
+      // normalized in FP32, then repeated to match the larger value-head count.
       auto q = values.narrow(-1, 0, kh * 128).view({length, kh, 128}).to(at::kFloat);
       auto k = values.narrow(-1, kh * 128, kh * 128).view({length, kh, 128}).to(at::kFloat);
       auto v = values.narrow(-1, 2 * kh * 128, vh * 128).view({length, vh, 128}).to(at::kFloat);
@@ -868,10 +767,12 @@ class Qwen35 final : public Model {
       q = at::repeat_interleave(q, vh / kh, 1);
       k = at::repeat_interleave(k, vh / kh, 1);
       auto alpha = ab.narrow(0, start, length).narrow(-1, 0, vh).to(at::kFloat) + dt;
-      auto g = -at::exp(alog) * at::softplus(alpha); // log of delta_cpu's decay
+      auto g = -at::exp(alog) * at::softplus(alpha); // log decay
       auto beta = at::sigmoid(ab.narrow(0, start, length).narrow(-1, vh, vh).to(at::kFloat))
                       .to(dtype)
                       .to(at::kFloat);
+      // The FP32 state is [value_heads, key_dim, value_dim]. Clone retained state before mutation
+      // so separate suffixes never overwrite their representative prefix checkpoint.
       auto state = prior && prior->recurrent.defined() ? prior->recurrent.clone()
                    : cache && !prefill                 ? cache->state.select(0, source).clone()
                                                        : at::zeros({vh, 128, 128}, q.options());
@@ -1009,10 +910,8 @@ class Qwen35 final : public Model {
 #else
       TORCH_CHECK(false, "Qwen3.5 requires the native DeltaNet CUDA kernel build");
 #endif
-    } else if (device.is_mps() && !mps_delta_reference)
-      output = delta_mps(qkv, z, ab, p, input, cache, prefill, cache_layer);
-    else
-      output = delta_cpu(qkv, z, ab, p, input, cache, prefill, cache_layer);
+    } else
+      output = delta_chunked(qkv, z, ab, p, input, cache, prefill, cache_layer);
     if (cache && prefill) {
       std::vector<at::Tensor> histories;
       cache->history_offsets = {0};
@@ -1317,16 +1216,6 @@ public:
       TORCH_CHECK(std::string_view(value) == "0" || std::string_view(value) == "1",
                   "TORCH_BLOCK_PAGED must be 0 or 1");
       block_paged = std::string_view(value) == "1";
-    }
-    if (const auto* value = std::getenv(INFINITY_ENV("TORCH_MPS_DELTA_REFERENCE"))) {
-      TORCH_CHECK(std::string_view(value) == "0" || std::string_view(value) == "1",
-                  "TORCH_MPS_DELTA_REFERENCE must be 0 or 1");
-      mps_delta_reference = std::string_view(value) == "1";
-    }
-    if (const auto* value = std::getenv(INFINITY_ENV("TORCH_MPS_PREFIX_SHARING"))) {
-      TORCH_CHECK(std::string_view(value) == "0" || std::string_view(value) == "1",
-                  "TORCH_MPS_PREFIX_SHARING must be 0 or 1");
-      mps_prefix_sharing = std::string_view(value) == "1";
     }
     if (const auto* value = std::getenv(INFINITY_ENV("TORCH_BLOCK_KV_CHUNK_TOKENS"))) {
       const auto* end = value + std::strlen(value);

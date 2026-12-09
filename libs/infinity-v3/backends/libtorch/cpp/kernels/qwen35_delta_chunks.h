@@ -13,8 +13,8 @@ namespace infinity {
 /// 64 tokens (WY form). q, k, v: [length, heads, 128], q and k already normalized and q scaled;
 /// g: log decay [length, heads]; beta: [length, heads]; state: [heads, 128, 128] (key x value).
 /// Returns the outputs [length, heads, 128] and the state after the last token. Matches the
-/// per-token recurrence of the CPU reference with a few dozen large operations per chunk instead
-/// of ~20 small ones per token.
+/// per-token recurrence with a few dozen large operations per chunk instead of ~20 small ones per
+/// token.
 std::pair<at::Tensor, at::Tensor> qwen35_delta_chunks(
     at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor g, at::Tensor beta, at::Tensor state);
 
