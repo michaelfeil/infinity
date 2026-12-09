@@ -315,22 +315,33 @@ struct alignas(16) GemmaNormVector {
 
 constexpr unsigned int gemma_norm_vector_threads = 128;
 
-static __global__ void infinity_gemma_rms_norm_reference_vec_bf16(const GemmaNormVector* x,
-                                                                  const float* scale,
-                                                                  GemmaNormVector* output,
-                                                                  unsigned int width,
-                                                                  float eps) {
+static __device__ __forceinline__ void gemma_rms_norm_reference_wide(const __nv_bfloat16* x,
+                                                                     const float* scale,
+                                                                     __nv_bfloat16* output,
+                                                                     unsigned int width,
+                                                                     float eps) {
   constexpr unsigned int lanes = 1024;
-  constexpr unsigned int vectors_per_pass = gemma_norm_vector_threads;
+  const bool vectorized = width % 8 == 0 &&
+                          reinterpret_cast<uintptr_t>(x) % alignof(GemmaNormVector) == 0 &&
+                          reinterpret_cast<uintptr_t>(output) % alignof(GemmaNormVector) == 0;
   __shared__ float sums[lanes];
-  const size_t row = static_cast<size_t>(blockIdx.x) * (width / 8);
   float partial[8]{};
-  for (unsigned int col = threadIdx.x; col < width / 8; col += vectors_per_pass) {
-    const auto vec = x[row + col];
+  for (unsigned int col = threadIdx.x * 8; col < width; col += lanes) {
+    if (vectorized) {
+      const auto vec = reinterpret_cast<const GemmaNormVector*>(x)[col / 8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const float v = __bfloat162float(vec.values[i]);
-      partial[i] += v * v;
+      for (int i = 0; i < 8; ++i) {
+        const float v = __bfloat162float(vec.values[i]);
+        partial[i] += v * v;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (col + i < width) {
+          const float v = __bfloat162float(x[col + i]);
+          partial[i] += v * v;
+        }
+      }
     }
   }
 #pragma unroll
@@ -352,20 +363,27 @@ static __global__ void infinity_gemma_rms_norm_reference_vec_bf16(const GemmaNor
   }
   __syncthreads();
   const float denom = sums[0];
-  for (unsigned int col = threadIdx.x; col < width / 8; col += vectors_per_pass) {
-    auto vec = x[row + col];
+  for (unsigned int col = threadIdx.x * 8; col < width; col += lanes) {
+    if (vectorized) {
+      auto vec = reinterpret_cast<const GemmaNormVector*>(x)[col / 8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-      vec.values[i] =
-          __float2bfloat16_rn((__bfloat162float(vec.values[i]) / denom) * scale[col * 8 + i]);
-    output[row + col] = vec;
+      for (int i = 0; i < 8; ++i)
+        vec.values[i] =
+            __float2bfloat16_rn((__bfloat162float(vec.values[i]) / denom) * scale[col + i]);
+      reinterpret_cast<GemmaNormVector*>(output)[col / 8] = vec;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (col + i < width)
+          output[col + i] =
+              __float2bfloat16_rn((__bfloat162float(x[col + i]) / denom) * scale[col + i]);
+      }
+    }
   }
 }
 
-// VIRTUAL_LANES folds the original logical lanes (up to 1024) into the smaller
-// block before the shared and warp reductions. Using it with a 256-thread
-// block keeps the exact FP32 add order, sqrt/divide and BF16 rounding while
-// admitting more resident rows than a block-sized launch.
+// Wide rows use eight consecutive logical lanes per thread. Narrow rows fold
+// virtual lanes into at most 256 physical threads before the shared reduction.
 static __global__ void infinity_gemma_rms_norm_reference_bf16(const __nv_bfloat16* x,
                                                               const float* scale,
                                                               __nv_bfloat16* out,
@@ -373,7 +391,13 @@ static __global__ void infinity_gemma_rms_norm_reference_bf16(const __nv_bfloat1
                                                               unsigned int heads,
                                                               unsigned long long token_stride,
                                                               float eps) {
-  infinity_gemma_rms_norm_reference_impl<true>(x, scale, out, width, heads, token_stride, eps);
+  if (width >= 1024) {
+    const size_t base = static_cast<size_t>(blockIdx.x / heads) * token_stride +
+                        static_cast<size_t>(blockIdx.x % heads) * width;
+    const size_t out_base = static_cast<size_t>(blockIdx.x) * width;
+    gemma_rms_norm_reference_wide(x + base, scale, out + out_base, width, eps);
+  } else
+    infinity_gemma_rms_norm_reference_impl<true>(x, scale, out, width, heads, token_stride, eps);
 }
 
 // SPDX-License-Identifier: MIT
@@ -822,8 +846,8 @@ static at::Tensor gemma_norm_impl(const at::Tensor& x,
               "Invalid Gemma CUDA norm width");
   auto output = at::empty(x.sizes(), x.options());
   int threads = 1;
-  // Both reference and legacy reductions now use compact 256-thread blocks.
-  // The reference template's virtual lanes reproduce the wider logical tree.
+  // Limit the scalar launches to 256 threads. The reference kernels preserve
+  // the original logical reduction tree when using fewer threads.
   while (threads < width && threads < 256)
     threads *= 2;
   // The optimized legacy reduction uses a full-warp shuffle mask.
@@ -867,17 +891,11 @@ static at::Tensor gemma_norm_impl(const at::Tensor& x,
   }
   auto source = reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr());
   auto destination = reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr());
-  if (reference && x.dim() == 2 && width >= 1024 && width % 8 == 0 && x.is_contiguous() &&
-      reinterpret_cast<uintptr_t>(source) % alignof(GemmaNormVector) == 0 &&
-      reinterpret_cast<uintptr_t>(destination) % alignof(GemmaNormVector) == 0)
-    infinity_gemma_rms_norm_reference_vec_bf16<<<rows, gemma_norm_vector_threads, 0, stream>>>(
-        reinterpret_cast<const GemmaNormVector*>(source),
-        scale.const_data_ptr<float>(),
-        reinterpret_cast<GemmaNormVector*>(destination),
-        width,
-        epsilon);
-  else if (reference)
-    infinity_gemma_rms_norm_reference_bf16<<<rows, threads, 0, stream>>>(
+  if (reference)
+    infinity_gemma_rms_norm_reference_bf16<<<rows,
+                                             width >= 1024 ? gemma_norm_vector_threads : threads,
+                                             0,
+                                             stream>>>(
         source, scale.const_data_ptr<float>(), destination, width, heads, x.stride(0), epsilon);
   else
     gemma_rms_norm_bf16<<<rows, threads, 0, stream>>>(

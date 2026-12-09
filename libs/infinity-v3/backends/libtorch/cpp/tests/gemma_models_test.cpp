@@ -902,15 +902,17 @@ void gemma4_layer_head_dim_geometry() {
 void gemma_low_precision_pointwise(c10::Device device) {
   at::manual_seed(418);
   const auto bf16 = at::TensorOptions().device(device).dtype(at::kBFloat16);
-  for (int64_t width : {1024, 1032, 2816, 8192}) {
+  for (int64_t width : {1024, 1032, 1033, 2816, 8192}) {
     auto aligned = at::randn({37, width}, bf16);
     auto unaligned =
         at::empty({aligned.numel() + 1}, bf16).narrow(0, 1, aligned.numel()).view(aligned.sizes());
     unaligned.copy_(aligned);
     auto hidden_scale = at::randn({aligned.size(1)}, bf16.dtype(at::kFloat));
-    TORCH_CHECK(at::equal(gemma_norm_cuda(aligned, hidden_scale, 1e-6, true),
-                          gemma_norm_cuda(unaligned, hidden_scale, 1e-6, true)),
-                "Vectorized Gemma RMS norm changed the reference reduction");
+    auto expected =
+        gemma4_bf16_norm_residual(at::zeros_like(aligned), aligned, hidden_scale, 1e-6, {});
+    TORCH_CHECK(at::equal(gemma_norm_cuda(aligned, hidden_scale, 1e-6, true), expected) &&
+                    at::equal(gemma_norm_cuda(unaligned, hidden_scale, 1e-6, true), expected),
+                "Wide Gemma RMS norm changed the reference reduction");
   }
   for (auto dtype : {at::kHalf, at::kBFloat16}) {
     auto options = at::TensorOptions().device(device).dtype(dtype);
