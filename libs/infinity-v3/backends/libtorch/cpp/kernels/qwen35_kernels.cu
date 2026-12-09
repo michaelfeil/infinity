@@ -305,6 +305,63 @@ infinity_gemma_rms_norm_reference_impl(const __nv_bfloat16* x,
   }
 }
 
+// SPDX-License-Identifier: MIT
+// Adapted from the Candle-derived Gemma reference norm above.
+// Vectorize the row loads and stores while retaining the reference's 1024
+// logical accumulators and FP32 reduction order for wide contiguous rows.
+struct alignas(16) GemmaNormVector {
+  __nv_bfloat16 values[8];
+};
+
+constexpr unsigned int gemma_norm_vector_threads = 128;
+
+static __global__ void infinity_gemma_rms_norm_reference_vec_bf16(const GemmaNormVector* x,
+                                                                  const float* scale,
+                                                                  GemmaNormVector* output,
+                                                                  unsigned int width,
+                                                                  float eps) {
+  constexpr unsigned int lanes = 1024;
+  constexpr unsigned int vectors_per_pass = gemma_norm_vector_threads;
+  __shared__ float sums[lanes];
+  const size_t row = static_cast<size_t>(blockIdx.x) * (width / 8);
+  float partial[8]{};
+  for (unsigned int col = threadIdx.x; col < width / 8; col += vectors_per_pass) {
+    const auto vec = x[row + col];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float v = __bfloat162float(vec.values[i]);
+      partial[i] += v * v;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    sums[threadIdx.x * 8 + i] = partial[i];
+  for (unsigned int stride = lanes / 2; stride >= 32; stride >>= 1) {
+    __syncthreads();
+    for (unsigned int col = threadIdx.x; col < stride; col += blockDim.x)
+      sums[col] += sums[col + stride];
+  }
+  if (threadIdx.x < 32) {
+    float sum = sums[threadIdx.x];
+    for (int offset = 16; offset; offset >>= 1)
+      sum += __shfl_down_sync(0xffffffff, sum, offset);
+    if (threadIdx.x == 0) {
+      const float mean = __fmul_rn(sum, static_cast<float>(1.0 / static_cast<double>(width)));
+      sums[0] = sqrtf(__fadd_rn(mean, eps));
+    }
+  }
+  __syncthreads();
+  const float denom = sums[0];
+  for (unsigned int col = threadIdx.x; col < width / 8; col += vectors_per_pass) {
+    auto vec = x[row + col];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      vec.values[i] =
+          __float2bfloat16_rn((__bfloat162float(vec.values[i]) / denom) * scale[col * 8 + i]);
+    output[row + col] = vec;
+  }
+}
+
 // VIRTUAL_LANES folds the original logical lanes (up to 1024) into the smaller
 // block before the shared and warp reductions. Using it with a 256-thread
 // block keeps the exact FP32 add order, sqrt/divide and BF16 rounding while
@@ -810,7 +867,16 @@ static at::Tensor gemma_norm_impl(const at::Tensor& x,
   }
   auto source = reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr());
   auto destination = reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr());
-  if (reference)
+  if (reference && x.dim() == 2 && width >= 1024 && width % 8 == 0 && x.is_contiguous() &&
+      reinterpret_cast<uintptr_t>(source) % alignof(GemmaNormVector) == 0 &&
+      reinterpret_cast<uintptr_t>(destination) % alignof(GemmaNormVector) == 0)
+    infinity_gemma_rms_norm_reference_vec_bf16<<<rows, gemma_norm_vector_threads, 0, stream>>>(
+        reinterpret_cast<const GemmaNormVector*>(source),
+        scale.const_data_ptr<float>(),
+        reinterpret_cast<GemmaNormVector*>(destination),
+        width,
+        epsilon);
+  else if (reference)
     infinity_gemma_rms_norm_reference_bf16<<<rows, threads, 0, stream>>>(
         source, scale.const_data_ptr<float>(), destination, width, heads, x.stride(0), epsilon);
   else
