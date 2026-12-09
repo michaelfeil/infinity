@@ -736,7 +736,11 @@ impl LibtorchBackend {
                 ("vela3_vision", read_config("vela3v_config.json")?)
             } else if path.join("vela3_config.json").exists() {
                 ("vela3_encoder", options.clone())
-            } else if path.join("decision_config.json").exists() {
+            } else if path.join("decision_config.json").exists()
+                && !text_embeddings_backend_core::decision_config::onejev_slot_metadata(
+                    &path.join("decision_config.json"),
+                )
+            {
                 let config = read_config("decision_config.json")?;
                 let kind = if config["format_id"] == "d3-code-readout-v1" {
                     "d3"

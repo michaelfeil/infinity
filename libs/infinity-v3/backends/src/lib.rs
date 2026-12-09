@@ -15,7 +15,7 @@ use tracing::{instrument, Span};
 use serde::Deserialize;
 
 pub use crate::dtype::DType;
-pub use infinity_v3_backend_core::{block_attention_config, result_memory};
+pub use infinity_v3_backend_core::{block_attention_config, decision_config, result_memory};
 pub use infinity_v3_backend_core::{
     AudioFeatures, BackendError, Batch, ClefField, DecisionInput, DecisionOutput, Embedding,
     Embeddings, ImagePatches, ModelType, MultimodalEncoding, Pool, Predictions, ServingLimits,
@@ -1095,8 +1095,11 @@ async fn download_decision_sidecars(api: &ApiRepo) -> Result<(), ApiError> {
     // must also be tolerated offline; a discovered head's companion is required.
     if api.get("rl_agent_config.json").await.is_ok() {
         api.get("encoder/config.json").await?;
-    } else if api.get("decision_config.json").await.is_ok() {
-        api.get("readout.safetensors").await?;
+    } else if let Ok(path) = api.get("decision_config.json").await {
+        // OneJev slot metadata shares the file name but has no readout head.
+        if !decision_config::onejev_slot_metadata(&path) {
+            api.get("readout.safetensors").await?;
+        }
     } else if api.get("joint_head_config.json").await.is_ok() {
         api.get("joint_head.safetensors").await?;
     }
