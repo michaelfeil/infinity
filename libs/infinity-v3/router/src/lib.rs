@@ -373,7 +373,15 @@ async fn initialize_model(
         "Vela3 requires --backend libtorch"
     );
     let decoder_decision = rune || onejev || clef || pplx || d3 || vela_encoder;
-    let readout = model_root.join("decision_config.json").exists();
+    // OneJev slot metadata shares the file name but describes no readout head.
+    let onejev_slots = infinity_v3_backend::decision_config::onejev_slot_metadata(
+        &model_root.join("decision_config.json"),
+    );
+    anyhow::ensure!(
+        !onejev_slots || onejev,
+        "This OneJev checkpoint requires --decision-protocol onejev"
+    );
+    let readout = model_root.join("decision_config.json").exists() && !onejev_slots;
     anyhow::ensure!(
         !(pplx || d3) || (readout && model_root.join("readout.safetensors").exists()),
         "Pplx and D3 require decision_config.json and readout.safetensors"

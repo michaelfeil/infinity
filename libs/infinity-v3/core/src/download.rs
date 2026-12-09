@@ -1,4 +1,5 @@
 use hf_hub::api::tokio::{ApiError, ApiRepo};
+use infinity_v3_backend::decision_config;
 use std::path::PathBuf;
 use tracing::instrument;
 
@@ -105,7 +106,12 @@ pub async fn download_artifacts(api: &ApiRepo, pool_config: bool) -> Result<Path
     if download_file(api, "joint_head_config.json").await.is_ok() {
         download_file(api, "joint_head.safetensors").await?;
     }
-    if let Ok(path) = download_file(api, "decision_config.json").await {
+    if let Some(path) = download_file(api, "decision_config.json")
+        .await
+        .ok()
+        // OneJev slot metadata shares the file name but has no readout head.
+        .filter(|path| !decision_config::onejev_slot_metadata(path))
+    {
         download_file(api, "readout.safetensors").await?;
         if std::fs::read(&path).is_ok_and(|bytes| {
             serde_json::from_slice::<serde_json::Value>(&bytes)
