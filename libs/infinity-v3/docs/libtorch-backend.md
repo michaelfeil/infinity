@@ -145,3 +145,49 @@ See the [contributor guide](../CONTRIBUTING.md) for repository setup and
 [licensing](../LICENSING.md) for required notices when distributing a build.
 Detailed kernel experiments and test recipes remain in the
 [archived developer notes](https://github.com/michaelfeil/infinity/blob/87bb80308e64b284d60c41b234b766032ed49866/libs/infinity-v3/docs/libtorch-backend.md).
+
+## Apple silicon (MPS)
+
+On macOS arm64, `--torch-device mps` runs the native backend on the Apple GPU
+through Metal Performance Shaders. `auto` never selects MPS. MPS exposes one
+device, so there are no replicas.
+
+```bash
+infinity_v3 --model-id sentence-transformers/all-MiniLM-L6-v2 \
+  --torch-device mps --dtype float16 --port 8000
+```
+
+MPS runs the portable ATen paths that CPU builds also use, with tensors on the
+GPU: packed encoders and rerankers, decoders, Gemma, Qwen3.5 and the decision
+protocols built on them. CUDA-only features remain unavailable: dynamic
+quantization, FlashAttention and InfinityFA4, custom CUDA kernels and CUDA
+graphs. Use `float16` or `bfloat16`; `float32` gives reference results.
+
+Qwen3.5 gated-delta layers evaluate the recurrence in chunks of 64 tokens on
+MPS instead of the per-token reference loop, whose many small operations are
+dominated by launch overhead on the GPU. For models with causal attention, rows
+of one batch that share at least 64 leading tokens, such as several decision
+questions about one document, reuse the shared part of the recurrence.
+Noncausal and block-attention models never share it. Two switches, read when
+the model loads:
+
+- `INFINITY_TORCH_MPS_DELTA_REFERENCE=1` selects the per-token reference
+  recurrence.
+- `INFINITY_TORCH_MPS_PREFIX_SHARING=0` disables in-batch prefix sharing.
+
+Both follow the compile-time `ENV_VAR_BASE` setting.
+
+### Build on macOS
+
+The PyTorch 2.14.1 wheel for macOS arm64 contains the LibTorch headers, CMake
+package and libraries with MPS support; use it as `LIBTORCH`. With the Xcode
+command line tools, the Rust toolchain from `rust-toolchain.toml`, and Homebrew
+`cmake`, `ninja` and `protobuf`:
+
+```bash
+python3 -m venv torch-venv
+torch-venv/bin/pip install torch==2.14.1
+export LIBTORCH="$(torch-venv/bin/python -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent)')"
+export CMAKE_GENERATOR=Ninja
+cargo build --release --locked -p infinity_v3-router --no-default-features --features libtorch,http
+```
