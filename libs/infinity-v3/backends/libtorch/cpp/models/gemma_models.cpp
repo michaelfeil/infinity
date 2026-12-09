@@ -1063,6 +1063,12 @@ class Gemma final : public Model {
            wide_gqa_paged_available(device, heads, layer.kv);
   }
 
+  bool supports_paged_global() const {
+    return std::any_of(stack.begin(), stack.end(), [&](const Layer& layer) {
+      return supports_paged_global(layer);
+    });
+  }
+
   /// Full-attention block mask: prefix queries attend only their row's prefix; suffix queries
   /// attend the row's prefix and suffix; both are noncausal. CPU evaluates rows directly; CUDA
   /// uses two packed varlen noncausal calls over request-local row gathers.
@@ -1075,7 +1081,7 @@ class Gemma final : public Model {
                                   bool compact = false) const {
     TORCH_CHECK(input.block_layout, "Missing Gemma block layout");
     const auto& layout = *input.block_layout;
-    if (compact && layout.wide_pages.gather.defined() && supports_paged_global(layer)) {
+    if (layout.wide_pages.gather.defined() && supports_paged_global(layer)) {
       return wide_gqa_paged(q,
                             k,
                             v,
@@ -1471,15 +1477,19 @@ class Gemma final : public Model {
     std::vector<int32_t> prefixes{0}, suffixes{0}, queries{0}, lengths;
     std::vector<int64_t> prefix_rows, suffix_rows, sources, readout;
     std::vector<int64_t> source_indices(input.batch, -1);
+    auto append_rows = [&](std::vector<int64_t>& rows, int64_t start, int64_t end) {
+      for (auto row = start; row < end; ++row)
+        rows.push_back(scatter.empty() ? row : scatter[row]);
+    };
     for (int64_t row = 0; row < input.batch; ++row) {
       const auto start = input.offsets[row], end = input.offsets[row + 1];
       const int64_t prefix = input.block_prefix_lengths[row], suffix = end - start - prefix;
-      const auto source = input.block_prefix_sources[row];
+      const auto source =
+          input.block_prefix_sources.empty() ? row : input.block_prefix_sources[row];
       if (source == row) {
         source_indices[row] = prefixes.size() - 1;
         prefixes.push_back(prefixes.back() + prefix);
-        prefix_rows.insert(
-            prefix_rows.end(), scatter.begin() + start, scatter.begin() + start + prefix);
+        append_rows(prefix_rows, start, start + prefix);
         // Prefix queries see only their prefix, even for an owning row with a suffix.
         sources.push_back(source_indices[row]);
         suffixes.push_back(suffixes.back());
@@ -1493,8 +1503,7 @@ class Gemma final : public Model {
       suffixes.push_back(suffixes.back() + suffix);
       queries.push_back(queries.back() + suffix);
       lengths.push_back(prefix + suffix);
-      suffix_rows.insert(
-          suffix_rows.end(), scatter.begin() + start + prefix, scatter.begin() + end);
+      append_rows(suffix_rows, start + prefix, end);
     }
     prefix_rows.insert(prefix_rows.end(), suffix_rows.begin(), suffix_rows.end());
     auto pages = prepare_block_pages(prefixes, suffixes, sources, input.ids.options(), prefix_rows);
@@ -1604,9 +1613,7 @@ class Gemma final : public Model {
       };
       layout.compact_prefix_rows = remap(layout.unique_prefix_rows);
       layout.compact_suffix_rows = remap(layout.suffix_rows);
-      if (std::any_of(stack.begin(), stack.end(), [&](const Layer& layer) {
-            return supports_paged_global(layer);
-          }))
+      if (supports_paged_global())
         prepare_wide_pages(input, scatter, layout);
     }
     if (prepare_sliding) {
@@ -1724,6 +1731,11 @@ class Gemma final : public Model {
       layout->prefix_unfold = at::tensor(unfold, input.ids.options().dtype(at::kLong));
     }
     const bool compacted = compact_block_prefixes(input, *layout);
+    // Independent questions still share K/V between the prefix-only and
+    // prefix-plus-suffix attention segments of each logical row.
+    if (!compacted && input.images.empty() && input.audios.empty() &&
+        !input.multimodal_positions.defined() && supports_paged_global())
+      prepare_wide_pages(input, {}, *layout);
     const bool all_full_layers_paged =
         layout->wide_pages.gather.defined() &&
         std::all_of(stack.begin(), stack.end(), [&](const Layer& layer) {
@@ -2646,15 +2658,20 @@ public:
 
       // At the last layer, a pooled question needs only its last query. Its
       // K/V still covers the full prefix and that question's entire suffix.
-      const bool compact_readout = compact_full && layer.dim > 256 && output_last &&
-                                   output_rows.defined() && i + 1 == layers &&
-                                   input.block_layout->suffix_cumulative.numel() == input.batch + 1;
+      const bool paged_readout = input.block_layout &&
+                                 input.block_layout->wide_readout_segments.defined() &&
+                                 supports_paged_global(layer);
+      const bool selected_readout =
+          (compact_full || paged_readout) && layer.dim > 256 && output_last &&
+          output_rows.defined() && i + 1 == layers &&
+          input.block_layout->suffix_cumulative.numel() == input.batch + 1;
       at::Tensor output;
-      if (compact_readout) {
+      if (selected_readout) {
         const auto& layout = *input.block_layout;
-        const auto rows = input.scatter_unfold.index_select(0, output_rows);
+        const auto rows =
+            compact_full ? input.scatter_unfold.index_select(0, output_rows) : output_rows;
         const auto offsets = at::arange(input.batch + 1, layout.suffix_cumulative.options());
-        if (layout.wide_readout_segments.defined() && supports_paged_global(layer)) {
+        if (paged_readout) {
           const auto& segments = layout.wide_readout_segments;
           output = wide_gqa_paged(q.index_select(0, rows),
                                   k,
@@ -2712,14 +2729,15 @@ public:
       }
       output = output.reshape({output.size(0), heads * layer.dim});
 
-      if (output_rows.defined() && i + 1 == layers && !radix_enabled(input)) {
+      if (!pooled_rows_selected && output_rows.defined() && i + 1 == layers &&
+          !radix_enabled(input)) {
         output = output.index_select(0, output_rows);
         states = states.index_select(0, output_rows);
         if (ple.defined())
           ple = ple.index_select(0, output_rows);
         pooled_rows_selected = true;
       }
-      const auto& row_input = compact_readout ? pooled_input : input;
+      const auto& row_input = selected_readout ? pooled_input : input;
       output = layer.o_proj
                    ? attention_projection(output, p + "self_attn.o_proj", *layer.o_proj)
                    : (radix_enabled(row_input)
