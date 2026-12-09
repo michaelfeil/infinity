@@ -415,8 +415,12 @@ class Gemma final : public Model {
                  const PackedInput& packed,
                  const at::Tensor& routed_input = at::Tensor(),
                  const at::Tensor& router_input = at::Tensor()
-#ifdef INFINITY_TORCH_MOE_FP8
+#ifdef INFINITY_TORCH_CUDA_KERNELS
                      ,
+                 const GemmaMoeEpilogue* epilogue = nullptr
+#endif
+#ifdef INFINITY_TORCH_MOE_FP8
+                 ,
                  const GemmaMoeFp8* fp8_moe = nullptr
 #endif
 #ifdef INFINITY_TORCH_MOE_MXFP8
@@ -444,43 +448,40 @@ class Gemma final : public Model {
     auto count = integer("num_experts", 0), top = integer("top_k_experts", 8);
     TORCH_CHECK(count > 0 && top > 0 && top <= count, "Invalid Gemma4 MoE routing geometry");
     auto act = string("hidden_activation", "gelu_pytorch_tanh");
+    const auto finish = [&](const at::Tensor& routed) {
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+      if (epilogue)
+        return gemma4_moe_epilogue_cuda(routed, *epilogue);
+#endif
+      return norm(dense, p + "post_feedforward_layernorm_1") +
+             norm(routed, p + "post_feedforward_layernorm_2");
+    };
+    const auto& expert_scales = weight(router_f32, prefix + p + "router.per_expert_scale");
 #ifdef INFINITY_TORCH_MOE_MXFP8
     if (mx_moe) {
-      auto output = mx_moe->forward(
-          input, logits, weight(router_f32, prefix + p + "router.per_expert_scale"));
-      return norm(dense, p + "post_feedforward_layernorm_1") +
-             norm(output, p + "post_feedforward_layernorm_2");
+      auto output = mx_moe->forward(input, logits, expert_scales, epilogue);
+      return epilogue ? output : finish(output);
     }
 #endif
 #ifdef INFINITY_TORCH_MOE_FP8
     if (fp8_moe) {
-      auto output = fp8_moe->forward(
-          input, logits, weight(router_f32, prefix + p + "router.per_expert_scale"));
-      return norm(dense, p + "post_feedforward_layernorm_1") +
-             norm(output, p + "post_feedforward_layernorm_2");
+      auto output = fp8_moe->forward(input, logits, expert_scales, epilogue);
+      return epilogue ? output : finish(output);
     }
 #endif
     const auto& gate_up = w(p + "experts.gate_up_proj");
     const auto& down = w(p + "experts.down_proj");
     if (device.is_cuda() && dtype == at::kBFloat16 && count == 128 && top == 8 && hidden == 2816 &&
         down.size(2) == 704 && (act == "gelu_pytorch_tanh" || act == "gelu_new")) {
-      auto output = routed_moe_cuda(input,
-                                    logits,
-                                    gate_up,
-                                    down,
-                                    true,
-                                    weight(router_f32, prefix + p + "router.per_expert_scale"));
+      auto output = routed_moe_cuda(input, logits, gate_up, down, true, expert_scales);
       if (output.defined())
-        return norm(dense, p + "post_feedforward_layernorm_1") +
-               norm(output, p + "post_feedforward_layernorm_2");
+        return finish(output);
     }
     // Stable descending order gives lower expert IDs precedence on tied logits.
     auto ids = std::get<1>(at::sort(logits, true, -1, true)).narrow(-1, 0, top);
     auto probability = at::softmax(logits, -1).gather(-1, ids);
     probability = probability / probability.sum(-1, true);
-    probability = probability * weight(router_f32, prefix + p + "router.per_expert_scale")
-                                    .index_select(0, ids.reshape({-1}))
-                                    .view_as(ids);
+    probability = probability * expert_scales.index_select(0, ids.reshape({-1})).view_as(ids);
     auto activation = [&](const at::Tensor& gu) {
 #ifdef INFINITY_TORCH_CUDA_KERNELS
       auto act = string("hidden_activation", "gelu_pytorch_tanh");
@@ -492,8 +493,7 @@ class Gemma final : public Model {
       return activate(gu.narrow(-1, 0, width)) * gu.narrow(-1, width, width);
     };
     auto output = decoder_moe_dispatch(input, gate_up, down, ids, probability, activation);
-    return norm(dense, p + "post_feedforward_layernorm_1") +
-           norm(output.to(dtype), p + "post_feedforward_layernorm_2");
+    return finish(output.to(dtype));
   }
 
   void prepare_media_qkv(const std::string& base, bool audio) {
@@ -2779,22 +2779,50 @@ public:
       };
       auto mlp = layer.dense_mlp.forward(normalized, mlp_context);
 
-      if (boolean("enable_moe_block", false))
-        mlp = moe(states,
-                  mlp,
-                  p,
-                  row_input,
-                  routed_pre_ff,
-                  router_pre_ff
+      if (boolean("enable_moe_block", false)) {
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+        std::optional<GemmaMoeEpilogue> epilogue;
+        if (device.is_cuda() && dtype == at::kBFloat16 && !legacy && !embedding2 &&
+            ple_width == 0 && !ple.defined()) {
+          epilogue.emplace(GemmaMoeEpilogue{
+              states,
+              mlp,
+              weight(norm_scales, prefix + p + "post_feedforward_layernorm_1.weight"),
+              weight(norm_scales, prefix + p + "post_feedforward_layernorm_2.weight"),
+              weight(norm_scales, prefix + p + "post_feedforward_layernorm.weight"),
+              w(p + "layer_scalar"),
+              epsilon});
+          if (!gemma4_moe_epilogue_supported(states, *epilogue))
+            epilogue.reset();
+        }
+#endif
+        auto result = moe(states,
+                          mlp,
+                          p,
+                          row_input,
+                          routed_pre_ff,
+                          router_pre_ff
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+                          ,
+                          epilogue ? &*epilogue : nullptr
+#endif
 #ifdef INFINITY_TORCH_MOE_FP8
-                  ,
-                  layer.fp8_moe.get()
+                          ,
+                          layer.fp8_moe.get()
 #endif
 #ifdef INFINITY_TORCH_MOE_MXFP8
-                      ,
-                  layer.mx_moe.get()
+                              ,
+                          layer.mx_moe.get()
 #endif
         );
+#ifdef INFINITY_TORCH_CUDA_KERNELS
+        if (epilogue) {
+          states = std::move(result);
+          continue;
+        }
+#endif
+        mlp = std::move(result);
+      }
 #ifdef INFINITY_TORCH_CUDA_KERNELS
       const auto* layer_scale =
           publisher_sequence && ple_width == 0 ? &w(p + "layer_scalar") : nullptr;

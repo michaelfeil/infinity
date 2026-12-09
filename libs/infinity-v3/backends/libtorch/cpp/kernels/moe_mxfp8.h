@@ -8,6 +8,8 @@
 #include <cstdint>
 
 namespace infinity {
+struct GemmaMoeEpilogue;
+
 /// Owns the one-time MXFP8 expert-weight preparation for a routed Gemma MoE
 /// layer. Forward calls reuse cached E4M3 values and UE8M0 scale bytes while
 /// all routing counts, padded offsets, row maps and packed rows stay on device.
@@ -44,15 +46,19 @@ public:
   /// Execute device-only routing, quantize the original input rows once, pack
   /// the E4M3 bytes and swizzled UE8M0 scale bytes by route map, then run
   /// MXFP8 gate/up, the original BF16 GeGLU, MXFP8 down with FP32 output, and
-  /// the existing weighted combine.
-  at::Tensor
-  forward(const at::Tensor& input, const at::Tensor& logits, const at::Tensor& expert_scales) const;
+  /// the weighted combine. An epilogue consumes the combine directly and
+  /// returns the normalized and scaled residual stream.
+  at::Tensor forward(const at::Tensor& input,
+                     const at::Tensor& logits,
+                     const at::Tensor& expert_scales,
+                     const GemmaMoeEpilogue* epilogue = nullptr) const;
 
   at::Tensor forward(const at::Tensor& input,
                      const at::Tensor& logits,
                      const at::Tensor& expert_scales,
                      void* scratch,
-                     size_t scratch_bytes) const;
+                     size_t scratch_bytes,
+                     const GemmaMoeEpilogue* epilogue = nullptr) const;
 
 private:
   at::Tensor gate_up_;

@@ -3,6 +3,7 @@
 
 #pragma once
 #include <ATen/ATen.h>
+#include <cstdint>
 
 namespace infinity {
 /// Three pre-feedforward normalization outputs derived from one shared RMS
@@ -37,4 +38,26 @@ at::Tensor gemma4_bf16_norm_residual(const at::Tensor& residual,
                                      const at::Tensor& norm_scale,
                                      double epsilon,
                                      const at::Tensor& layer_scalar);
+
+/// Finish a Gemma MoE layer with its two branch norms, output norm and residual.
+struct GemmaMoeEpilogue {
+  const at::Tensor& residual;
+  const at::Tensor& dense;
+  const at::Tensor& dense_norm_scale;
+  const at::Tensor& routed_norm_scale;
+  const at::Tensor& output_norm_scale;
+  const at::Tensor& layer_scalar;
+  double epsilon;
+};
+
+bool gemma4_moe_epilogue_supported(const at::Tensor& states, const GemmaMoeEpilogue& epilogue);
+
+/// Select already combined routed rows or read native expert output in the same epilogue.
+at::Tensor gemma4_moe_epilogue_cuda(const at::Tensor& routed, const GemmaMoeEpilogue& epilogue);
+void gemma4_moe_expert_epilogue_cuda(const at::Tensor& output,
+                                     const float* expert_output,
+                                     const uint32_t* mapping,
+                                     const float* weights,
+                                     const GemmaMoeEpilogue& epilogue);
+
 }
