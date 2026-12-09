@@ -7,6 +7,8 @@
 #ifdef INFINITY_TORCH_MOE_FP8
 #include "gemma_moe_model_test.h"
 #include "helpers/fp8_linear.h"
+#include "kernels/gemma_score.h"
+#include "kernels/qwen35_kernels.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraph.h>
@@ -230,6 +232,35 @@ int main(int argc, char** argv) {
                     " rmse=",
                     compact_stats.rmse);
       }
+
+      auto residual = at::randn_like(input);
+      auto dense = at::randn_like(input);
+      auto dense_norm_scale = at::randn({hidden}, logits.options()) * .1f + 1.f;
+      auto routed_norm_scale = at::randn({hidden}, logits.options()) * .1f + 1.f;
+      auto output_norm_scale = at::randn({hidden}, logits.options()) * .1f + 1.f;
+      auto layer_scalar = at::full({1}, .3712345f, input.options());
+      const double epsilon = 1e-5;
+      const infinity::GemmaMoeEpilogue epilogue{residual,
+                                                dense,
+                                                dense_norm_scale,
+                                                routed_norm_scale,
+                                                output_norm_scale,
+                                                layer_scalar,
+                                                epsilon};
+      const auto epilogue_reference = [&](const at::Tensor& routed_output) {
+        const auto dense_norm = infinity::gemma_norm_cuda(dense, dense_norm_scale, epsilon, true);
+        const auto routed_norm =
+            infinity::gemma_norm_cuda(routed_output, routed_norm_scale, epsilon, true);
+        const auto combined = dense_norm + routed_norm;
+        return (residual + infinity::gemma_norm_cuda(combined, output_norm_scale, epsilon, true)) *
+               layer_scalar;
+      };
+      auto fused = routed.forward(input, logits, scales, &epilogue);
+      TORCH_CHECK(fused.defined() && fused.scalar_type() == at::kBFloat16 &&
+                      fused.sizes() == input.sizes(),
+                  "FP8 fused epilogue returned the wrong finished states");
+      TORCH_CHECK(at::equal(fused, epilogue_reference(actual)),
+                  "FP8 fused epilogue diverged from standalone routed normalization");
 
       at::cuda::getCurrentCUDAStream(device.index()).synchronize();
       const auto graph_stream = c10::cuda::getStreamFromPool(false, device.index());

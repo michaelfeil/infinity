@@ -8,16 +8,7 @@
 #include <cstdint>
 
 namespace infinity {
-/// Parameters for returning the finished Gemma residual stream from the weighted combine.
-struct GemmaMoeMxfp8Epilogue {
-  const at::Tensor& residual;
-  const at::Tensor& dense;
-  const at::Tensor& dense_norm_scale;
-  const at::Tensor& routed_norm_scale;
-  const at::Tensor& output_norm_scale;
-  const at::Tensor& layer_scalar;
-  double epsilon;
-};
+struct GemmaMoeEpilogue;
 
 /// Owns the one-time MXFP8 expert-weight preparation for a routed Gemma MoE
 /// layer. Forward calls reuse cached E4M3 values and UE8M0 scale bytes while
@@ -52,8 +43,6 @@ public:
   /// slots + 128*experts padded rows.
   size_t workspace_bytes(int64_t tokens) const;
 
-  bool can_fuse_epilogue(const GemmaMoeMxfp8Epilogue& epilogue) const;
-
   /// Execute device-only routing, quantize the original input rows once, pack
   /// the E4M3 bytes and swizzled UE8M0 scale bytes by route map, then run
   /// MXFP8 gate/up, the original BF16 GeGLU, MXFP8 down with FP32 output, and
@@ -62,14 +51,14 @@ public:
   at::Tensor forward(const at::Tensor& input,
                      const at::Tensor& logits,
                      const at::Tensor& expert_scales,
-                     const GemmaMoeMxfp8Epilogue* epilogue = nullptr) const;
+                     const GemmaMoeEpilogue* epilogue = nullptr) const;
 
   at::Tensor forward(const at::Tensor& input,
                      const at::Tensor& logits,
                      const at::Tensor& expert_scales,
                      void* scratch,
                      size_t scratch_bytes,
-                     const GemmaMoeMxfp8Epilogue* epilogue = nullptr) const;
+                     const GemmaMoeEpilogue* epilogue = nullptr) const;
 
 private:
   at::Tensor gate_up_;

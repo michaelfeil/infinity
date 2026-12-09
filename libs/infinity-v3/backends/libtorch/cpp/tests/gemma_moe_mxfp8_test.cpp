@@ -9,6 +9,7 @@
 #include "kernels/gemma_moe_mxfp8_grouped_sm100.h"
 #include "kernels/mxfp8_fusions.h"
 #include "kernels/qwen35_kernels.h"
+#include "kernels/gemma_score.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGraph.h>
@@ -235,13 +236,13 @@ int main(int argc, char** argv) {
       auto output_norm_scale = at::randn({hidden}, logits.options()) * .1f + 1.f;
       auto layer_scalar = at::full({1}, .3712345f, input.options());
       const double epsilon = 1e-5;
-      const infinity::GemmaMoeMxfp8Epilogue epilogue{residual,
-                                                     dense,
-                                                     dense_norm_scale,
-                                                     routed_norm_scale,
-                                                     output_norm_scale,
-                                                     layer_scalar,
-                                                     epsilon};
+      const infinity::GemmaMoeEpilogue epilogue{residual,
+                                                dense,
+                                                dense_norm_scale,
+                                                routed_norm_scale,
+                                                output_norm_scale,
+                                                layer_scalar,
+                                                epsilon};
       const auto epilogue_reference = [&](const at::Tensor& routed_output) {
         const auto dense_norm = infinity::gemma_norm_cuda(dense, dense_norm_scale, epsilon, true);
         const auto routed_norm =
@@ -251,7 +252,7 @@ int main(int argc, char** argv) {
                layer_scalar;
       };
 
-      TORCH_CHECK(routed.can_fuse_epilogue(epilogue),
+      TORCH_CHECK(infinity::gemma4_moe_epilogue_supported(input, epilogue),
                   "MXFP8 routed helper rejected valid fused epilogue operands");
       auto fused = routed.forward(input, logits, scales, &epilogue);
       TORCH_CHECK(fused.defined() && fused.scalar_type() == at::kBFloat16 &&
@@ -259,18 +260,20 @@ int main(int argc, char** argv) {
                   "MXFP8 fused epilogue returned the wrong finished states");
       TORCH_CHECK(at::equal(fused, epilogue_reference(actual)),
                   "MXFP8 fused epilogue diverged from standalone routed normalization");
+      TORCH_CHECK(at::equal(fused, infinity::gemma4_moe_epilogue_cuda(actual, epilogue)),
+                  "Direct expert combine diverged from the shared epilogue on routed rows");
 
       auto unaligned_dense = at::empty({dense.numel() + 1}, input.options())
                                  .narrow(0, 1, dense.numel())
                                  .view_as(dense);
-      const infinity::GemmaMoeMxfp8Epilogue unaligned{residual,
-                                                      unaligned_dense,
-                                                      dense_norm_scale,
-                                                      routed_norm_scale,
-                                                      output_norm_scale,
-                                                      layer_scalar,
-                                                      epsilon};
-      TORCH_CHECK(!routed.can_fuse_epilogue(unaligned),
+      const infinity::GemmaMoeEpilogue unaligned{residual,
+                                                 unaligned_dense,
+                                                 dense_norm_scale,
+                                                 routed_norm_scale,
+                                                 output_norm_scale,
+                                                 layer_scalar,
+                                                 epsilon};
+      TORCH_CHECK(!infinity::gemma4_moe_epilogue_supported(input, unaligned),
                   "MXFP8 fused epilogue accepted an unaligned dense branch");
 
       at::cuda::getCurrentCUDAStream(device.index()).synchronize();
