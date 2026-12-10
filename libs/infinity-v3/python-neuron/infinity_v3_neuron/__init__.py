@@ -243,4 +243,12 @@ def _detect_encoder(model_path: str) -> bool:
 
 
 register_executor("echo", "infinity_v3_neuron.echo:EchoExecutor")
+
+
+def _laya_detect(model_path: str) -> bool:
+    return os.path.exists(os.path.join(model_path, "rl_agent_config.json"))
+
+
+# Detection order matters: a Laya checkpoint also has an encoder config.json.
+register_executor("laya", "infinity_v3_neuron.laya:create_executor", detect=_laya_detect)
 register_executor("encoder", "infinity_v3_neuron.encoder:EncoderExecutor", detect=_detect_encoder)

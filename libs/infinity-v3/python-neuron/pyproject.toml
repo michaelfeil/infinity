@@ -17,4 +17,4 @@ neuron = "infinity_v3_neuron:create_executor"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["infinity_v3_neuron*"]
+include = ["infinity_v3_neuron*", "laya_neuron*"]

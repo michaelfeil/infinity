@@ -67,6 +67,7 @@ Registration order is detection order; `"model"` in `--python-config` overrides 
 | Name | Serves | Detected when |
 |---|---|---|
 | `echo` | `decide` (CPU test executor, no model) | never (select with `"model": "echo"`) |
+| `laya` | `decide` (Laya typed decisions; [LAYA.md](LAYA.md)) | `rl_agent_config.json` is present |
 | `encoder` | `embed` (embedding models), `predict` (sequence classifiers / rerankers) | `config.json` `model_type` is in the encoder allowlist, the checkpoint has no remote code (`auto_map`) and no `rl_agent_config.json` |
 
 ### Encoder executor (`infinity_v3_neuron.encoder`)
