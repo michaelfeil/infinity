@@ -203,21 +203,23 @@ class BatchHandler:
                 "the loaded moded cannot fullyfill `rerank`. " f"Options are {self.capabilities}."
             )
         rerankables = [ReRankSingle(query=query, document=doc) for doc in docs]
-        scores: Union[list, np.ndarray]
-        scores, usage = await self._schedule(rerankables)
+        logits, usage = await self._schedule(rerankables)
+        scores = np.asarray(logits)
+        # Sigmoid can round distinct logits to the same score. Rank before
+        # transforming and keep the input order for true ties.
+        indices = np.argsort(-scores, kind="stable")
+        if top_n is not None and top_n > 0:
+            indices = indices[:top_n]
 
+        scores = scores[indices]
         if not raw_scores:
-            # perform sigmoid on scores
-            scores = 1 / (1 + np.exp(-np.array(scores)))
+            # exp(-log(1 + exp(-x))) avoids overflow for very negative logits.
+            scores = np.exp(-np.logaddexp(0, -scores))
 
         results = [
-            RerankReturnType(relevance_score=scores[i], index=i, document=docs[i])
-            for i in range(len(scores))
+            RerankReturnType(relevance_score=score, index=index, document=docs[index])
+            for index, score in zip(indices.tolist(), scores)
         ]
-        results = sorted(results, key=lambda x: x.relevance_score, reverse=True)
-
-        if top_n is not None and top_n > 0:
-            results = results[:top_n]
 
         return results, usage
 
