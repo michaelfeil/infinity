@@ -8,6 +8,7 @@
 mod batch;
 mod envelope;
 mod executor;
+mod images;
 #[cfg(target_os = "linux")]
 pub mod process;
 
@@ -286,8 +287,9 @@ impl Backend for PythonBackend {
         inputs: Vec<DecisionInput>,
     ) -> Result<Vec<DecisionOutput>, BackendError> {
         let arrays = DecisionArrays::new(&inputs)?;
-        let packed = without_output_rows(PackedInputs::try_from(&batch)?);
-        self.submit_padded_decide(packed.pad_decision(arrays)?)?
+        let images = images::ImageTables::from_batch(&batch.multimodal)?;
+        let packed = without_output_rows(PackedInputs::for_decision(&batch)?);
+        self.submit_padded_decide(packed.pad_decision_with_images(arrays, images)?)?
             .complete()
     }
 
@@ -622,6 +624,76 @@ def create_executor(**kwargs):
             .into_iter()
             .map(|output| (output.logits, output.action_probability))
             .collect()
+    }
+
+    #[test]
+    fn decide_route_passes_images_of_any_kind() {
+        install_module(
+            "_infinity_decide_images_test",
+            r#"
+PROTOCOL_VERSION = 1
+import numpy as np
+
+class Executor:
+    def submit(self, route, response, p):
+        refs = p["image_refs"].reshape(-1, 3)
+        n = int(p["batch_size"])
+        out = np.zeros((n, int(p["output_counts"].max()) + 1), dtype=np.float32)
+        for seq, start, image in refs.tolist():
+            a, b = int(p["image_pixel_offsets"][image]), int(p["image_pixel_offsets"][image + 1])
+            grid = p["image_grids"][3 * image:3 * image + 3].tolist()
+            out[seq, 0] = 1000 * start + 100 * len(refs) + grid[1] * grid[2] + float(p["image_pixels"][a:b].sum())
+        out[:, -1] = 1.0
+        response.set_result(out)
+    def healthy(self):
+        return True
+    def close(self):
+        pass
+
+def create_executor(**kwargs):
+    return Executor()
+"#,
+        );
+        let backend = PythonBackend::new_with_dispatch(
+            Path::new("."),
+            "float32",
+            ModelType::Decision,
+            0,
+            PythonBackendConfig {
+                config: Some(
+                    r#"{"backend":"_infinity_decide_images_test:create_executor"}"#.into(),
+                ),
+            },
+            serving_limits(),
+            Some(ProcessGroupPosition::SINGLE),
+        )
+        .unwrap();
+        let patches = Arc::new(infinity_v3_backend_core::ImagePatches {
+            pixels: vec![0.5; 4],
+            grid_thw: [1, 2, 2],
+            patch_dim: 1,
+            merge_size: 1,
+        });
+        let mut batch = batch();
+        batch.multimodal = vec![
+            None,
+            Some(Arc::new(infinity_v3_backend_core::MultimodalEncoding {
+                images: vec![(1, patches)],
+                audios: vec![],
+                position_ids: [vec![], vec![], vec![]],
+                memory: None,
+            })),
+        ];
+        let block = DecisionInput::BlockOptionTokens {
+            token_ids: vec![0],
+            prefix_length: 1,
+            group: None,
+        };
+        let outputs = backend.decide(batch, vec![block.clone(), block]).unwrap();
+        backend.shutdown();
+        assert_eq!(outputs[0].logits, [0.0]);
+        // start 1, one reference, a 2 x 2 grid, pixel sum 2
+        assert_eq!(outputs[1].logits, [1000.0 + 100.0 + 4.0 + 2.0]);
     }
 
     #[test]

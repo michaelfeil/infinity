@@ -1,6 +1,7 @@
 //! Local protocol for two fresh copies of the same Rust executable.
 use super::transport_error;
 use crate::batch::{DecisionArrays, PackedInputs, DECISION_COLUMNS};
+use crate::images::ImageTables;
 use bytemuck::{cast_slice, Pod};
 use infinity_v3_backend_core::{
     result_memory::{global_pool, ResultLease},
@@ -43,9 +44,13 @@ pub(super) enum Request<'a> {
     Embed(PackedInputs<'a>),
     #[serde(skip)]
     Predict(PackedInputs<'a>),
-    /// Packed batch followed by the decision columns as i64 arrays.
+    /// Packed batch, the decision columns as i64 arrays, then the image tables.
     #[serde(skip)]
-    Decide(PackedInputs<'a>, Box<Cow<'a, DecisionArrays>>),
+    Decide(
+        PackedInputs<'a>,
+        Box<Cow<'a, DecisionArrays>>,
+        Box<Cow<'a, ImageTables>>,
+    ),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,7 +265,7 @@ impl<'a> Request<'a> {
             Self::Probe(batch) => (PROBE, batch, None),
             Self::Embed(batch) => (EMBED, batch, None),
             Self::Predict(batch) => (PREDICT, batch, None),
-            Self::Decide(batch, arrays) => (DECIDE, batch, Some(&***arrays)),
+            Self::Decide(batch, arrays, images) => (DECIDE, batch, Some((&***arrays, &***images))),
             _ => return Frame::control(CONTROL, MAX_REQUEST_BYTES, self),
         };
         let mut frame = Frame::new(tag, MAX_REQUEST_BYTES);
@@ -274,10 +279,14 @@ impl<'a> Request<'a> {
         ] {
             frame.array(array)?;
         }
-        if let Some(arrays) = decision {
+        if let Some((arrays, images)) = decision {
             for (_, column) in arrays.columns() {
                 frame.array(column)?;
             }
+            for column in images.columns() {
+                frame.array(column)?;
+            }
+            frame.array(images.pixels.as_slice())?;
         }
         Ok(frame)
     }
@@ -301,9 +310,19 @@ impl<'a> Request<'a> {
             for column in &mut columns {
                 *column = reader.i64_array()?;
             }
+            let mut image_columns: [Vec<i64>; 5] = Default::default();
+            for column in &mut image_columns {
+                *column = reader.i64_array()?;
+            }
+            let pixels = reader.array::<f32>()?.to_vec();
             reader.finish()?;
             let arrays = DecisionArrays::from_columns(columns);
-            return Ok(Self::Decide(batch, Box::new(Cow::Owned(arrays))));
+            let images = ImageTables::from_columns(image_columns, pixels);
+            return Ok(Self::Decide(
+                batch,
+                Box::new(Cow::Owned(arrays)),
+                Box::new(Cow::Owned(images)),
+            ));
         }
         reader.finish()?;
         match tag {
@@ -573,15 +592,24 @@ mod tests {
             pooled_indices: &[],
             raw_indices: &[],
         };
-        let request = Request::Decide(batch, Box::new(Cow::Borrowed(&arrays)));
+        let images = ImageTables::from_columns(
+            [vec![0, 0, 0], vec![1, 3, 3], vec![3], vec![768], vec![0, 4]],
+            vec![0.0, 0.25, 0.5, 1.0],
+        );
+        let request = Request::Decide(
+            batch,
+            Box::new(Cow::Borrowed(&arrays)),
+            Box::new(Cow::Borrowed(&images)),
+        );
         let storage = aligned(&request.encode().unwrap());
-        let Request::Decide(decoded, decoded_arrays) =
+        let Request::Decide(decoded, decoded_arrays, decoded_images) =
             Request::decode(cast_slice(storage.as_slice())).unwrap()
         else {
             panic!("expected a decision batch");
         };
         assert_eq!(decoded.input_ids, &ids[..]);
         assert_eq!(**decoded_arrays, arrays);
+        assert_eq!(**decoded_images, images);
 
         let result = Ok(Response::Decisions(vec![DecisionOutput {
             logits: vec![1.0, 2.0],

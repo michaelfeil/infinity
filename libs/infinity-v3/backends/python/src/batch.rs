@@ -1,4 +1,5 @@
 use crate::envelope::OutputSnapshot;
+use crate::images::ImageTables;
 use infinity_v3_backend_core::{
     result_memory, BackendError, Batch, DecisionInput, DecisionOutput, Embedding, Embeddings,
     Predictions, SharedF32,
@@ -63,6 +64,14 @@ impl PaddedInputs {
             for (name, values) in decision.columns() {
                 set_view(&payload, &owner, name, values)?;
             }
+            // SAFETY: the NumPy base owns the immutable Rust buffer.
+            let pixels = unsafe {
+                PyArray1::borrow_from_array(
+                    &numpy::ndarray::ArrayView1::from(decision.images.pixels.as_slice()),
+                    owner.clone(),
+                )
+            };
+            payload.set_item("image_pixels", pixels)?;
         }
         Ok(payload)
     }
@@ -125,6 +134,29 @@ pub(crate) struct PackedInputs<'a> {
     pub cumulative_seq_lengths: &'a [u32],
     pub pooled_indices: &'a [u32],
     pub raw_indices: &'a [u32],
+}
+
+impl<'a> PackedInputs<'a> {
+    /// Text arrays of a decision batch, whose images travel separately (`ImageTables`).
+    pub(crate) fn for_decision(batch: &'a Batch) -> Result<Self, BackendError> {
+        if batch.compact_input_ids.is_some()
+            || batch.compact_position_ids.is_some()
+            || batch.fold_gather.is_some()
+            || batch.scatter_unfold.is_some()
+        {
+            return Err(BackendError::Inference(
+                "Python backend does not support folded/compact token layouts".into(),
+            ));
+        }
+        Ok(Self {
+            input_ids: &batch.input_ids,
+            token_type_ids: &batch.token_type_ids,
+            position_ids: &batch.position_ids,
+            cumulative_seq_lengths: &batch.cumulative_seq_lengths,
+            pooled_indices: &batch.pooled_indices,
+            raw_indices: &batch.raw_indices,
+        })
+    }
 }
 
 impl<'a> TryFrom<&'a Batch> for PackedInputs<'a> {
@@ -259,7 +291,23 @@ impl PackedInputs<'_> {
             packed_token_type_ids: widen(token_type_ids)?,
             packed_position_ids: widen(position_ids)?,
             cumulative_seq_lengths: widen(offsets)?,
+            images: ImageTables::default(),
         });
+        Ok(padded)
+    }
+
+    /// `pad_decision` plus the batch's images.
+    pub(crate) fn pad_decision_with_images(
+        self,
+        arrays: DecisionArrays,
+        images: ImageTables,
+    ) -> Result<PaddedInputs, BackendError> {
+        let rows = arrays.rows();
+        images.validate(rows)?;
+        let mut padded = self.pad_decision(arrays)?;
+        if let Some(decision) = padded.decision.as_mut() {
+            decision.images = images;
+        }
         Ok(padded)
     }
 }
@@ -553,23 +601,29 @@ pub(crate) struct DecisionPayload {
     packed_token_type_ids: Vec<i64>,
     packed_position_ids: Vec<i64>,
     cumulative_seq_lengths: Vec<i64>,
+    /// Image references and patches; empty for text-only batches.
+    pub images: ImageTables,
 }
 
 impl DecisionPayload {
     fn columns(&self) -> impl Iterator<Item = (&'static str, &[i64])> + '_ {
-        self.arrays.columns().into_iter().chain([
-            ("output_counts", self.output_counts.as_slice()),
-            ("packed_input_ids", self.packed_input_ids.as_slice()),
-            (
-                "packed_token_type_ids",
-                self.packed_token_type_ids.as_slice(),
-            ),
-            ("packed_position_ids", self.packed_position_ids.as_slice()),
-            (
-                "cumulative_seq_lengths",
-                self.cumulative_seq_lengths.as_slice(),
-            ),
-        ])
+        self.arrays
+            .columns()
+            .into_iter()
+            .chain([
+                ("output_counts", self.output_counts.as_slice()),
+                ("packed_input_ids", self.packed_input_ids.as_slice()),
+                (
+                    "packed_token_type_ids",
+                    self.packed_token_type_ids.as_slice(),
+                ),
+                ("packed_position_ids", self.packed_position_ids.as_slice()),
+                (
+                    "cumulative_seq_lengths",
+                    self.cumulative_seq_lengths.as_slice(),
+                ),
+            ])
+            .chain(ImageTables::COLUMNS.into_iter().zip(self.images.columns()))
     }
 }
 

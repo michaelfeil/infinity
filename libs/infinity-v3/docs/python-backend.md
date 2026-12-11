@@ -231,6 +231,18 @@ should reject kinds it does not serve with `set_exception`. `rows` is
 | `packed_input_ids`, `packed_token_type_ids`, `packed_position_ids` | `[total_tokens]` | Unpadded tokens of all sequences, concatenated |
 | `cumulative_seq_lengths` | `[rows + 1]` | Sequence `i` is `packed_*[cumulative_seq_lengths[i]:cumulative_seq_lengths[i + 1]]` |
 
+Images prepared by the router (for example a decision protocol's image
+processor) are sent with every kind. The keys are empty for text-only batches;
+audio is refused.
+
+| Key | Shape | Meaning |
+|---|---|---|
+| `image_refs` | `[3 * refs]` | `(sequence, first placeholder token, image)` per image use, in sequence order |
+| `image_grids` | `[3 * images]` | `grid_thw` of each distinct image |
+| `image_merge_sizes`, `image_patch_dims` | `[images]` | Patch merge size and values per patch |
+| `image_pixel_offsets` | `[images + 1]` | Image `j` owns `image_pixels[image_pixel_offsets[j]:image_pixel_offsets[j + 1]]` |
+| `image_pixels` | `[values]`, float32 | The router's prepared patches of each distinct image, once per batch |
+
 Group IDs are renumbered per batch from 0 in order of first appearance.
 Rows with the same group may share a prefix; rows without a group may share
 a prefix whenever the prefix tokens are equal. Marker and span positions are

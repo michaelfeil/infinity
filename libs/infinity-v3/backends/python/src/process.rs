@@ -501,11 +501,13 @@ impl Backend for RemoteBackend {
         inputs: Vec<DecisionInput>,
     ) -> Result<Vec<DecisionOutput>, BackendError> {
         let arrays = crate::batch::DecisionArrays::new(&inputs)?;
-        let packed = crate::without_output_rows(crate::batch::PackedInputs::try_from(&batch)?);
-        match self
-            .0
-            .request(Request::Decide(packed, Box::new(Cow::Borrowed(&arrays))))?
-        {
+        let images = crate::images::ImageTables::from_batch(&batch.multimodal)?;
+        let packed = crate::without_output_rows(crate::batch::PackedInputs::for_decision(&batch)?);
+        match self.0.request(Request::Decide(
+            packed,
+            Box::new(Cow::Borrowed(&arrays)),
+            Box::new(Cow::Borrowed(&images)),
+        ))? {
             Response::Decisions(values) if values.len() == inputs.len() => Ok(values),
             Response::Decisions(_) => Err(transport_error("decision response row count mismatch")),
             _ => Err(transport_error("unexpected decision response")),
@@ -638,8 +640,10 @@ fn serve_replica(
         match request {
             Request::Health => backend.health().map(|()| Response::Ready),
             Request::Probe(batch) => backend.probe_packed(batch).map(|()| Response::Ready),
-            Request::Decide(batch, arrays) => backend
-                .submit_padded_decide(batch.pad_decision(arrays.into_owned())?)?
+            Request::Decide(batch, arrays, images) => backend
+                .submit_padded_decide(
+                    batch.pad_decision_with_images(arrays.into_owned(), images.into_owned())?,
+                )?
                 .complete()
                 .map(Response::Decisions),
             Request::Embed(batch) => backend
