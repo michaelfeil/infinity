@@ -156,6 +156,7 @@ mod onejev;
 mod pplx;
 mod pplx_joint;
 mod rune;
+mod strands;
 mod vela3;
 
 pub enum SystemOne {
@@ -167,6 +168,7 @@ pub enum SystemOne {
     PplxJoint(Box<pplx_joint::PplxJoint>),
     D3(Box<d3::D3>),
     VelaEncoder(Box<vela3::Encoder>),
+    Strands(Box<strands::Strands>),
 }
 
 impl SystemOne {
@@ -176,9 +178,18 @@ impl SystemOne {
         max_input_length: usize,
         multimodal_config: infinity_v3_core::multimodal::MultimodalConfig,
         protocol: Option<crate::DecisionProtocol>,
+        backend_vision: bool,
     ) -> anyhow::Result<Self> {
         if path.join("rl_agent_config.json").exists() {
             Ok(Self::Laya(Laya::load(path, tokenizer, max_input_length)?))
+        } else if matches!(protocol, Some(crate::DecisionProtocol::Strands)) {
+            Ok(Self::Strands(Box::new(strands::Strands::load(
+                path,
+                tokenizer,
+                max_input_length,
+                multimodal_config,
+                backend_vision,
+            )?)))
         } else if matches!(protocol, Some(crate::DecisionProtocol::Onejev)) {
             Ok(Self::Onejev(
                 onejev::Onejev::load(path, tokenizer, max_input_length)?
@@ -243,6 +254,7 @@ impl SystemOne {
             Self::PplxJoint(model) => model.prepare(request),
             Self::D3(model) => model.prepare(request),
             Self::VelaEncoder(model) => model.prepare(request),
+            Self::Strands(_) => Err("strands-decider requests use their own request format".into()),
         }
     }
 
@@ -261,6 +273,7 @@ impl SystemOne {
             Self::PplxJoint(model) => model.answer(question, output),
             Self::D3(model) => model.answer(question, output, question_count),
             Self::VelaEncoder(_) => vela3::answer(question, output),
+            Self::Strands(model) => model.answer(question, output),
         }
     }
 
@@ -737,6 +750,24 @@ fn json_text(value: &Value) -> String {
     }
 }
 
+/// The dtype and shape of a readout.safetensors `weight`, read from the file header only.
+pub(crate) fn readout_header(path: &Path) -> anyhow::Result<(String, Vec<u64>)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path.join("readout.safetensors"))?;
+    let mut size = [0u8; 8];
+    file.read_exact(&mut size)?;
+    let size = u64::from_le_bytes(size);
+    anyhow::ensure!(size <= 1 << 20, "readout.safetensors header is too large");
+    let mut header = vec![0u8; size as usize];
+    file.read_exact(&mut header)?;
+    let header: Value = serde_json::from_slice(&header)?;
+    let weight = &header["weight"];
+    Ok((
+        weight["dtype"].as_str().unwrap_or_default().to_owned(),
+        serde_json::from_value(weight["shape"].clone())?,
+    ))
+}
+
 type ApiError = (StatusCode, Json<ErrorResponse>);
 fn error(status: StatusCode, message: impl ToString) -> ApiError {
     metrics::counter!("infinity_request_failure", "err" => "systemone").increment(1);
@@ -818,6 +849,9 @@ pub(crate) async fn systemone_inner(
             "Loaded model does not support typed decisions",
         )
     })?;
+    if matches!(service.as_ref(), SystemOne::Strands(_)) {
+        return strands_inner(infer, info, service, raw_request).await;
+    }
     let (mut request, d3_images, d3_videos) = if matches!(
         service.as_ref(),
         SystemOne::D3(_) | SystemOne::PplxJoint(_) | SystemOne::VelaEncoder(_)
@@ -1165,6 +1199,146 @@ pub(crate) async fn systemone_inner(
         ),
         ("answers", answers),
         ("usage", usage),
+    ])
+    .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?;
+    Ok((metadata.into(), Json(response)))
+}
+
+fn group_error(e: infinity_v3_core::TextEmbeddingsError) -> ApiError {
+    let status = match &e {
+        infinity_v3_core::TextEmbeddingsError::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        infinity_v3_core::TextEmbeddingsError::QueueFull { .. }
+        | infinity_v3_core::TextEmbeddingsError::Backend(
+            infinity_v3_backend::BackendError::Overloaded(_),
+        ) => StatusCode::TOO_MANY_REQUESTS,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    inference_error(status, e)
+}
+
+/// strands-decider requests: its own parsing and validation, every question in one atomic
+/// block group (the state shared), and strands-decider's answer shape.
+async fn strands_inner(
+    infer: Infer,
+    info: crate::Info,
+    service: Arc<SystemOne>,
+    raw_request: Value,
+) -> Result<(HeaderMap, Json<ResultValue>), ApiError> {
+    let SystemOne::Strands(model) = service.as_ref() else {
+        unreachable!("strands_inner serves the strands protocol");
+    };
+    let request =
+        strands::parse(raw_request).map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let infer = infer.with_service_tier(request.service_tier);
+    let service_tier = infer.service_tier();
+    if request.questions.len() > info.max_decision_questions {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "At most {} questions are allowed by max-decision-questions",
+                info.max_decision_questions
+            ),
+        ));
+    }
+    let _permit = infer
+        .try_acquire_permit()
+        .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?;
+    metrics::counter!("infinity_systemone_count", "model" => info.model_id.clone()).increment(1);
+    let start = Instant::now();
+    let sources = model
+        .image_sources(&request)
+        .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let images = if sources.is_empty() {
+        None
+    } else {
+        Some(model.prepare_images(sources).await.map_err(|e| {
+            let status = if matches!(e, infinity_v3_core::TextEmbeddingsError::Overloaded(_)) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            error(status, e)
+        })?)
+    };
+    let worker = service.clone();
+    let (prepared, _input_memory) = infinity_v3_core::input_memory::spawn_blocking(move || {
+        let SystemOne::Strands(model) = worker.as_ref() else {
+            unreachable!()
+        };
+        model.prepare(request, images)
+    })
+    .await
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut questions = prepared.map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    let tokenization = start.elapsed();
+    let compute_chars = questions.iter().map(|q| q.compute_chars).sum();
+    let input_tokens = input_token_count(&questions);
+    let inputs = questions
+        .iter_mut()
+        .map(|q| {
+            let encoding = std::mem::replace(
+                &mut q.encoding,
+                ValidEncoding {
+                    multimodal: None,
+                    input_ids: vec![],
+                    token_type_ids: vec![],
+                    position_ids: vec![],
+                    tokens: vec![],
+                    offsets: vec![],
+                },
+            );
+            (encoding, q.input.clone())
+        })
+        .collect();
+    let outputs = infer
+        .decide_group(inputs, tokenization)
+        .await
+        .map_err(group_error)?;
+    let mut answers = ResultValue::object(questions.len())
+        .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?;
+    let (mut queue, mut inference) = (Duration::ZERO, Duration::ZERO);
+    for (question, output) in questions.iter().zip(outputs) {
+        queue += output.metadata.queue;
+        inference += output.metadata.inference;
+        let answer = model.answer(question, output.results).map_err(|e| {
+            let status = if matches!(e, AnswerError::Memory(_)) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            error(status, e)
+        })?;
+        answers
+            .put(&question.id, answer)
+            .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?;
+    }
+    let count = questions.len().max(1) as u32;
+    let metadata = crate::ResponseMetadata::new(
+        compute_chars,
+        input_tokens,
+        start,
+        tokenization,
+        queue / count,
+        inference / count,
+        service_tier,
+    );
+    metadata.record_metrics(&info.model_id);
+    metrics::counter!("infinity_request_success", "model" => info.model_id.clone(), "method" => "systemone").increment(1);
+    let response = ResultValue::fields([
+        (
+            "model",
+            ResultValue::string(&info.model_id)
+                .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?,
+        ),
+        ("answers", answers),
+        (
+            "usage",
+            ResultValue::fields([
+                ("input_tokens", ResultValue::integer(input_tokens)),
+                ("output_tokens", ResultValue::integer(questions.len())),
+            ])
+            .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?,
+        ),
     ])
     .map_err(|e| error(StatusCode::TOO_MANY_REQUESTS, e))?;
     Ok((metadata.into(), Json(response)))
