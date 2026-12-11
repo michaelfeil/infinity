@@ -68,6 +68,7 @@ Registration order is detection order; `"model"` in `--python-config` overrides 
 |---|---|---|
 | `echo` | `decide` (CPU test executor, no model) | never (select with `"model": "echo"`) |
 | `encoder` | `embed` (embedding models), `predict` (sequence classifiers / rerankers) | `config.json` `model_type` is in the encoder allowlist, the checkpoint has no remote code (`auto_map`) and no `rl_agent_config.json` |
+| `strands` | `decide` (Strands Decider, `--decision-protocol strands`; see [STRANDS.md](STRANDS.md)) | `decision_config.json` `interface` is `strands-decider` |
 
 ### Encoder executor (`infinity_v3_neuron.encoder`)
 
@@ -159,6 +160,8 @@ The executor class follows the Python backend executor protocol (`submit(route, 
 `healthy()`, `close()`). It receives the factory keywords documented in `docs/python-backend.md`, plus `config`
 and `placement`. Executors should compile every shape they can be asked for during construction or warmup:
 a cold Neuron compile inside Infinity's per-batch inference deadline fails the replica pool.
+
+`infinity_v3_neuron.echo` (`"model": "echo"`) is a CPU test executor for the decide route.
 
 ## Licenses
 

@@ -244,3 +244,13 @@ def _detect_encoder(model_path: str) -> bool:
 
 register_executor("echo", "infinity_v3_neuron.echo:EchoExecutor")
 register_executor("encoder", "infinity_v3_neuron.encoder:EncoderExecutor", detect=_detect_encoder)
+
+
+def _strands_detect(model_path: str) -> bool:
+    from .strands import detect
+
+    return detect(model_path)
+
+
+register_executor("strands", "infinity_v3_neuron.strands:StrandsExecutor", detect=_strands_detect,
+                  cores_per_replica=4)

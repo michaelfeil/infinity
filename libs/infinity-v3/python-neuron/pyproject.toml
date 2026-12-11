@@ -12,6 +12,13 @@ dependencies = ["numpy", "infinity-v3-python"]
 # kernels adapted from Apache-2.0 sources: Apache-2.0). tests/test_packaging.py keeps them identical to ../.
 license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]
 
+[project.optional-dependencies]
+# Strands Decider executor: the strands-decider Neuron backend (pinned) and threadpoolctl.
+strands = [
+    "strands-decider @ git+https://github.com/jimburtoft/strands-decider@b43e061",
+    "threadpoolctl",
+]
+
 [project.entry-points."infinity_v3.backends"]
 neuron = "infinity_v3_neuron:create_executor"
 
