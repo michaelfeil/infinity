@@ -70,7 +70,15 @@ def matryososka_slice(
             raise MatryoshkaDimError(
                 f"matryoshka_dim={matryoshka_dim} is not in a valid range. Select between 1 and {len(embeddings[0])}."
             )
-        return [e[:matryoshka_dim] for e in embeddings]
+        sliced_embeddings = []
+        for e in embeddings:
+            sliced = e[:matryoshka_dim]
+            if e.ndim == 1 and matryoshka_dim < len(e) and np.issubdtype(e.dtype, np.floating):
+                norm = np.linalg.norm(sliced)
+                if norm > 0:
+                    sliced = sliced / norm
+            sliced_embeddings.append(sliced)
+        return sliced_embeddings
     return embeddings
 
 
