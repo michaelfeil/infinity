@@ -1,6 +1,6 @@
 /// \file
 /// Native adapter for returning token matrices from a backbone model.
-/// Applies an optional learned projection and per-token L2 normalization.
+/// Applies an optional learned projection and optional per-token L2 normalization.
 
 #pragma once
 #include <memory>
@@ -16,17 +16,19 @@ class MultiVectorModel final : public Model {
   /// projection preserves backbone width while still applying per-token normalization.
   at::Tensor projection, bias;
   double epsilon;
+  bool normalize;
 
 public:
   /// Take ownership of the backbone and retain optional projection/bias tensor handles. epsilon
   /// floors the per-token L2 denominator; it does not add a pooling or
-  /// sequence-level normalization step.
+  /// sequence-level normalization step. Rows are projected in the projection's dtype.
   MultiVectorModel(std::unique_ptr<Model> model,
                    at::Tensor weight,
                    at::Tensor offset,
-                   double eps = 1e-12)
+                   double eps = 1e-12,
+                   bool normalize_rows = true)
       : backbone(std::move(model)), projection(std::move(weight)), bias(std::move(offset)),
-        epsilon(eps) {}
+        epsilon(eps), normalize(normalize_rows) {}
 
   /// Prepare the backbone and reject projection/bias shapes that disagree with its token width.
   void ready() override {
@@ -47,12 +49,14 @@ public:
     return backbone->supports_images();
   }
 
-  /// Return projected token rows normalized independently along their final dimension. The norm
-  /// floor protects zero rows; sequence pooling is outside this adapter.
+  /// Return projected token rows, normalized independently along their final dimension when
+  /// enabled. The norm floor protects zero rows; sequence pooling is outside this adapter.
   at::Tensor forward(const PackedInput& input) const override {
     auto states = backbone->forward(input);
     if (projection.defined())
-      states = at::linear(states, projection, bias);
+      states = at::linear(states.to(projection.scalar_type()), projection, bias);
+    if (!normalize)
+      return states;
     return states / at::linalg_vector_norm(states, 2, {-1}, true).clamp_min(epsilon);
   }
 };
