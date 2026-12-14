@@ -668,12 +668,14 @@ fn tokenize_input(
     let pre_prompt = prepare_pre_prompt(default_prompt, prompt_name, prompts)?;
     let limit = max_input_length * MAX_CHAR_MULTIPLIER;
     if input_chars > limit {
-        if conversation || truncate_params.is_none() {
-            return Err(TextEmbeddingsError::Validation(format!(
-                "`inputs` must have less than {limit} characters. Given: {input_chars}"
-            )));
+        match truncate_params.as_ref() {
+            Some(params) if !conversation => inputs.apply_limit(limit, params.direction),
+            _ => {
+                return Err(TextEmbeddingsError::Validation(format!(
+                    "`inputs` must have less than {limit} characters. Given: {input_chars}"
+                )));
+            }
         }
-        inputs.apply_limit(limit);
     }
 
     let encoding = match inputs {
@@ -862,10 +864,21 @@ impl EncodingInput {
         }
     }
 
-    fn apply_limit(&mut self, limit: usize) {
-        let truncate_string = |s: &mut String, limit: usize| {
-            if s.is_char_boundary(limit) {
-                s.truncate(limit)
+    /// Keep at most `limit` characters on the side that `direction` keeps.
+    fn apply_limit(&mut self, limit: usize, direction: TruncationDirection) {
+        let truncate_string = |s: &mut String, limit: usize| match direction {
+            TruncationDirection::Right => {
+                if let Some((end, _)) = s.char_indices().nth(limit) {
+                    s.truncate(end);
+                }
+            }
+            TruncationDirection::Left => {
+                let num_chars = s.chars().count();
+                if num_chars > limit {
+                    if let Some((start, _)) = s.char_indices().nth(num_chars - limit) {
+                        s.drain(..start);
+                    }
+                }
             }
         };
 
@@ -1278,6 +1291,64 @@ mod fast_embedding_tests {
                 .await
                 .is_err());
         });
+    }
+
+    #[test]
+    fn character_limit_keeps_the_truncated_side() {
+        let mut input = EncodingInput::Single("ééabcdé".to_string());
+        input.apply_limit(3, TruncationDirection::Right);
+        assert!(matches!(input, EncodingInput::Single(s) if s == "ééa"));
+
+        let mut input = EncodingInput::Single("ééabcdé".to_string());
+        input.apply_limit(3, TruncationDirection::Left);
+        assert!(matches!(input, EncodingInput::Single(s) if s == "cdé"));
+
+        let mut input = EncodingInput::Dual("abcdé".to_string(), "éabcd".to_string());
+        input.apply_limit(4, TruncationDirection::Left);
+        assert!(matches!(input, EncodingInput::Dual(s1, s2) if s1 == "dé" && s2 == "cd"));
+    }
+
+    #[test]
+    fn left_truncation_of_inputs_over_the_character_limit_keeps_the_end() {
+        let max_input_length = 2;
+        let tokenizer = Tokenization::new(
+            1,
+            crate::fast_tokenization::test_tokenizer(),
+            max_input_length,
+            0,
+            None,
+            None,
+            None,
+        );
+        // Longer than `max_input_length * MAX_CHAR_MULTIPLIER` characters, so the
+        // input is cut by characters before tokenization.
+        let head = "a".repeat(max_input_length * MAX_CHAR_MULTIPLIER);
+        let encode = |direction, input: EncodingInput| {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                tokenizer
+                    .encode_embedding(input, true, direction, None)
+                    .await
+                    .unwrap()
+                    .input_ids
+            })
+        };
+        let ids = |text: &str| {
+            crate::fast_tokenization::test_tokenizer()
+                .encode(text, false)
+                .unwrap()
+                .get_ids()
+                .to_vec()
+        };
+        let single = || EncodingInput::Single(format!("{head}bc"));
+        assert_eq!(encode(TruncationDirection::Right, single()), ids("aa"));
+        assert_eq!(encode(TruncationDirection::Left, single()), ids("bc"));
+
+        // Multi-byte text: the cut counts characters, not bytes.
+        let wide = format!("{}xy", "é".repeat(max_input_length * MAX_CHAR_MULTIPLIER));
+        assert_eq!(
+            encode(TruncationDirection::Left, EncodingInput::Single(wide)),
+            ids("xy")
+        );
     }
 
     #[test]
