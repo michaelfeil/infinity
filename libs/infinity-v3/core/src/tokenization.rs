@@ -560,18 +560,21 @@ fn tokenizer_worker(
 
                         // It's possible that the user dropped its request resulting in a send error.
                         // We just discard the error
-                        let _ = response_tx.send(tokenize_input(
-                            inputs,
-                            add_special_tokens,
-                            max_input_length,
-                            None,
-                            default_prompt_clone,
-                            prompt_name,
-                            prompts.as_ref(),
-                            &mut tokenizer,
-                            None,
-                            chat.as_deref(),
-                        ));
+                        let _ = response_tx.send(
+                            tokenize_input(
+                                inputs,
+                                add_special_tokens,
+                                max_input_length,
+                                None,
+                                default_prompt_clone,
+                                prompt_name,
+                                prompts.as_ref(),
+                                &mut tokenizer,
+                                None,
+                                chat.as_deref(),
+                            )
+                            .map(|tokenized| (tokenized.text, tokenized.encoding)),
+                        );
                     }
                 })
             }
@@ -632,7 +635,7 @@ fn tokenize_input(
     tokenizer: &mut Tokenizer,
     fast_tokenizer: Option<&crate::fast_tokenization::FastTokenizer>,
     chat: Option<&crate::chat::ChatProcessor>,
-) -> Result<(Option<String>, RawEncoding), TextEmbeddingsError> {
+) -> Result<TokenizedInput, TextEmbeddingsError> {
     let conversation = matches!(&inputs, EncodingInput::Messages(_));
     let add_special_tokens = if conversation {
         false
@@ -667,9 +670,12 @@ fn tokenize_input(
 
     let pre_prompt = prepare_pre_prompt(default_prompt, prompt_name, prompts)?;
     let limit = max_input_length * MAX_CHAR_MULTIPLIER;
+    let mut removed_prefix = [0, 0];
     if input_chars > limit {
         match truncate_params.as_ref() {
-            Some(params) if !conversation => inputs.apply_limit(limit, params.direction),
+            Some(params) if !conversation => {
+                removed_prefix = inputs.apply_limit(limit, params.direction)
+            }
             _ => {
                 return Err(TextEmbeddingsError::Validation(format!(
                     "`inputs` must have less than {limit} characters. Given: {input_chars}"
@@ -678,7 +684,7 @@ fn tokenize_input(
         }
     }
 
-    let encoding = match inputs {
+    let (text, encoding) = match inputs {
         EncodingInput::Messages(_) => unreachable!("messages rendered before text tokenization"),
         // encode input
         EncodingInput::Single(s) => {
@@ -744,7 +750,22 @@ fn tokenize_input(
             }
         }
     };
-    Ok(encoding)
+    Ok(TokenizedInput {
+        text,
+        encoding,
+        removed_prefix,
+    })
+}
+
+/// Tokenizer output for one input.
+#[derive(Debug)]
+struct TokenizedInput {
+    /// The text that was tokenized, when the input was text.
+    text: Option<String>,
+    encoding: RawEncoding,
+    /// Bytes cut from the start of each sequence before tokenization. Offsets
+    /// in `encoding` are relative to the retained text.
+    removed_prefix: [usize; 2],
 }
 
 /// Get input length and optionally truncate it
@@ -771,7 +792,11 @@ fn encode_input(
         stride: 0,
     });
 
-    let (_, encoding) = tokenize_input(
+    let TokenizedInput {
+        encoding,
+        removed_prefix,
+        ..
+    } = tokenize_input(
         inputs,
         true,
         max_input_length,
@@ -803,8 +828,20 @@ fn encode_input(
         } else {
             Vec::new()
         },
+        // Report offsets into the caller's input, not the retained text.
         offsets: if matches!(mode, EncodeMode::Aligned) {
-            encoding.get_offsets().to_vec()
+            encoding
+                .get_offsets()
+                .iter()
+                .zip(encoding.get_sequence_ids())
+                .map(|(&(start, end), sequence)| {
+                    let shift = sequence
+                        .and_then(|sequence| removed_prefix.get(sequence))
+                        .copied()
+                        .unwrap_or(0);
+                    (start + shift, end + shift)
+                })
+                .collect()
         } else {
             Vec::new()
         },
@@ -865,33 +902,39 @@ impl EncodingInput {
     }
 
     /// Keep at most `limit` characters on the side that `direction` keeps.
-    fn apply_limit(&mut self, limit: usize, direction: TruncationDirection) {
+    ///
+    /// Returns the number of bytes removed from the start of each sequence.
+    fn apply_limit(&mut self, limit: usize, direction: TruncationDirection) -> [usize; 2] {
         let truncate_string = |s: &mut String, limit: usize| match direction {
             TruncationDirection::Right => {
                 if let Some((end, _)) = s.char_indices().nth(limit) {
                     s.truncate(end);
                 }
+                0
             }
             TruncationDirection::Left => {
                 let num_chars = s.chars().count();
-                if num_chars > limit {
-                    if let Some((start, _)) = s.char_indices().nth(num_chars - limit) {
+                match num_chars
+                    .checked_sub(limit)
+                    .and_then(|skip| s.char_indices().nth(skip))
+                {
+                    Some((start, _)) => {
                         s.drain(..start);
+                        start
                     }
+                    None => 0,
                 }
             }
         };
 
         match self {
-            EncodingInput::Single(s) => {
-                truncate_string(s, limit);
-            }
-            EncodingInput::Dual(s1, s2) => {
-                truncate_string(s1, limit / 2);
-                truncate_string(s2, limit / 2);
-            }
+            EncodingInput::Single(s) => [truncate_string(s, limit), 0],
+            EncodingInput::Dual(s1, s2) => [
+                truncate_string(s1, limit / 2),
+                truncate_string(s2, limit / 2),
+            ],
             // Conversation truncation belongs to the model processor; never cut media spans.
-            EncodingInput::Ids(_) | EncodingInput::Messages(_) => {}
+            EncodingInput::Ids(_) | EncodingInput::Messages(_) => [0, 0],
         }
     }
 }
@@ -1349,6 +1392,44 @@ mod fast_embedding_tests {
             encode(TruncationDirection::Left, EncodingInput::Single(wide)),
             ids("xy")
         );
+    }
+
+    #[test]
+    fn offsets_after_a_character_cut_index_the_original_input() {
+        let max_input_length = 2;
+        let tokenizer = Tokenization::new(
+            1,
+            crate::fast_tokenization::test_tokenizer(),
+            max_input_length,
+            0,
+            None,
+            None,
+            None,
+        );
+        let tokens = |direction, input: &str| {
+            let encoding = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                tokenizer
+                    .encode(input.to_owned().into(), true, direction, None)
+                    .await
+                    .unwrap()
+            });
+            encoding
+                .offsets
+                .iter()
+                .map(|&(start, end)| input[start..end].to_owned())
+                .collect::<Vec<_>>()
+        };
+        let limit = max_input_length * MAX_CHAR_MULTIPLIER;
+
+        // The left cut removes a multi-byte prefix; offsets must still point
+        // into the original input, counted in bytes.
+        let wide = format!("{}xy", "é".repeat(limit));
+        assert_eq!(tokens(TruncationDirection::Left, &wide), ["x", "y"]);
+
+        // Right cuts and inputs under the limit keep their offsets.
+        let long = format!("{}bc", "a".repeat(limit));
+        assert_eq!(tokens(TruncationDirection::Right, &long), ["a", "a"]);
+        assert_eq!(tokens(TruncationDirection::Left, "abc"), ["b", "c"]);
     }
 
     #[test]
