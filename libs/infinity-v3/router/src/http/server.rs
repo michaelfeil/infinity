@@ -1,4 +1,5 @@
 // Fork license metadata updated by Infinity Core Contributors; see LICENSE.
+use super::metrics_filter::{filter_families, requested_names};
 use super::model_routing::{RoutedJson, RoutingRejection};
 use super::response_format::{Json, RequestRejection};
 use super::tensor::{encode_matrix, encode_vector, Tensor};
@@ -22,7 +23,7 @@ use crate::{
 };
 use ::http::HeaderMap;
 use anyhow::Context;
-use axum::extract::{DefaultBodyLimit, Extension};
+use axum::extract::{DefaultBodyLimit, Extension, RawQuery};
 use axum::http::HeaderValue;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -2336,8 +2337,14 @@ tag = "infinity_v3",
 path = "/metrics",
 responses((status = 200, description = "Prometheus Metrics", body = String))
 )]
-async fn metrics(prom_handle: Extension<PrometheusHandle>) -> String {
-    prom_handle.render()
+async fn metrics(prom_handle: Extension<PrometheusHandle>, RawQuery(query): RawQuery) -> String {
+    let rendered = prom_handle.render();
+    let names = query.as_deref().map(requested_names).unwrap_or_default();
+    if names.is_empty() {
+        rendered
+    } else {
+        filter_families(&rendered, &names)
+    }
 }
 
 fn api_doc() -> utoipa::openapi::OpenApi {
@@ -3723,5 +3730,44 @@ mod decompression_tests {
             .await
             .unwrap();
         assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+}
+
+#[cfg(test)]
+mod metrics_route_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    async fn scrape(app: &Router, uri: &str) -> anyhow::Result<String> {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+            .await?;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        Ok(String::from_utf8(body.to_vec())?)
+    }
+
+    #[tokio::test]
+    async fn name_filter_returns_only_the_requested_family() -> anyhow::Result<()> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("infinity_request_input_length").record(12.0);
+            metrics::counter!("infinity_request_count").increment(1);
+        });
+        let app = Router::new()
+            .route("/metrics", get(metrics))
+            .layer(Extension(handle));
+
+        let everything = scrape(&app, "/metrics").await?;
+        assert!(everything.contains("infinity_request_input_length_sum"));
+        assert!(everything.contains("infinity_request_count"));
+
+        let filtered = scrape(&app, "/metrics?name[]=infinity_request_input_length").await?;
+        assert!(filtered.contains("infinity_request_input_length_sum"));
+        assert!(filtered.contains("infinity_request_input_length_count"));
+        assert!(!filtered.contains("infinity_request_count"));
+        Ok(())
     }
 }

@@ -1,4 +1,5 @@
 pub(crate) mod memory;
+mod metrics_filter;
 pub mod ner;
 mod response_compression;
 pub(crate) mod response_format;
