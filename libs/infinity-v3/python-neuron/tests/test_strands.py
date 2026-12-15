@@ -123,6 +123,19 @@ class DecideTest(unittest.TestCase):
         np.testing.assert_array_equal(out[1, :5], z[1, :5])
         self.assertFalse(self.fake.applies_readout)
 
+    def test_packing_sends_the_text_groups_in_one_forward_many(self):
+        """With cross-request packing on, every text group of the batch goes to one forward_many call (which
+        packs them into shared device passes); the answers are those of one forward per group."""
+        s1, s2 = [2, 105, 7, 8], [2, 105, 9]
+        rows = [s1 + [11, 12], s1 + [13], s2 + [14, 15, 16], s1 + [17]]
+        want = self.ex.decide(payload(rows, [4, 4, 3, 4], [2, 5, 3, 255]))
+        seen = []
+        self.fake.max_requests_per_pass = 4
+        self.fake.forward_many = lambda reqs: seen.append(reqs) or [self.fake.forward(s, q) for s, q in reqs]
+        got = self.ex.decide(payload(rows, [4, 4, 3, 4], [2, 5, 3, 255]))
+        self.assertEqual(seen, [[(s1, [[11, 12], [13]]), (s2, [[14, 15, 16]]), (s1, [[17]])]])
+        np.testing.assert_array_equal(got, want)
+
     def test_warmup_rows_and_other_kinds(self):
         out = self.ex.decide(payload([[1], [2]], [0, 0], [1, 1], kinds=[3, 3]))
         self.assertEqual(out.shape, (2, 2))

@@ -27,7 +27,9 @@ Executor keys in --python-config:
                     inference deadline
     warm_questions  also warm each warm_bodies request with its first question repeated N times, for each N
                     listed (default [1])
-    env             extra environment for the backend (STRANDS_NEURON_* tuning variables)
+    env             extra environment for the backend (STRANDS_NEURON_* tuning variables;
+                    STRANDS_NEURON_MAX_REQUESTS_PER_PASS / _PACK_MAX_TOKENS / _PACK_WAIT_MS: the requests of
+                    a batch, and of concurrent batches, share device passes)
     cpusets         "numa" (default): pin each replica and its rank workers to an equal share of the vCPUs of the
                     NUMA node its NeuronCores attach to (from neuron-ls); "none"; or a list of "a-b,c" sets
     vision          true when images are served (the router reads it too); the backend must have a vision tower
@@ -264,6 +266,19 @@ class StrandsExecutor:
                     groups[-1][1].append(i)
                     continue
             groups.append((row[:p].tolist(), [i]))
+        # With cross-request packing on (STRANDS_NEURON_MAX_REQUESTS_PER_PASS > 1) the text groups of
+        # the batch go to forward_many together, which runs several requests per device pass.
+        many = getattr(self.backend, "forward_many", None)
+        if many is not None and getattr(self.backend, "max_requests_per_pass", 1) > 1:
+            text = [(state, rows) for state, rows in groups if not images.get(rows[0])]
+            if text:
+                hs = many([(state, [ids[cu[i] + int(prefix[i]):cu[i + 1]].tolist() for i in rows])
+                           for state, rows in text])
+                for (_, rows), hidden in zip(text, hs):
+                    z = self._readout(np.asarray(hidden, dtype=np.float32))
+                    for j, i in enumerate(rows):
+                        out[i, :counts[i]] = z[j, :counts[i]]
+                groups = [g for g in groups if images.get(g[1][0])]
         for state, rows in groups:
             questions = [ids[cu[i] + int(prefix[i]):cu[i + 1]].tolist() for i in rows]
             placed = images.get(rows[0])
