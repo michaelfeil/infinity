@@ -33,6 +33,13 @@ Executor keys in --python-config:
     cpusets         "numa" (default): pin each replica and its rank workers to an equal share of the vCPUs of the
                     NUMA node its NeuronCores attach to (from neuron-ls); "none"; or a list of "a-b,c" sets
     vision          true when images are served (the router reads it too); the backend must have a vision tower
+    log_every       log requests per batch and per device pass to stderr every N batches (default 0: off)
+
+Cross-request packing (strands-decider's STRANDS_NEURON_MAX_REQUESTS_PER_PASS, default 8): Infinity calls an executor
+from one thread per replica, so the backend's own packer queue would only ever hold one request. The router's batch is
+the unit of packing instead: every text group (request) of a batch goes to one forward_many call, which packs up to K
+requests (STRANDS_NEURON_PACK_MAX_TOKENS tokens together) per device pass. While a replica runs a batch the router
+queues the next requests, so under load each batch carries several requests; `--max-batch-requests` bounds a batch.
 
 Host BLAS and OpenMP pools are limited to one thread per replica: the readout is the only host BLAS work, and a
 default pool per replica spins on every request and takes the other replicas' vCPUs.
@@ -190,6 +197,8 @@ class StrandsExecutor:
         if config.get("warm_bodies"):
             self.backend.warm_s.update(self._warm_bodies(model_path, config, limit))
         self.closed = False
+        self._log_every = int(config.get("log_every", 0))
+        self._stats = {"batches": 0, "requests": 0, "max_requests": 0}
         print("strands replica on cores %s ready in %.0f s (tp %d)" % (
             os.environ["STRANDS_NEURON_CORES"], time.time() - started, self.backend.tp), file=sys.stderr, flush=True)
 
@@ -268,6 +277,7 @@ class StrandsExecutor:
             groups.append((row[:p].tolist(), [i]))
         # With cross-request packing on (STRANDS_NEURON_MAX_REQUESTS_PER_PASS > 1) the text groups of
         # the batch go to forward_many together, which runs several requests per device pass.
+        self._count(len(groups))
         many = getattr(self.backend, "forward_many", None)
         if many is not None and getattr(self.backend, "max_requests_per_pass", 1) > 1:
             text = [(state, rows) for state, rows in groups if not images.get(rows[0])]
@@ -288,6 +298,21 @@ class StrandsExecutor:
             for j, i in enumerate(rows):
                 out[i, :counts[i]] = z[j, :counts[i]]
         return out
+
+    def _count(self, requests: int) -> None:
+        """Requests per batch (the router's) and, from the backend, requests per device pass."""
+        st = self._stats
+        st["batches"] += 1
+        st["requests"] += requests
+        st["max_requests"] = max(st["max_requests"], requests)
+        if self._log_every and st["batches"] % self._log_every == 0:
+            packs = dict(getattr(self.backend, "pack_stats", {}) or {})
+            per_pass = packs.get("requests", 0) / packs["passes"] if packs.get("passes") else 0.0
+            print("strands replica %s: %d batches, %.2f requests/batch (max %d); packed passes %d, "
+                  "%.2f requests/pass (max %d)" % (
+                      os.environ.get("STRANDS_NEURON_CORES"), st["batches"], st["requests"] / st["batches"],
+                      st["max_requests"], packs.get("passes", 0), per_pass, packs.get("max_requests", 0)),
+                  file=sys.stderr, flush=True)
 
     def submit(self, route: str, response: Any, payload: dict) -> None:
         if self.closed:

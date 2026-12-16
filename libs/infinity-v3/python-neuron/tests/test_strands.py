@@ -135,6 +135,7 @@ class DecideTest(unittest.TestCase):
         got = self.ex.decide(payload(rows, [4, 4, 3, 4], [2, 5, 3, 255]))
         self.assertEqual(seen, [[(s1, [[11, 12], [13]]), (s2, [[14, 15, 16]]), (s1, [[17]])]])
         np.testing.assert_array_equal(got, want)
+        self.assertEqual(self.ex._stats, {"batches": 2, "requests": 6, "max_requests": 3})
 
     def test_warmup_rows_and_other_kinds(self):
         out = self.ex.decide(payload([[1], [2]], [0, 0], [1, 1], kinds=[3, 3]))

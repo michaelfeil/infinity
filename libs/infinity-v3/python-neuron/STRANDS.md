@@ -26,12 +26,22 @@ placement does not read the executor's default for a detected checkpoint.
 
 A TP4 shard does not fit one LNC=1 core pair, so a trn2.3xlarge holds one replica.
 
+## Cross-request packing
+
+With strands-decider's packing on (the default: `STRANDS_NEURON_MAX_REQUESTS_PER_PASS=8`, `STRANDS_NEURON_PACK_MAX_TOKENS=4096`),
+the requests of one router batch share device passes: the executor hands every request of the batch to the backend's
+`forward_many`, which packs up to 8 requests, 4,096 tokens together, into each pass. A pass costs about the same whatever
+its bucket holds, so short requests under load gain most. Set `"env": {"STRANDS_NEURON_MAX_REQUESTS_PER_PASS": "1"}` to
+turn it off. Infinity calls each replica's executor from one thread, so the router's batch, not the backend's own request
+queue, is what gets packed; `--max-batch-requests` bounds a batch (a batch longer than one pass runs several passes and
+answers when all of them are done). `"log_every": N` logs requests per batch and per pass.
+
 ## Install
 
 On the Neuron DLAMI (SDK 2.34) torch-neuronx virtual environment:
 
 ```bash
-pip install "strands-decider @ git+https://github.com/jimburtoft/strands-decider@b43e061" threadpoolctl
+pip install "strands-decider @ git+https://github.com/jimburtoft/strands-decider@e37485a" threadpoolctl
 pip install --target ~/infinity-plugins --no-deps ./python ./python-neuron
 export INFINITY_PYTHONPATH=~/infinity-plugins:$(python -c 'import site; print(site.getsitepackages()[0])')
 ```
