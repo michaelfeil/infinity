@@ -36,6 +36,12 @@ turn it off. Infinity calls each replica's executor from one thread, so the rout
 queue, is what gets packed; `--max-batch-requests` bounds a batch (a batch longer than one pass runs several passes and
 answers when all of them are done). `"log_every": N` logs requests per batch and per pass.
 
+Packing pays off when requests queue: with closed-loop clients, one trn2 device gains from about 4 concurrent requests on.
+For many replicas behind one router, raise the number of requests it admits at once: the HTTP layer reserves
+`--payload-limit` bytes (default 8 MB) per in-flight request from `INFINITY_HTTP_INPUT_MAX_BYTES` (1 GiB), about 128
+requests in flight, and answers 429 past that. `--payload-limit 1000000` (strands requests are a few KB) admits about 1,000.
+`--max-batch-requests 8` (one packed pass's worth per batch) keeps batches short.
+
 ## Install
 
 On the Neuron DLAMI (SDK 2.34) torch-neuronx virtual environment:
@@ -55,7 +61,7 @@ export INFINITY_PYTHONPATH=~/infinity-plugins:$(python -c 'import site; print(si
                     "python":"'"$(which python)"'","warm_bodies":"/data/sample_requests.jsonl","warm_questions":[1,30],
                     "env":{"STRANDS_NEURON_MOE_ROUTED":"768","STRANDS_NEURON_BUCKETS":"fine"}}' \
   --max-batch-tokens 40960 --max-batch-expanded-tokens 2000000 --max-sequence-length 32768 \
-  --max-decision-questions 256
+  --max-decision-questions 256 --max-batch-requests 8 --payload-limit 1000000
 ```
 
 Keep `TORCH_NEURONX_NEFF_CACHE_DIR` on persistent disk. The strands-decider backend compiles one graph per shape
