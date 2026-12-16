@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "infinity-v3-neuron"
+version = "0.1.0"
+description = "AWS Neuron (Trainium2) Python backend for Infinity v3"
+requires-python = ">=3.10"
+dependencies = ["numpy", "infinity-v3-python"]
+
+[project.entry-points."infinity_v3.backends"]
+neuron = "infinity_v3_neuron:create_executor"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["infinity_v3_neuron*"]

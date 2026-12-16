@@ -4,11 +4,12 @@ use iceoryx2::port::{client::Client, listener::Listener, notifier::Notifier, ser
 use iceoryx2::prelude::*;
 use iceoryx2::service::port_factory::request_response::PortFactory as RequestResponseFactory;
 use infinity_v3_backend_core::{
-    Backend, BackendError, Batch, Embeddings, ModelType, Predictions, ServingLimits,
-    ShutdownHandle, TokenPredictions,
+    Backend, BackendError, Batch, DecisionInput, DecisionOutput, Embeddings, ModelType,
+    Predictions, ServingLimits, ShutdownHandle, TokenPredictions,
 };
 use pyo3::prelude::*;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::net::Shutdown;
@@ -494,6 +495,23 @@ impl Backend for RemoteBackend {
         }
     }
 
+    fn decide(
+        &self,
+        batch: Batch,
+        inputs: Vec<DecisionInput>,
+    ) -> Result<Vec<DecisionOutput>, BackendError> {
+        let arrays = crate::batch::DecisionArrays::new(&inputs)?;
+        let packed = crate::without_output_rows(crate::batch::PackedInputs::try_from(&batch)?);
+        match self
+            .0
+            .request(Request::Decide(packed, Box::new(Cow::Borrowed(&arrays))))?
+        {
+            Response::Decisions(values) if values.len() == inputs.len() => Ok(values),
+            Response::Decisions(_) => Err(transport_error("decision response row count mismatch")),
+            _ => Err(transport_error("unexpected decision response")),
+        }
+    }
+
     fn predict_tokens(&self, _: Batch) -> Result<TokenPredictions, BackendError> {
         Err(BackendError::Inference(
             "Python backend does not support token predictions".into(),
@@ -619,15 +637,11 @@ fn serve_replica(
         let backend = backend.as_ref().ok_or(BackendError::Unhealthy)?;
         match request {
             Request::Health => backend.health().map(|()| Response::Ready),
-            Request::Probe(batch) => {
-                let inputs = batch.pad()?;
-                if backend.classifier {
-                    backend.submit_padded_predict(inputs)?.complete()?;
-                } else {
-                    backend.submit_padded_embed(inputs)?.complete()?;
-                }
-                Ok(Response::Ready)
-            }
+            Request::Probe(batch) => backend.probe_packed(batch).map(|()| Response::Ready),
+            Request::Decide(batch, arrays) => backend
+                .submit_padded_decide(batch.pad_decision(arrays.into_owned())?)?
+                .complete()
+                .map(Response::Decisions),
             Request::Embed(batch) => backend
                 .submit_padded_embed(batch.pad()?)?
                 .complete()
