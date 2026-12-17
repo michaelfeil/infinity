@@ -23,6 +23,7 @@ placement does not read the executor's default for a detected checkpoint.
 | trn2.3xlarge | 1 x TP8 (LNC=1) | `{"backend":"neuron","model":"strands","lnc":1,"cores_per_replica":8}` |
 | trn2.48xlarge | 16 x TP4 (LNC=2) | `{"backend":"neuron","model":"strands","lnc":2,"cores_per_replica":4}` |
 | trn2.48xlarge | 8 x TP8 (LNC=2) | `{"backend":"neuron","model":"strands","lnc":2,"cores_per_replica":8}` |
+| trn2.48xlarge | 16 x TP8 (LNC=1) | `{"backend":"neuron","model":"strands","lnc":1,"cores_per_replica":8}` |
 
 A TP4 shard does not fit one LNC=1 core pair, so a trn2.3xlarge holds one replica.
 
