@@ -370,7 +370,7 @@ impl Tokenization {
                 }
             }
             let length = ids.len();
-            metrics::histogram!("infinity_request_input_length").record(length as f64);
+            crate::autoscaling::record_input_tokens(length);
             return Ok(ValidEncoding {
                 multimodal: None,
                 input_ids: ids,
@@ -788,8 +788,7 @@ fn encode_input(
             "`inputs` must have less than {max_input_length} tokens. Given: {seq_len}"
         )));
     }
-    let histogram = metrics::histogram!("infinity_request_input_length");
-    histogram.record(seq_len as f64);
+    crate::autoscaling::record_input_tokens(seq_len);
     Ok(ValidEncoding {
         multimodal: None,
         input_ids: encoding.get_ids().to_vec(),

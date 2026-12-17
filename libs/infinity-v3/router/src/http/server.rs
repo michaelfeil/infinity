@@ -2340,6 +2340,20 @@ async fn metrics(prom_handle: Extension<PrometheusHandle>) -> String {
     prom_handle.render()
 }
 
+/// Input-token counter for autoscalers, without rendering the full Prometheus registry
+#[utoipa::path(
+get,
+tag = "infinity_v3",
+path = "/metrics/autoscaling",
+responses((status = 200, description = "Prometheus counter of input tokens", body = String))
+)]
+async fn autoscaling_metrics() -> String {
+    format!(
+        "# TYPE infinity_input_tokens_total counter\ninfinity_input_tokens_total {}\n",
+        infinity_v3_core::autoscaling::input_tokens_total()
+    )
+}
+
 fn api_doc() -> utoipa::openapi::OpenApi {
     // OpenAPI documentation
     #[derive(OpenApi)]
@@ -2360,6 +2374,7 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     tokenize,
     decode,
     metrics,
+    autoscaling_metrics,
     ),
     components(
     schemas(
@@ -2589,7 +2604,8 @@ fn build_router(
         // AWS Sagemaker health route
         .route("/ping", get(health))
         // Prometheus metrics route
-        .route("/metrics", get(metrics));
+        .route("/metrics", get(metrics))
+        .route("/metrics/autoscaling", get(autoscaling_metrics));
 
     super::response_format::initialize_memory_errors();
     let http_output_limit =
@@ -3723,5 +3739,68 @@ mod decompression_tests {
             .await
             .unwrap();
         assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+}
+
+#[cfg(test)]
+mod autoscaling_metrics_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use tower::ServiceExt;
+
+    async fn scrape(app: &Router, uri: &str) -> anyhow::Result<String> {
+        let response = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty())?)
+            .await?;
+        anyhow::ensure!(
+            response.status() == StatusCode::OK,
+            "{uri}: {}",
+            response.status()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        Ok(String::from_utf8(bytes.to_vec())?)
+    }
+
+    fn sample(body: &str, name: &str) -> f64 {
+        body.lines()
+            .find_map(|line| {
+                line.strip_prefix(name)?
+                    .strip_prefix(' ')?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(0.0)
+    }
+
+    #[tokio::test]
+    async fn autoscaling_counter_matches_the_input_length_histogram_sum() -> anyhow::Result<()> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let app = Router::new()
+            .route("/metrics", get(metrics))
+            .route("/metrics/autoscaling", get(autoscaling_metrics))
+            .layer(Extension(recorder.handle()));
+
+        let before = sample(
+            &scrape(&app, "/metrics/autoscaling").await?,
+            "infinity_input_tokens_total",
+        );
+        metrics::with_local_recorder(&recorder, || {
+            for tokens in [3, 500, 12_000] {
+                infinity_v3_core::autoscaling::record_input_tokens(tokens);
+            }
+        });
+        let autoscaling = scrape(&app, "/metrics/autoscaling").await?;
+        let full = scrape(&app, "/metrics").await?;
+
+        assert_eq!(sample(&full, "infinity_request_input_length_sum"), 12_503.0);
+        assert_eq!(
+            sample(&autoscaling, "infinity_input_tokens_total") - before,
+            12_503.0
+        );
+        assert_eq!(autoscaling.lines().count(), 2);
+        Ok(())
     }
 }
