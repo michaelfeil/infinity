@@ -20,6 +20,9 @@ Config keys (all optional):
     cores_per_replica  logical cores owned by one replica (default: the executor's default, usually 1)
     core_offset        first logical core to use (default 0)
 
+If the router itself runs with ``NEURON_RT_VISIBLE_CORES`` (a reservation such as ``4-7``), replicas are placed inside
+that range only: ``core_offset`` and ``cores`` count from its first core.
+
 Executors are registered with :func:`register_executor` (built-ins are listed in ``_BUILTIN``) and receive the
 factory keywords plus ``config`` (the parsed ``--python-config``) and ``placement`` (this child's cores).
 """
@@ -33,6 +36,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 PROTOCOL_VERSION = 1
+# set in every replica child's environment; distinguishes a pinned child from a router with a core reservation
+_CHILD_MARKER = "INFINITY_NEURON_REPLICA"
 
 # name -> "module:attribute" of an executor class or factory (imported lazily, inside the child only)
 _BUILTIN: dict[str, str] = {}
@@ -100,7 +105,7 @@ class Placement:
 
     def env(self) -> dict[str, str]:
         # NEURON_RT_VISIBLE_CORES indexes logical cores at the process's LNC
-        env = {"NEURON_RT_VISIBLE_CORES": self.visible_cores}
+        env = {"NEURON_RT_VISIBLE_CORES": self.visible_cores, _CHILD_MARKER: "1"}
         if self.lnc is not None:
             env["NEURON_LOGICAL_NC_CONFIG"] = str(self.lnc)
         # The runtime's low-latency completion thread spins about one host core per replica; with one replica per
@@ -112,13 +117,31 @@ class Placement:
 
     @staticmethod
     def current() -> "Placement | None":
-        cores = os.environ.get("NEURON_RT_VISIBLE_CORES")
-        if not cores:
+        """This replica child's placement; ``None`` in the router (no child marker)."""
+        if os.environ.get(_CHILD_MARKER) != "1":
+            return None
+        cores = _visible_range(os.environ.get("NEURON_RT_VISIBLE_CORES"))
+        if cores is None:
             return None
         lnc = os.environ.get("NEURON_LOGICAL_NC_CONFIG")
-        lo, _, hi = cores.partition("-")
+        return Placement(cores[0], cores[1], int(lnc) if lnc else None)
+
+
+def _visible_range(value: str | None) -> tuple[int, int] | None:
+    """``(first, count)`` of a contiguous ``NEURON_RT_VISIBLE_CORES`` value ("5", "4-7"); ``None`` when unset."""
+    if not value or not value.strip():
+        return None
+    text = value.strip()
+    lo, sep, hi = text.partition("-")
+    try:
         first = int(lo)
-        return Placement(first, int(hi) - first + 1 if hi else 1, int(lnc) if lnc else None)
+        last = int(hi) if sep else first
+    except ValueError:
+        raise ValueError("NEURON_RT_VISIBLE_CORES=%r: only a single core or one contiguous range (e.g. 4-7) is "
+                         "supported for replica placement" % value) from None
+    if first < 0 or last < first:
+        raise ValueError("NEURON_RT_VISIBLE_CORES=%r is not a valid core range" % value)
+    return first, last - first + 1
 
 
 def _neuron_ls() -> list[dict]:
@@ -163,13 +186,26 @@ def placements(config: dict, total: int | None = None) -> list[Placement]:
     offset = int(config.get("core_offset", 0))
     if offset % per:
         raise ValueError("core_offset %d must be a multiple of cores_per_replica %d" % (offset, per))
-    available = logical_core_count(lnc) if total is None else total
+    reserved = _visible_range(os.environ.get("NEURON_RT_VISIBLE_CORES"))
+    if reserved is not None:
+        inherited_lnc = os.environ.get("NEURON_LOGICAL_NC_CONFIG")
+        if lnc is not None and inherited_lnc and int(inherited_lnc) != lnc:
+            raise ValueError("lnc %d differs from the inherited NEURON_LOGICAL_NC_CONFIG=%s that indexes "
+                             "NEURON_RT_VISIBLE_CORES" % (lnc, inherited_lnc))
+        base, available = reserved
+        if (base + offset) % per:
+            raise ValueError("reserved cores start at %d; core_offset %d does not align replicas of %d cores"
+                             % (base, offset, per))
+    else:
+        base = 0
+        available = logical_core_count(lnc) if total is None else total
     cores = int(config.get("cores", available - offset))
     if cores < per:
         raise ValueError("%d cores cannot hold a replica of %d cores" % (cores, per))
     if available and offset + cores > available:
-        raise ValueError("cores %d..%d exceed the %d visible logical cores" % (offset, offset + cores - 1, available))
-    return [Placement(offset + i * per, per, lnc) for i in range(cores // per)]
+        raise ValueError("cores %d..%d exceed the %d visible logical cores" % (base + offset, base + offset + cores - 1,
+                                                                            available))
+    return [Placement(base + offset + i * per, per, lnc) for i in range(cores // per)]
 
 
 # ------------------------------------------------------------------------------------------------ plugin hooks

@@ -8,6 +8,9 @@ Laya checkpoint).
     infinity_v3 --model-id BAAI/bge-small-en-v1.5 --backend python-backend \\
         --python-config '{"backend":"neuron","lnc":1}'
 
+Sentence Transformers ``Dense`` heads listed in ``modules.json`` (Identity or Tanh activation) are applied after
+pooling inside the compiled graph, as the LibTorch backend does; other module types are rejected at startup.
+
 Neuron compiles one graph per input shape, so every batch runs on a static ``[batch bucket, sequence bucket]``
 rectangle. Warmup compiles every bucket shape before serving: a cold neuronx-cc compile inside Infinity's 60 s
 inference deadline would fail the replica pool.
@@ -215,6 +218,84 @@ def host_pool(tokens: np.ndarray, length: int, pooling: str) -> np.ndarray:
     raise ValueError("unsupported pooling %r" % pooling)
 
 
+# ------------------------------------------------------------------------------------------------ Dense heads
+_ST_MODULES = ("Transformer", "Pooling", "Normalize", "Dense")
+_DENSE_ACTIVATIONS = ("torch.nn.modules.linear.Identity", "torch.nn.modules.activation.Tanh")
+
+
+def dense_modules(model_path: str) -> list[dict]:
+    """Sentence Transformers Dense modules of ``model_path`` in ``modules.json`` order: ``[{"path", "config"}]``.
+
+    Mirrors the LibTorch backend: only Transformer / Pooling / Normalize / Dense modules are accepted, Dense paths
+    must stay inside the model directory, and activations are Identity or Tanh."""
+    modules_file = os.path.join(model_path, "modules.json")
+    if not os.path.exists(modules_file):
+        return []
+    with open(modules_file, encoding="utf-8") as handle:
+        modules = json.load(handle)
+    if not isinstance(modules, list):
+        raise ValueError("modules.json must contain an array")
+    dense = []
+    for module in modules:
+        kind = str(module.get("type", "")) if isinstance(module, dict) else ""
+        if not kind.startswith("sentence_transformers.") or kind.rsplit(".", 1)[-1] not in _ST_MODULES:
+            raise ValueError("the Neuron encoder executor does not support Sentence Transformers module %r" % kind)
+        if kind.rsplit(".", 1)[-1] != "Dense":
+            continue
+        rel = str(module.get("path") or "")
+        parts = rel.replace("\\", "/").split("/")
+        if not rel or os.path.isabs(rel) or any(part in ("", ".", "..") for part in parts):
+            raise ValueError("Dense module path %r must stay inside the model directory" % rel)
+        with open(os.path.join(model_path, rel, "config.json"), encoding="utf-8") as handle:
+            config = json.load(handle)
+        if not isinstance(config, dict) or not isinstance(config.get("bias", True), bool):
+            raise ValueError("Dense module %s has an invalid config.json" % rel)
+        activation = str(config.get("activation_function", _DENSE_ACTIVATIONS[0]))
+        if activation not in _DENSE_ACTIVATIONS:
+            raise ValueError("unsupported Sentence Transformers Dense activation %r in %s" % (activation, rel))
+        dense.append({"path": rel, "config": config})
+    return dense
+
+
+def load_dense_chain(torch: Any, model_path: str, modules: list[dict], width: int, dtype: Any) -> list[tuple]:
+    """``[(weight [out, in], bias or None, tanh)]`` for ``modules``, checking shapes against the pooled ``width``."""
+    chain = []
+    for module in modules:
+        rel, config = module["path"], module["config"]
+        directory = os.path.join(model_path, rel)
+        if os.path.exists(os.path.join(directory, "model.safetensors")):
+            from safetensors.torch import load_file
+            state = load_file(os.path.join(directory, "model.safetensors"))
+        else:
+            state = torch.load(os.path.join(directory, "pytorch_model.bin"), map_location="cpu", weights_only=True)
+        n_in, n_out = int(config["in_features"]), int(config["out_features"])
+        weight = state.get("linear.weight")
+        if weight is None or tuple(weight.shape) != (n_out, n_in):
+            raise ValueError("Dense module %s: linear.weight shape does not match its config" % rel)
+        if n_in != width:
+            raise ValueError("Dense module %s expects width %d, got %d" % (rel, n_in, width))
+        bias = None
+        if config.get("bias", True):
+            bias = state.get("linear.bias")
+            if bias is None or tuple(bias.shape) != (n_out,):
+                raise ValueError("Dense module %s: linear.bias shape does not match its config" % rel)
+            bias = bias.to(dtype)
+        tanh = config.get("activation_function") == _DENSE_ACTIVATIONS[1]
+        chain.append((weight.to(dtype), bias, tanh))
+        width = n_out
+    return chain
+
+
+def apply_dense(torch: Any, pooled: Any, chain: Sequence[tuple]) -> Any:
+    """Apply a Dense chain to float32 pooled rows [B, H]: round to the weight dtype, linear, optional tanh."""
+    out = pooled
+    for weight, bias, tanh in chain:
+        out = torch.nn.functional.linear(out.to(weight.dtype), weight, bias)
+        if tanh:
+            out = torch.tanh(out)
+    return out.float()
+
+
 # ------------------------------------------------------------------------------------------------ executor
 class EncoderExecutor:
     """Executor protocol (``submit`` / ``healthy`` / ``close``) for a Hugging Face encoder on one replica."""
@@ -267,6 +348,15 @@ class EncoderExecutor:
         model = loader.from_pretrained(model_path, dtype=getattr(torch, dtype_name), attn_implementation="eager",
                                        trust_remote_code=False)
         self.model = model.eval().to(self.device)
+        dense = dense_modules(model_path)
+        if dense and model_type != "embedding":
+            raise ValueError("Sentence Transformers Dense modules require an embedding model")
+        hidden = int(model.config.hidden_size)
+        self.dense = [(w.to(self.device), None if bias is None else bias.to(self.device), tanh) for w, bias, tanh in
+                      load_dense_chain(torch, model_path, dense, hidden, getattr(torch, dtype_name))]
+        if self.dense:
+            print("infinity-v3-neuron encoder: Sentence Transformers Dense chain %s (%d -> %d)"
+                  % ([m["path"] for m in dense], hidden, int(self.dense[-1][0].shape[0])), file=sys.stderr, flush=True)
         self.fused_attention: list[str] = []
         if self.compile and config.get("fused_attention", True):
             from .fused_attention import patch_model, patched_modules
@@ -306,7 +396,8 @@ class EncoderExecutor:
             print("infinity-v3-neuron encoder: fused ModernBERT block on %d layers, MLP on %d layers" % self.fused_mb,
                   file=sys.stderr, flush=True)
         mc = self.model.config
-        self.width = int(mc.num_labels) if model_type == "classifier" else int(mc.hidden_size)
+        self.width = int(mc.num_labels) if model_type == "classifier" else (
+            int(self.dense[-1][0].shape[0]) if self.dense else int(mc.hidden_size))
         self.pad_id = int(mc.pad_token_id) if getattr(mc, "pad_token_id", None) is not None else 0
         self.warm_id = (self.pad_id + 1) % max(int(getattr(mc, "vocab_size", 0) or 0), self.pad_id + 2)
         # BERT-style token types only when the checkpoint has more than one (XLM-R has a single type)
@@ -339,7 +430,7 @@ class EncoderExecutor:
         fn = self._fns.get(variant)
         if fn is not None:
             return fn
-        torch, model, pooling = self.torch, self.model, self.pooling
+        torch, model, pooling, dense = self.torch, self.model, self.pooling, self.dense
 
         def forward(input_ids, attention_mask, token_type_ids):
             kwargs = {"input_ids": input_ids, "attention_mask": attention_mask}
@@ -350,7 +441,10 @@ class EncoderExecutor:
             if variant == "logits":
                 return out.logits.float()
             hidden = out.last_hidden_state.float()
-            return hidden if variant == "tokens" else device_pool(torch, hidden, attention_mask, pooling)
+            if variant == "tokens":
+                return hidden
+            pooled = device_pool(torch, hidden, attention_mask, pooling)
+            return apply_dense(torch, pooled, dense) if dense else pooled
 
         fn = torch.compile(forward, backend="neuron", dynamic=False, fullgraph=True) if self.compile else forward
         self._fns[variant] = fn
@@ -423,6 +517,9 @@ class EncoderExecutor:
         if not pooled and not raw:
             return np.zeros((0, self.width), dtype=np.float32)
         rows = sorted(set(pooled) | set(raw))
+        if raw and self.dense:
+            raise ValueError("token embeddings are not available for a checkpoint with Sentence Transformers Dense "
+                             "modules (pooled rows are projected to a different width)")
         if raw:  # token rows are needed: run the token variant and pool the pooled rows on the host
             tokens = self._run_rows("tokens", payload, rows)
             parts = [host_pool(tokens[i], int(lengths[i]), self.pooling)[None] for i in pooled]

@@ -286,6 +286,63 @@ class ExecutorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "decision"):
             self.executor(self.bert, model_type="decision")
 
+    def test_sentence_transformers_dense_chain_is_applied(self):
+        from safetensors.torch import save_file
+        path = os.path.join(self.root, "bert_dense")
+        shutil.copytree(self.bert, path)
+        torch.manual_seed(3)
+        heads = [("2_Dense", 32, 24, True, "torch.nn.modules.activation.Tanh"),
+                 ("3_Dense", 24, 16, False, "torch.nn.modules.linear.Identity")]
+        modules = [{"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+                   {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"}]
+        weights = []
+        for i, (name, n_in, n_out, bias, act) in enumerate(heads):
+            os.makedirs(os.path.join(path, name))
+            w = torch.randn(n_out, n_in) * 0.3
+            b = torch.randn(n_out) * 0.1 if bias else None
+            save_file({"linear.weight": w, **({"linear.bias": b} if bias else {})},
+                      os.path.join(path, name, "model.safetensors"))
+            with open(os.path.join(path, name, "config.json"), "w") as f:
+                json.dump({"in_features": n_in, "out_features": n_out, "bias": bias, "activation_function": act}, f)
+            modules.append({"idx": 2 + i, "name": str(2 + i), "path": name,
+                            "type": "sentence_transformers.models.Dense"})
+            weights.append((w, b, act.endswith("Tanh")))
+        modules.append({"idx": 4, "name": "4", "path": "4_Normalize", "type": "sentence_transformers.models.Normalize"})
+        with open(os.path.join(path, "modules.json"), "w") as f:
+            json.dump(modules, f)
+        sequences = self.sequences([5, 70, 12])
+        executor = self.executor(path, pooling="mean", warmup=False)
+        self.assertEqual(executor.width, 16)
+        response = Response()
+        executor.submit("embed", response, payload(sequences, pooled=[2, 0, 1]))
+        self.assertIsNone(response.error, response.error)
+        expected = []
+        for i in (2, 0, 1):
+            v = torch.from_numpy(self.hidden(sequences[i]).mean(0))
+            for w, b, tanh in weights:
+                v = v @ w.T + (b if b is not None else 0)
+                v = torch.tanh(v) if tanh else v
+            expected.append(v.numpy())
+        self.assertEqual(response.result.shape, (3, 16))
+        np.testing.assert_allclose(response.result, np.stack(expected), rtol=1e-4, atol=1e-5)
+        # token rows have the backbone width, not the projected one: rejected rather than mixed
+        response = Response()
+        executor.submit("embed", response, payload(sequences, pooled=[0], raw=[1]))
+        self.assertIsInstance(response.error, ValueError)
+        # classifier and unsupported Sentence Transformers modules are rejected at startup
+        with self.assertRaisesRegex(ValueError, "embedding model"):
+            self.executor(path, model_type="classifier", warmup=False)
+        modules.append({"idx": 5, "name": "5", "path": "5_Quant", "type": "sentence_transformers.models.Quantizer"})
+        with open(os.path.join(path, "modules.json"), "w") as f:
+            json.dump(modules, f)
+        with self.assertRaisesRegex(ValueError, "Quantizer"):
+            self.executor(path, warmup=False)
+        modules[-1] = {"idx": 5, "name": "5", "path": "../outside", "type": "sentence_transformers.models.Dense"}
+        with open(os.path.join(path, "modules.json"), "w") as f:
+            json.dump(modules, f)
+        with self.assertRaisesRegex(ValueError, "inside the model directory"):
+            self.executor(path, warmup=False)
+
     def test_bfloat16_runs(self):
         response = Response()
         self.executor(self.bert, dtype="bfloat16", warmup=False).submit(

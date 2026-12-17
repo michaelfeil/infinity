@@ -12,7 +12,9 @@ placement, process layout and the backend contract in one place.
 - **Placement.** `process_groups` starts one child process per replica and pins it to its logical NeuronCores
   with `NEURON_RT_VISIBLE_CORES` (and `NEURON_LOGICAL_NC_CONFIG` when `lnc` is set) before the child starts. The
   router process never initializes the Neuron runtime. Replicas own `cores_per_replica` consecutive cores, so
-  tensor-parallel models can take 2, 4, 8 or more cores per replica.
+  tensor-parallel models can take 2, 4, 8 or more cores per replica. If the router itself runs with
+  `NEURON_RT_VISIBLE_CORES` set (a reservation such as `4-7`), replicas are placed inside that range only, and
+  `core_offset` / `cores` count from its first core.
 - **Host CPU.** Replica children run with `NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION=0` (unless the router's
   environment sets it): the runtime's spinning completion thread otherwise takes about one host core per replica,
   which at one replica per NeuronCore starves tokenization and HTTP.
@@ -82,7 +84,9 @@ Other native transformers architectures may work with `"model": "encoder", "allo
 Every batch runs on a static `[batch bucket, sequence bucket]` rectangle, because Neuron compiles one graph per
 input shape. A batch takes the smallest sequence bucket that holds its longest sequence and is split into chunks of
 the largest batch bucket compiled for that length; each chunk is padded to the next batch bucket. Pooling (`cls`,
-`mean`, `last_token`) and the float32 cast run inside the compiled graph. The router normalizes the vectors.
+`mean`, `last_token`) and the float32 cast run inside the compiled graph. Sentence Transformers `Dense` heads listed
+in `modules.json` (Identity or Tanh activation) are applied after pooling inside the same graph, as in the LibTorch
+backend; other Sentence Transformers module types are rejected at startup. The router normalizes the vectors.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -112,6 +116,7 @@ Limits:
   unless `warmup_tokens` is set, so the first request at each shape compiles inside the inference deadline and can
   fail. Set `warmup_tokens` when serving token embeddings.
 - **SPLADE pooling is not supported.**
+- **Token embeddings are not served for checkpoints with `Dense` heads** (the projection applies to pooled rows only).
 - **Remote-code checkpoints** (`trust_remote_code`, e.g. GTE `"new"`) are not loaded.
 
 Validated on a trn2.3xlarge (Neuron SDK 2.34 DLAMI, torch-neuronx 2.14.3.1, transformers 5.24.1, LNC=1, 8 replicas)
@@ -154,6 +159,12 @@ The executor class follows the Python backend executor protocol (`submit(route, 
 `healthy()`, `close()`). It receives the factory keywords documented in `docs/python-backend.md`, plus `config`
 and `placement`. Executors should compile every shape they can be asked for during construction or warmup:
 a cold Neuron compile inside Infinity's per-batch inference deadline fails the replica pool.
+
+## Licenses
+
+The package ships the V3 `LICENSE` and `NOTICE`, the applicable license texts under `LICENSES/`, and
+`THIRD_PARTY_NOTICES.md` for the Apache-2.0 kernel sources. These are copies of the files in `libs/infinity-v3`;
+`tests/test_packaging.py` checks that they stay identical.
 
 ## Tests
 

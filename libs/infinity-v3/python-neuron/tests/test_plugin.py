@@ -36,6 +36,7 @@ class PlacementTest(unittest.TestCase):
         groups = plugin.process_groups(json.dumps({"lnc": 1}))
         self.assertEqual(len(groups), 8)
         self.assertEqual(groups[3]["env"], {"NEURON_RT_VISIBLE_CORES": "3", "NEURON_LOGICAL_NC_CONFIG": "1",
+                                            "INFINITY_NEURON_REPLICA": "1",
                                             "NEURON_RT_XU_WORKER_ENABLE_LOW_LATENCY_COMPLETION": "0"})
         self.assertEqual(groups[3]["devices"], [0])
 
@@ -58,9 +59,30 @@ class PlacementTest(unittest.TestCase):
     def test_capabilities_router_and_child(self):
         self.assertEqual(plugin.capabilities(json.dumps({"lnc": 1})),
                          {"visible_device_count": 8, "supports_replication": True})
-        with mock.patch.dict(os.environ, {"NEURON_RT_VISIBLE_CORES": "4-7", "NEURON_LOGICAL_NC_CONFIG": "1"}):
+        child = {"NEURON_RT_VISIBLE_CORES": "4-7", "NEURON_LOGICAL_NC_CONFIG": "1", "INFINITY_NEURON_REPLICA": "1"}
+        with mock.patch.dict(os.environ, child):
             self.assertEqual(plugin.capabilities("{}"), {"visible_device_count": 1, "supports_replication": False})
             self.assertEqual(plugin.Placement.current(), plugin.Placement(4, 4, 1))
+
+    def test_router_reservation_bounds_placement(self):
+        # a router started inside a reservation places replicas only on the reserved cores
+        with mock.patch.dict(os.environ, {"NEURON_RT_VISIBLE_CORES": "4-7", "NEURON_LOGICAL_NC_CONFIG": "1"}):
+            self.assertIsNone(plugin.Placement.current())
+            cores = lambda cfg: [g["env"]["NEURON_RT_VISIBLE_CORES"] for g in plugin.process_groups(json.dumps(cfg))]
+            self.assertEqual(cores({"lnc": 1}), ["4", "5", "6", "7"])
+            self.assertEqual(cores({"lnc": 1, "cores_per_replica": 2}), ["4-5", "6-7"])
+            self.assertEqual(cores({"lnc": 1, "core_offset": 2}), ["6", "7"])
+            self.assertEqual(plugin.capabilities(json.dumps({"lnc": 1})),
+                             {"visible_device_count": 4, "supports_replication": True})
+            for bad in ({"lnc": 1, "cores": 8}, {"lnc": 2}):
+                with self.assertRaises(ValueError):
+                    plugin.process_groups(json.dumps(bad))
+        with mock.patch.dict(os.environ, {"NEURON_RT_VISIBLE_CORES": "2-5"}):
+            with self.assertRaisesRegex(ValueError, "align"):
+                plugin.process_groups(json.dumps({"lnc": 1, "cores_per_replica": 4}))
+        with mock.patch.dict(os.environ, {"NEURON_RT_VISIBLE_CORES": "0,2"}):
+            with self.assertRaisesRegex(ValueError, "contiguous"):
+                plugin.process_groups(json.dumps({"lnc": 1}))
 
 
 class SelectionTest(unittest.TestCase):
