@@ -1,10 +1,13 @@
 use crate::envelope::OutputSnapshot;
 use infinity_v3_backend_core::{
-    result_memory, BackendError, Batch, Embedding, Embeddings, Predictions, SharedF32,
+    result_memory, BackendError, Batch, DecisionInput, DecisionOutput, Embedding, Embeddings,
+    Predictions, SharedF32,
 };
 use numpy::PyArray1;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Rectangular input derived from the packed core batch. Accelerator plugins may
@@ -20,6 +23,8 @@ pub(crate) struct PaddedInputs {
     pub lengths: Vec<i64>,
     pub pooled_indices: Vec<i64>,
     pub raw_indices: Vec<i64>,
+    /// Typed decision metadata and the unpadded token layout; `decide` only.
+    pub decision: Option<DecisionPayload>,
 }
 
 /// Keeps the Rust input buffers alive while queued numpy views reference them.
@@ -52,14 +57,12 @@ impl PaddedInputs {
             ("pooled_indices", &self.pooled_indices),
             ("raw_indices", &self.raw_indices),
         ] {
-            // SAFETY: the NumPy base owns the immutable Rust buffers.
-            let view = unsafe {
-                PyArray1::borrow_from_array(
-                    &numpy::ndarray::ArrayView1::from(values.as_slice()),
-                    owner.clone(),
-                )
-            };
-            payload.set_item(name, view)?;
+            set_view(&payload, &owner, name, values.as_slice())?;
+        }
+        if let Some(decision) = &self.decision {
+            for (name, values) in decision.columns() {
+                set_view(&payload, &owner, name, values)?;
+            }
         }
         Ok(payload)
     }
@@ -80,6 +83,20 @@ impl PaddedInputs {
                 .ok_or_else(|| BackendError::Inference("raw output row count overflow".into()))
         })
     }
+}
+
+/// Add a read-only numpy view of `values`; `owner` keeps the Rust buffer alive.
+fn set_view<'py>(
+    payload: &Bound<'py, PyDict>,
+    owner: &Bound<'py, PyAny>,
+    name: &str,
+    values: &[i64],
+) -> PyResult<()> {
+    // SAFETY: the NumPy base owns the immutable Rust buffers.
+    let view = unsafe {
+        PyArray1::borrow_from_array(&numpy::ndarray::ArrayView1::from(values), owner.clone())
+    };
+    payload.set_item(name, view)
 }
 
 fn validate_text_layout(batch: &Batch) -> Result<(), BackendError> {
@@ -209,8 +226,418 @@ impl PackedInputs<'_> {
             lengths,
             pooled_indices: pooled_indices.iter().copied().map(i64::from).collect(),
             raw_indices: raw_indices.iter().copied().map(i64::from).collect(),
+            decision: None,
         })
     }
+
+    /// Pad the batch and attach typed-decision metadata plus the unpadded token layout.
+    pub(crate) fn pad_decision(self, arrays: DecisionArrays) -> Result<PaddedInputs, BackendError> {
+        let (input_ids, token_type_ids, position_ids, offsets) = (
+            self.input_ids,
+            self.token_type_ids,
+            self.position_ids,
+            self.cumulative_seq_lengths,
+        );
+        let mut padded = self.pad()?;
+        if arrays.rows() != padded.batch_size {
+            return Err(BackendError::Inference(format!(
+                "Python backend received {} decision inputs for {} sequences",
+                arrays.rows(),
+                padded.batch_size
+            )));
+        }
+        let counts = arrays.expected_counts()?;
+        let output_counts = counts
+            .iter()
+            .map(|&count| to_i64(count))
+            .collect::<Result<Vec<_>, _>>()?;
+        padded.decision = Some(DecisionPayload {
+            arrays,
+            counts,
+            output_counts,
+            packed_input_ids: widen(input_ids)?,
+            packed_token_type_ids: widen(token_type_ids)?,
+            packed_position_ids: widen(position_ids)?,
+            cumulative_seq_lengths: widen(offsets)?,
+        });
+        Ok(padded)
+    }
+}
+
+fn widen(values: &[u32]) -> Result<Vec<i64>, BackendError> {
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(values.len())
+        .map_err(|error| BackendError::Overloaded(error.to_string()))?;
+    result.extend(values.iter().copied().map(i64::from));
+    Ok(result)
+}
+
+fn to_i64(value: usize) -> Result<i64, BackendError> {
+    i64::try_from(value)
+        .map_err(|_| BackendError::Inference("Python backend decision metadata overflow".into()))
+}
+
+/// Number of `DecisionArrays` columns.
+pub(crate) const DECISION_COLUMNS: usize = 13;
+
+/// Flat, kind-tagged encoding of a batch of `DecisionInput`s in sequence order.
+/// Kind codes match the LibTorch backend. Ragged lists use CSR offsets with
+/// `rows + 1` entries; span lists hold `[start, end]` pairs. Groups are
+/// renumbered per batch in first-appearance order, with -1 for no group.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct DecisionArrays {
+    pub kinds: Vec<i64>,
+    /// Laya question type; 0 for other kinds.
+    pub question_types: Vec<i64>,
+    /// Block prefix length; 0 for other kinds.
+    pub prefix_lengths: Vec<i64>,
+    pub groups: Vec<i64>,
+    pub marker_offsets: Vec<i64>,
+    /// Laya and InlineOptions sequence-relative marker positions.
+    pub markers: Vec<i64>,
+    pub token_offsets: Vec<i64>,
+    /// OptionTokens / BlockOptionTokens token IDs; InlineOptions option counts.
+    pub token_ids: Vec<i64>,
+    /// Clef: per-row offsets into the field table.
+    pub field_offsets: Vec<i64>,
+    pub field_kinds: Vec<i64>,
+    pub field_question_spans: Vec<i64>,
+    /// Per-field offsets (in options) into `option_spans`; `fields + 1` entries.
+    pub option_offsets: Vec<i64>,
+    pub option_spans: Vec<i64>,
+}
+
+impl DecisionArrays {
+    pub(crate) const LAYA: i64 = 0;
+    pub(crate) const OPTION_TOKENS: i64 = 1;
+    pub(crate) const CLEF: i64 = 2;
+    pub(crate) const WARMUP: i64 = 3;
+    pub(crate) const BLOCK_OPTION_TOKENS: i64 = 4;
+    pub(crate) const INLINE_OPTIONS: i64 = 5;
+
+    pub(crate) fn new(inputs: &[DecisionInput]) -> Result<Self, BackendError> {
+        let mut arrays = Self {
+            marker_offsets: vec![0],
+            token_offsets: vec![0],
+            field_offsets: vec![0],
+            option_offsets: vec![0],
+            ..Self::default()
+        };
+        let mut groups = HashMap::new();
+        for input in inputs {
+            let (mut question_type, mut prefix_length, mut group) = (0, 0, -1);
+            let kind = match input {
+                DecisionInput::Laya {
+                    question_type: value,
+                    markers,
+                } => {
+                    question_type = to_i64(*value)?;
+                    arrays.push_markers(markers)?;
+                    Self::LAYA
+                }
+                DecisionInput::OptionTokens { token_ids } => {
+                    arrays
+                        .token_ids
+                        .extend(token_ids.iter().copied().map(i64::from));
+                    Self::OPTION_TOKENS
+                }
+                DecisionInput::Clef { fields } => {
+                    for field in fields {
+                        arrays.field_kinds.push(to_i64(field.kind)?);
+                        arrays.field_question_spans.push(to_i64(field.question.0)?);
+                        arrays.field_question_spans.push(to_i64(field.question.1)?);
+                        for &(start, end) in &field.options {
+                            arrays.option_spans.push(to_i64(start)?);
+                            arrays.option_spans.push(to_i64(end)?);
+                        }
+                        arrays
+                            .option_offsets
+                            .push(to_i64(arrays.option_spans.len() / 2)?);
+                    }
+                    Self::CLEF
+                }
+                DecisionInput::Warmup => Self::WARMUP,
+                DecisionInput::BlockOptionTokens {
+                    token_ids,
+                    prefix_length: value,
+                    group: value_group,
+                } => {
+                    prefix_length = to_i64(*value)?;
+                    if let Some(id) = value_group {
+                        let next = to_i64(groups.len())?;
+                        group = *groups.entry(*id).or_insert(next);
+                    }
+                    arrays
+                        .token_ids
+                        .extend(token_ids.iter().copied().map(i64::from));
+                    Self::BLOCK_OPTION_TOKENS
+                }
+                DecisionInput::InlineOptions {
+                    markers,
+                    option_counts,
+                } => {
+                    arrays.push_markers(markers)?;
+                    for &count in option_counts {
+                        arrays.token_ids.push(to_i64(count)?);
+                    }
+                    Self::INLINE_OPTIONS
+                }
+            };
+            arrays.kinds.push(kind);
+            arrays.question_types.push(question_type);
+            arrays.prefix_lengths.push(prefix_length);
+            arrays.groups.push(group);
+            arrays.marker_offsets.push(to_i64(arrays.markers.len())?);
+            arrays.token_offsets.push(to_i64(arrays.token_ids.len())?);
+            arrays.field_offsets.push(to_i64(arrays.field_kinds.len())?);
+        }
+        Ok(arrays)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn warmup(rows: usize) -> Result<Self, BackendError> {
+        Self::new(&vec![DecisionInput::Warmup; rows])
+    }
+
+    fn push_markers(&mut self, markers: &[usize]) -> Result<(), BackendError> {
+        for &marker in markers {
+            self.markers.push(to_i64(marker)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// Fixed column order shared by the Python payload and the IPC frame.
+    pub(crate) fn columns(&self) -> [(&'static str, &[i64]); DECISION_COLUMNS] {
+        [
+            ("kinds", self.kinds.as_slice()),
+            ("question_types", self.question_types.as_slice()),
+            ("prefix_lengths", self.prefix_lengths.as_slice()),
+            ("groups", self.groups.as_slice()),
+            ("marker_offsets", self.marker_offsets.as_slice()),
+            ("markers", self.markers.as_slice()),
+            ("token_offsets", self.token_offsets.as_slice()),
+            ("token_ids", self.token_ids.as_slice()),
+            ("field_offsets", self.field_offsets.as_slice()),
+            ("field_kinds", self.field_kinds.as_slice()),
+            ("field_question_spans", self.field_question_spans.as_slice()),
+            ("option_offsets", self.option_offsets.as_slice()),
+            ("option_spans", self.option_spans.as_slice()),
+        ]
+    }
+
+    /// Inverse of `columns`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn from_columns(columns: [Vec<i64>; DECISION_COLUMNS]) -> Self {
+        let [kinds, question_types, prefix_lengths, groups, marker_offsets, markers, token_offsets, token_ids, field_offsets, field_kinds, field_question_spans, option_offsets, option_spans] =
+            columns;
+        Self {
+            kinds,
+            question_types,
+            prefix_lengths,
+            groups,
+            marker_offsets,
+            markers,
+            token_offsets,
+            token_ids,
+            field_offsets,
+            field_kinds,
+            field_question_spans,
+            option_offsets,
+            option_spans,
+        }
+    }
+
+    /// Number of option values each row must return, matching the per-kind
+    /// `DecisionOutput.logits` length of the LibTorch heads (warmup rows return
+    /// one placeholder value). Also validates every offset, so arrays decoded
+    /// from IPC cannot cause out-of-range access.
+    pub(crate) fn expected_counts(&self) -> Result<Vec<usize>, BackendError> {
+        let invalid = |message: &str| {
+            BackendError::Inference(format!("Python backend decision metadata: {message}"))
+        };
+        let rows = self.rows();
+        let fields = self.field_kinds.len();
+        let options = self.option_spans.len() / 2;
+        if [&self.question_types, &self.prefix_lengths, &self.groups]
+            .iter()
+            .any(|column| column.len() != rows)
+            || [
+                &self.marker_offsets,
+                &self.token_offsets,
+                &self.field_offsets,
+            ]
+            .iter()
+            .any(|offsets| offsets.len() != rows + 1)
+            || self.option_offsets.len() != fields + 1
+            || self.field_question_spans.len() != fields * 2
+            || self.option_spans.len() != options * 2
+        {
+            return Err(invalid("array lengths disagree"));
+        }
+        let mut counts = Vec::new();
+        counts
+            .try_reserve_exact(rows)
+            .map_err(|error| BackendError::Overloaded(error.to_string()))?;
+        // Every ragged list the plugin may read must be in range, whatever the kind.
+        for row in 0..rows {
+            span(&self.marker_offsets, row, self.markers.len())?;
+            span(&self.token_offsets, row, self.token_ids.len())?;
+            span(&self.field_offsets, row, fields)?;
+        }
+        for field in 0..fields {
+            span(&self.option_offsets, field, options)?;
+        }
+        for (row, &kind) in self.kinds.iter().enumerate() {
+            let count = match kind {
+                Self::LAYA => span(&self.marker_offsets, row, self.markers.len())?.len(),
+                Self::OPTION_TOKENS | Self::BLOCK_OPTION_TOKENS => {
+                    span(&self.token_offsets, row, self.token_ids.len())?.len()
+                }
+                Self::INLINE_OPTIONS => {
+                    let tokens = span(&self.token_offsets, row, self.token_ids.len())?;
+                    self.token_ids
+                        .get(tokens)
+                        .unwrap_or_default()
+                        .iter()
+                        .try_fold(0usize, |total, &count| {
+                            usize::try_from(count)
+                                .ok()
+                                .and_then(|count| total.checked_add(count))
+                                .ok_or_else(|| invalid("invalid inline option count"))
+                        })?
+                }
+                Self::CLEF => {
+                    span(&self.field_offsets, row, fields)?.try_fold(0usize, |total, field| {
+                        let field_options = span(&self.option_offsets, field, options)?;
+                        total
+                            .checked_add(field_options.len())
+                            .ok_or_else(|| invalid("option count overflow"))
+                    })?
+                }
+                Self::WARMUP => 1,
+                _ => return Err(invalid("unknown decision kind")),
+            };
+            counts.push(count);
+        }
+        Ok(counts)
+    }
+}
+
+/// Checked `offsets[index]..offsets[index + 1]`, bounded by `limit`.
+fn span(offsets: &[i64], index: usize, limit: usize) -> Result<Range<usize>, BackendError> {
+    let bound = |position: usize| {
+        offsets
+            .get(position)
+            .and_then(|&value| usize::try_from(value).ok())
+    };
+    match (bound(index), index.checked_add(1).and_then(bound)) {
+        (Some(start), Some(end)) if start <= end && end <= limit => Ok(start..end),
+        _ => Err(BackendError::Inference(format!(
+            "Python backend decision metadata: invalid offsets at {index}"
+        ))),
+    }
+}
+
+/// Decision metadata, per-row output counts and the unpadded token layout.
+#[derive(Debug, Clone)]
+pub(crate) struct DecisionPayload {
+    pub arrays: DecisionArrays,
+    pub counts: Vec<usize>,
+    output_counts: Vec<i64>,
+    packed_input_ids: Vec<i64>,
+    packed_token_type_ids: Vec<i64>,
+    packed_position_ids: Vec<i64>,
+    cumulative_seq_lengths: Vec<i64>,
+}
+
+impl DecisionPayload {
+    fn columns(&self) -> impl Iterator<Item = (&'static str, &[i64])> + '_ {
+        self.arrays.columns().into_iter().chain([
+            ("output_counts", self.output_counts.as_slice()),
+            ("packed_input_ids", self.packed_input_ids.as_slice()),
+            (
+                "packed_token_type_ids",
+                self.packed_token_type_ids.as_slice(),
+            ),
+            ("packed_position_ids", self.packed_position_ids.as_slice()),
+            (
+                "cumulative_seq_lengths",
+                self.cumulative_seq_lengths.as_slice(),
+            ),
+        ])
+    }
+}
+
+/// Decision results: one row per sequence, `[values..., padding..., action_probability]`.
+/// Row `i` carries `counts[i]` values; the width must exceed every count.
+pub(crate) fn pack_decisions(
+    output: OutputSnapshot,
+    inputs: &PaddedInputs,
+    pool: &Arc<result_memory::ResultPool>,
+) -> Result<Vec<DecisionOutput>, BackendError> {
+    let OutputSnapshot {
+        values,
+        rows,
+        width,
+        memory: _snapshot,
+    } = output;
+    let invalid = BackendError::Inference;
+    let counts = &inputs
+        .decision
+        .as_ref()
+        .ok_or_else(|| invalid("Python backend decision metadata is missing".into()))?
+        .counts;
+    if rows != counts.len() {
+        return Err(invalid(format!(
+            "Python backend returned {rows} decision rows; expected {}",
+            counts.len()
+        )));
+    }
+    let total = counts
+        .iter()
+        .try_fold(0usize, |total, &count| total.checked_add(count))
+        .and_then(|total| total.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| invalid("Python backend decision output size overflow".into()))?;
+    // The snapshot remains live while values are copied; admit the overlap first.
+    let memory = pool.reserve(total)?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(rows)
+        .map_err(|error| BackendError::Overloaded(error.to_string()))?;
+    for (index, &count) in counts.iter().enumerate() {
+        if count >= width {
+            return Err(invalid(format!(
+                "Python backend decision row {index} has width {width}; expected more than {count}"
+            )));
+        }
+        let row = index
+            .checked_mul(width)
+            .and_then(|start| Some(start..start.checked_add(width)?))
+            .and_then(|range| values.get(range));
+        let Some((Some(head), Some(&action_probability))) =
+            row.map(|row| (row.get(..count), row.last()))
+        else {
+            return Err(invalid(format!(
+                "Python backend decision output is missing row {index}"
+            )));
+        };
+        let mut logits = Vec::new();
+        logits
+            .try_reserve_exact(count)
+            .map_err(|error| BackendError::Overloaded(error.to_string()))?;
+        logits.extend_from_slice(head);
+        result.push(DecisionOutput {
+            logits,
+            action_probability,
+            memory: Some(memory.clone()),
+        });
+    }
+    Ok(result)
 }
 
 /// Private, immutable Rust allocation backing shared float rows.

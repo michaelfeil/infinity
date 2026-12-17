@@ -148,7 +148,7 @@ The factory receives:
 
 - `model_path`: local model directory
 - `dtype`: selected dtype string
-- `model_type`: `embedding` or `classifier`
+- `model_type`: `embedding`, `classifier`, or `decision`
 - `pooling`: `cls`, `mean`, `last_token`, or `splade`
 - `device_id`: replica/device ordinal
 - `process_group_index`: zero-based process group position for this model
@@ -170,7 +170,8 @@ class MyExecutor:
     def close(self) -> None: ...
 ```
 
-`route` is `embed` or `predict`. `payload` is a dictionary of numpy arrays and
+`route` is `embed`, `predict`, or `decide` (decision models only; see
+[Typed decisions](#typed-decisions)). `payload` is a dictionary of numpy arrays and
 integers:
 
 ```text
@@ -185,6 +186,7 @@ pooled_indices, raw_indices
 - `embed`: one row per pooled index, followed by the real token rows for each
   raw index in request order.
 - `predict`: one row per sequence.
+- `decide`: one row per sequence; see below.
 
 `set_result` snapshots the values into Rust-owned memory before returning, so
 plugins can then reuse their output buffers. The snapshot is admitted against
@@ -198,6 +200,62 @@ response object. Core wraps the plugin in `ThreadedExecutor`, so `submit`
 runs on its persistent Python pool thread; plugins may execute synchronously
 there or retain the envelope for deferred completion. Plugins that manage their
 own asynchronous work must drain it in `close` and release model resources.
+
+### Typed decisions
+
+With `model_type == "decision"`, the router prepares the protocol-specific
+`DecisionInput` of each sequence and the backend calls route `decide`. The
+plugin owns the model and its decision head. The payload has every key above
+(`pooled_indices` and `raw_indices` are empty) plus the keys below. All arrays
+are one-dimensional `int64`.
+
+The encoding is flat and tagged by kind, so one batch may mix kinds. A plugin
+should reject kinds it does not serve with `set_exception`. `rows` is
+`batch_size`. Offset arrays use CSR layout: row `i` owns
+`values[offsets[i]:offsets[i + 1]]`.
+
+| Key | Shape | Meaning |
+|---|---|---|
+| `kinds` | `[rows]` | Kind code per sequence (table below) |
+| `question_types` | `[rows]` | Laya question type; 0 for other kinds |
+| `prefix_lengths` | `[rows]` | BlockOptionTokens prefix length in tokens; 0 for other kinds |
+| `groups` | `[rows]` | BlockOptionTokens prefix-sharing group; -1 when absent |
+| `marker_offsets`, `markers` | `[rows + 1]`, ragged | Sequence-relative marker positions (Laya, InlineOptions) |
+| `token_offsets`, `token_ids` | `[rows + 1]`, ragged | Option token or readout-row IDs (OptionTokens, BlockOptionTokens); per-marker option counts (InlineOptions) |
+| `field_offsets` | `[rows + 1]` | Clef: row `i` owns fields `field_offsets[i]..field_offsets[i + 1]` |
+| `field_kinds` | `[fields]` | Clef field kind |
+| `field_question_spans` | `[2 * fields]` | Clef question span `[start, end)` per field |
+| `option_offsets` | `[fields + 1]` | Clef: field `f` owns options `option_offsets[f]..option_offsets[f + 1]` |
+| `option_spans` | `[2 * options]` | Clef option span `[start, end)` per option |
+| `output_counts` | `[rows]` | Number of values row `i` must return (rule below) |
+| `packed_input_ids`, `packed_token_type_ids`, `packed_position_ids` | `[total_tokens]` | Unpadded tokens of all sequences, concatenated |
+| `cumulative_seq_lengths` | `[rows + 1]` | Sequence `i` is `packed_*[cumulative_seq_lengths[i]:cumulative_seq_lengths[i + 1]]` |
+
+Group IDs are renumbered per batch from 0 in order of first appearance.
+Rows with the same group may share a prefix; rows without a group may share
+a prefix whenever the prefix tokens are equal. Marker and span positions are
+token offsets within the sequence. The packed arrays let plugins with long
+shared prefixes avoid the padded `[batch_size, seq_len]` rectangle.
+
+| Code | Kind | Values per row (`output_counts`) |
+|---|---|---|
+| 0 | Laya | one per marker |
+| 1 | OptionTokens | one per token ID |
+| 2 | Clef | one per option, all fields in field order then option order |
+| 3 | Warmup | 1 (placeholder; ignored) |
+| 4 | BlockOptionTokens | one per token ID |
+| 5 | InlineOptions | sum of the option counts, in marker order |
+
+Kind codes and counts match the LibTorch decision heads. Warmup rows come from
+startup and health probes, carry no metadata, and need only be cheap. Any
+value is accepted for their placeholder.
+
+The result is `float32` `[rows, width]` with `width > max(output_counts)`. Row
+`i` holds its `output_counts[i]` values in columns `0..output_counts[i]`, then
+any padding, then the action probability in the last column. Heads without an
+action classifier return 1. Values are what the router's decision protocol
+expects, usually unnormalized option logits. A row count or width that does
+not fit fails that batch with an inference error; the replica stays available.
 
 ### Optional replica capability discovery
 
@@ -280,6 +338,7 @@ The OSS package includes a deterministic CPU executor:
 --python-config '{"backend":"infinity_v3_python.testing:create_executor"}'
 ```
 
-Use it for HTTP, batching, envelope, and lifecycle tests. Set
+Use it for HTTP, batching, envelope, and lifecycle tests. For `decide` it
+returns value `j` for option `j` and action probability 1. Set
 `INFINITY_PYTHONPATH` when running from a source checkout; installed packages
 need no path override.
