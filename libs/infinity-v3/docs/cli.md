@@ -155,6 +155,12 @@ infinity_v3 --model-id /path/to/elephant --decision-protocol onejev \
   --max-batch-tokens 32768 --max-batch-expanded-tokens 700000
 ```
 
+`--decision-protocol strands` serves Strands Decider checkpoints (`decision_config.json`
+`interface: strands-decider`) on LibTorch or the Python backend: the `strands-chat` prompt,
+one block question per prompt sharing the state, the checkpoint's soft-cap and
+temperature, and strands-decider's response JSON (4-place rounding, unknown request fields
+ignored, `audio` refused). Such a checkpoint is refused under every other protocol.
+
 A 13,000-token prefix plus fifty 150-token suffixes costs 20,500 compute tokens
 and 657,500 expanded tokens. Template and image tokens also count. Prefixes must
 match IDs, types, positions and prepared image identity; independent image

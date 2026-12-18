@@ -24,3 +24,10 @@ The v1.3 prompt constants and chunked readout protocol follow Perplexity's
 pplx-decider-v1.3 and pplx-decider-flash-v1.3 (Apache License 2.0):
 https://huggingface.co/perplexity-ai/pplx-decider-v1.3
 https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.3
+
+Strands Decider protocol:
+The strands-chat prompt, request validation, readout arithmetic and confidence formulas in
+router/src/http/systemone/strands.rs follow strands-decider (Apache License 2.0):
+https://github.com/strands-labs/strands-decider
+router/tests/fixtures/strands/readout_goldens.json is copied from its
+tests/fixtures/core/readout_goldens.json.

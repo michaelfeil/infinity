@@ -738,7 +738,9 @@ impl LibtorchBackend {
                 ("vela3_encoder", options.clone())
             } else if path.join("decision_config.json").exists() {
                 let config = read_config("decision_config.json")?;
-                let kind = if config["format_id"] == "d3-code-readout-v1" {
+                let kind = if config["interface"] == "strands-decider" {
+                    "strands"
+                } else if config["format_id"] == "d3-code-readout-v1" {
                     "d3"
                 } else {
                     "pplx"
@@ -749,6 +751,17 @@ impl LibtorchBackend {
             } else {
                 ("option_tokens", serde_json::json!({}))
             };
+            if kind == "strands" {
+                // strands-decider's prefix_bidir: the state block attends to itself both ways and
+                // each question to the state and itself, in every layer, with no sliding window.
+                if config["attention_mode"] != "prefix_bidir" || config["pooling"] != "last" {
+                    return Err(start(
+                        "Strands requires prefix_bidir attention and last pooling",
+                    ));
+                }
+                options["_decision_attention_mode"] = "block_bidirectional".into();
+                options["_decision_block_all_layers"] = true.into();
+            }
             if matches!(kind, "pplx" | "d3") {
                 options["_decision_attention_mode"] =
                     if kind == "d3" && config["attention_mode"] == "prefix_bidir" {
@@ -868,6 +881,9 @@ impl LibtorchBackend {
             && !normalized_family.starts_with("qwen3_5")
         {
             return Err(start("Pplx and Clef heads require Qwen3.5"));
+        }
+        if decision_kind == Some("strands") && normalized_family != "gemma4" {
+            return Err(start("Strands heads require Gemma4"));
         }
         options["_prefix_cache_max_bytes"] = infinity_v3_config::prefix_cache_size_bytes()
             .map_err(start)?
@@ -1334,7 +1350,7 @@ impl LibtorchBackend {
             .map(|file| (file, String::new()))
             .collect::<Vec<_>>();
         if let Some(kind) = decision_kind {
-            if matches!(kind, "pplx" | "d3") {
+            if matches!(kind, "pplx" | "d3" | "strands") {
                 files.push(("readout.safetensors".into(), "__infinity_decision.".into()));
             }
             if kind == "clef" {
