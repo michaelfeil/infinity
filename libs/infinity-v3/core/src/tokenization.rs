@@ -370,7 +370,7 @@ impl Tokenization {
                 }
             }
             let length = ids.len();
-            metrics::histogram!("infinity_request_input_length").record(length as f64);
+            crate::autoscaling::record_input_tokens(length);
             return Ok(ValidEncoding {
                 multimodal: None,
                 input_ids: ids,
@@ -788,8 +788,7 @@ fn encode_input(
             "`inputs` must have less than {max_input_length} tokens. Given: {seq_len}"
         )));
     }
-    let histogram = metrics::histogram!("infinity_request_input_length");
-    histogram.record(seq_len as f64);
+    crate::autoscaling::record_input_tokens(seq_len);
     Ok(ValidEncoding {
         multimodal: None,
         input_ids: encoding.get_ids().to_vec(),
@@ -1161,6 +1160,32 @@ mod fast_embedding_tests {
             drop(queued);
             assert_eq!(budget.available_permits(), 1);
         }
+    }
+
+    #[test]
+    fn every_encoded_input_reaches_the_autoscaling_counter() {
+        let hf = crate::fast_tokenization::test_tokenizer();
+        let ids = hf.encode("hello", true).unwrap().get_ids().to_vec();
+        let tokenizer = Tokenization::new(1, hf, 32, 2, None, None, None)
+            .with_token_input_vocab_size(Some(258));
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let before = crate::autoscaling::input_tokens_total();
+            let mut encoded = 0;
+            for input in [
+                EncodingInput::Single("hello world".into()),
+                EncodingInput::Dual("hello".into(), "world".into()),
+                EncodingInput::Ids(ids),
+            ] {
+                let encoding = tokenizer
+                    .encode(input, false, TruncationDirection::Right, None)
+                    .await
+                    .unwrap();
+                encoded += encoding.input_ids.len() as u64;
+            }
+            // Other tests may tokenize concurrently, so the counter can only be checked from below.
+            assert!(encoded > 0);
+            assert!(crate::autoscaling::input_tokens_total() - before >= encoded);
+        });
     }
 
     #[test]

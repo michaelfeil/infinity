@@ -5,6 +5,7 @@
 //! replicas. The backend crates run the models; core keeps request metadata
 //! until results can be sent back to each caller.
 
+pub mod autoscaling;
 pub mod backend_pool;
 pub mod chat;
 pub mod download;
