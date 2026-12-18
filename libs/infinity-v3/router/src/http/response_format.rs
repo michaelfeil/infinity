@@ -290,8 +290,9 @@ pub(crate) async fn negotiate(request: Request, next: Next) -> Response {
     let headers = request.headers().clone();
     let initial = select(&headers, None);
     // Native text routes can satisfy Accept values outside the API formats.
+    let path = request.uri().path();
     let native_route =
-        request.uri().path().starts_with("/docs") || request.uri().path() == "/metrics";
+        path.starts_with("/docs") || path == "/metrics" || path == "/metrics/autoscaling";
     if initial.is_none() && !native_route {
         let mut response = StatusCode::NOT_ACCEPTABLE.into_response();
         response
@@ -521,6 +522,7 @@ mod tests {
                 }),
             )
             .route("/metrics", get(|| async { "requests 1\n" }))
+            .route("/metrics/autoscaling", get(|| async { "tokens 7\n" }))
             .route(
                 "/docs",
                 get(|| async { axum::response::Html("<html>docs</html>") }),
@@ -752,6 +754,16 @@ mod tests {
             to_bytes(native.into_body(), 1024).await.unwrap(),
             "requests 1\n"
         );
+        // Prometheus scrapers ask for text/plain without a wildcard; the metrics routes must
+        // not answer 406.
+        for (path, body) in [
+            ("/metrics", "requests 1\n"),
+            ("/metrics/autoscaling", "tokens 7\n"),
+        ] {
+            let scraped = call(path, Some("text/plain; version=0.0.4")).await;
+            assert_eq!(scraped.status(), StatusCode::OK, "{path}");
+            assert_eq!(to_bytes(scraped.into_body(), 1024).await.unwrap(), body);
+        }
         let encoded = call("/metrics", Some("*/*")).await;
         assert_eq!(
             to_bytes(encoded.into_body(), 1024).await.unwrap(),
