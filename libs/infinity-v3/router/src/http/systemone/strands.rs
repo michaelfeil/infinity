@@ -766,7 +766,7 @@ fn dumps(value: &Value, indent: usize, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&py_number(n)),
-        Value::String(_) => out.push_str(&serde_json::to_string(value).expect("string")),
+        Value::String(s) => json_string(s, out),
         Value::Array(items) if items.is_empty() => out.push_str("[]"),
         Value::Object(items) if items.is_empty() => out.push_str("{}"),
         Value::Array(items) => {
@@ -785,7 +785,7 @@ fn dumps(value: &Value, indent: usize, out: &mut String) {
             for (i, (key, item)) in items.iter().enumerate() {
                 out.push_str(if i == 0 { "\n" } else { ",\n" });
                 out.push_str(&" ".repeat(indent + 2));
-                out.push_str(&serde_json::to_string(key).expect("string"));
+                json_string(key, out);
                 out.push_str(": ");
                 dumps(item, indent + 2, out);
             }
@@ -794,6 +794,31 @@ fn dumps(value: &Value, indent: usize, out: &mut String) {
             out.push('}');
         }
     }
+}
+
+/// A JSON string literal as `json.dumps(ensure_ascii=False)` writes it (and serde_json): `"` and
+/// `\` escaped, `\b \f \n \r \t` by name, other control characters below U+0020 as `\u00XX`,
+/// everything else (including non-ASCII) as is.
+fn json_string(s: &str, out: &mut String) {
+    use std::fmt::Write;
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                // Writing to a String cannot fail.
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// A JSON number as Python prints it: integers exactly, floats as `repr(float)`.
@@ -819,8 +844,14 @@ pub(crate) fn py_float(x: f64) -> String {
         return if x.is_sign_negative() { "-0.0" } else { "0.0" }.into();
     }
     let sci = format!("{x:e}"); // shortest digits, e.g. "-1.2345e-5"
-    let (mantissa, exp) = sci.split_once('e').expect("exponent");
-    let exp: i32 = exp.parse().expect("exponent");
+                                // `{:e}` of a finite, nonzero f64 always has an integer exponent; fall back to Rust's
+                                // own shortest form rather than panic if that ever changed.
+    let Some((mantissa, exp)) = sci
+        .split_once('e')
+        .and_then(|(m, e)| e.parse::<i32>().ok().map(|e| (m, e)))
+    else {
+        return x.to_string();
+    };
     let (sign, mantissa) = mantissa
         .strip_prefix('-')
         .map_or(("", mantissa), |m| ("-", m));
@@ -928,6 +959,29 @@ mod tests {
             (-42.25, "-42.25"),
         ] {
             assert_eq!(py_float(x), s);
+        }
+    }
+
+    #[test]
+    fn json_string_matches_serde_json() {
+        let mut cases: Vec<String> = (0u32..0x80)
+            .filter_map(char::from_u32)
+            .map(String::from)
+            .collect();
+        cases.extend(
+            [
+                "",
+                "quote \" and \\ backslash",
+                "é ü 中文 😀",
+                "\u{2028}\u{2029}",
+                "a\u{0}b\u{1b}c",
+            ]
+            .map(String::from),
+        );
+        for s in cases {
+            let mut out = String::new();
+            json_string(&s, &mut out);
+            assert_eq!(out, serde_json::to_string(&s).unwrap(), "{s:?}");
         }
     }
 

@@ -328,7 +328,18 @@ class StrandsExecutor:
             response.set_result(result)
 
     def healthy(self) -> bool:
-        return not self.closed
+        """False once the executor or its backend is closed, or any tensor-parallel rank process has exited:
+        a forward needs every rank, so a replica with a dead rank cannot serve."""
+        if self.closed:
+            return False
+        backend = self.backend
+        if getattr(backend, "_closed", False):
+            return False
+        procs = getattr(backend, "_procs", None) or ()
+        try:
+            return all(proc.is_alive() for proc in procs)
+        except (AttributeError, ValueError, OSError):  # a closed or foreign process handle
+            return False
 
     def close(self) -> None:
         """Stop every rank within the router's shutdown grace period: stop to all, then a bounded join."""

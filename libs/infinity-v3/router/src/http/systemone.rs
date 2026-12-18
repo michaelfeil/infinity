@@ -1225,7 +1225,10 @@ async fn strands_inner(
     raw_request: Value,
 ) -> Result<(HeaderMap, Json<ResultValue>), ApiError> {
     let SystemOne::Strands(model) = service.as_ref() else {
-        unreachable!("strands_inner serves the strands protocol");
+        return Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the strands handler was called for another decision protocol",
+        ));
     };
     let request =
         strands::parse(raw_request).map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
@@ -1261,14 +1264,13 @@ async fn strands_inner(
         })?)
     };
     let worker = service.clone();
-    let (prepared, _input_memory) = infinity_v3_core::input_memory::spawn_blocking(move || {
-        let SystemOne::Strands(model) = worker.as_ref() else {
-            unreachable!()
-        };
-        model.prepare(request, images)
-    })
-    .await
-    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let (prepared, _input_memory) =
+        infinity_v3_core::input_memory::spawn_blocking(move || match worker.as_ref() {
+            SystemOne::Strands(model) => model.prepare(request, images),
+            _ => Err("the strands handler was called for another decision protocol".to_string()),
+        })
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut questions = prepared.map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let tokenization = start.elapsed();
     let compute_chars = questions.iter().map(|q| q.compute_chars).sum();

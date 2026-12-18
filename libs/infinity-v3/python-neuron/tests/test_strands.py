@@ -163,6 +163,27 @@ class DecideTest(unittest.TestCase):
         np.testing.assert_array_equal(patches.reshape(-1), a)
         np.testing.assert_array_equal(self.fake.calls[1][3][0][3].reshape(-1), b)
 
+    def test_health_follows_the_rank_processes(self):
+        class Proc:
+            def __init__(self):
+                self.alive = True
+
+            def is_alive(self):
+                return self.alive
+
+        ranks = [Proc() for _ in range(4)]
+        self.fake._procs = ranks
+        self.assertTrue(self.ex.healthy())
+        ranks[2].alive = False  # one tensor-parallel rank exited: the replica cannot serve
+        self.assertFalse(self.ex.healthy())
+        ranks[2].alive = True
+        self.fake._closed = True  # the backend closed under the executor
+        self.assertFalse(self.ex.healthy())
+        self.fake._closed = False
+        self.assertTrue(self.ex.healthy())
+        self.ex.closed = True
+        self.assertFalse(self.ex.healthy())
+
 
 if __name__ == "__main__":
     unittest.main()
