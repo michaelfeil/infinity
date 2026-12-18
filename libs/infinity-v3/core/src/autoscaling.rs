@@ -12,7 +12,8 @@ pub fn record_input_tokens(tokens: usize) {
     INPUT_TOKENS_TOTAL.fetch_add(tokens as u64, Ordering::Relaxed);
 }
 
-/// Cumulative input tokens counted at tokenization since the process started.
+/// Cumulative input tokens counted at tokenization since the process started, including inputs
+/// of requests that later fail or are dropped. `/tokenize` is not counted.
 pub fn input_tokens_total() -> u64 {
     INPUT_TOKENS_TOTAL.load(Ordering::Relaxed)
 }
