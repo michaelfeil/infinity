@@ -1,18 +1,34 @@
 //! Exclusive replica leases shared by inference and health calls.
 //! The pool contains no prepared-batch queue.
 //! All transitions use one short lock; model calls and queue operations run outside it.
-use infinity_v3_backend::{Backend, BackendError, Batch, Embeddings, ModelType, Submission};
+use infinity_v3_backend::{
+    Backend, BackendError, Batch, Embeddings, ModelType, PrefixCacheStats, Submission,
+};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+fn bytes_to_mb(bytes: u64) -> f64 {
+    (bytes as f64 / 1e4).round() / 100.
+}
+
+fn prefix_cache_hit_rate(stats: PrefixCacheStats) -> f64 {
+    let lookups = stats.hits.saturating_add(stats.misses);
+    if lookups == 0 {
+        0.0
+    } else {
+        (stats.hits as f64 * 1000. / lookups as f64).round() / 1000.
+    }
+}
+
 #[derive(Debug)]
 struct Replica {
     busy: bool,
     healthy: bool,
     batches: u64,
+    prefix_cache_stats: Option<PrefixCacheStats>,
 }
 
 #[derive(Debug)]
@@ -85,6 +101,7 @@ impl BackendPool {
                             busy: false,
                             healthy: true,
                             batches: 0,
+                            prefix_cache_stats: None,
                         })
                         .collect(),
                     idle: (0..backends.len()).collect(),
@@ -393,10 +410,26 @@ impl Execution {
     }
 
     fn finish<T>(
+        self,
+        tokens: usize,
+        sequences: usize,
+        result: &Result<(T, Duration), BackendError>,
+    ) {
+        let prefix_cache = self
+            .pool
+            .inner
+            .backends
+            .get(self.id)
+            .and_then(Backend::prefix_cache_stats);
+        self.finish_with_prefix_cache_stats(tokens, sequences, result, prefix_cache);
+    }
+
+    fn finish_with_prefix_cache_stats<T>(
         mut self,
         tokens: usize,
         sequences: usize,
         result: &Result<(T, Duration), BackendError>,
+        prefix_cache: Option<PrefixCacheStats>,
     ) {
         let mut state = self.pool.inner.state.lock().unwrap();
         let r = &mut state.replicas[self.id];
@@ -410,10 +443,29 @@ impl Execution {
             r.healthy = false;
         }
         if let Ok((_, duration)) = result {
-            metrics::counter!("infinity_replica_tokens", "model" => self.pool.inner.model_name.clone(), "replica" => self.id.to_string())
+            let replica_label = self.id.to_string();
+            metrics::counter!("infinity_replica_tokens", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
                 .increment(tokens as u64);
             if !duration.is_zero() {
                 r.batches += 1;
+                if let Some(stats) = prefix_cache {
+                    let previous = r.prefix_cache_stats.unwrap_or_default();
+                    r.prefix_cache_stats = Some(stats);
+                    metrics::gauge!("infinity_replica_prefix_cache_bytes", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .set(stats.bytes as f64);
+                    metrics::counter!("infinity_replica_prefix_cache_hits", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .increment(stats.hits.saturating_sub(previous.hits));
+                    metrics::counter!("infinity_replica_prefix_cache_misses", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .increment(stats.misses.saturating_sub(previous.misses));
+                    metrics::counter!("infinity_replica_prefix_cache_reused_tokens", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .increment(stats.reused_tokens.saturating_sub(previous.reused_tokens));
+                    metrics::counter!("infinity_replica_prefix_cache_admissions", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .increment(stats.admissions.saturating_sub(previous.admissions));
+                    metrics::counter!("infinity_replica_prefix_cache_evictions", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .increment(stats.evictions.saturating_sub(previous.evictions));
+                    metrics::counter!("infinity_replica_prefix_cache_bypasses", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
+                        .increment(stats.bypasses.saturating_sub(previous.bypasses));
+                }
                 if r.batches.is_multiple_of(100) {
                     // Sample the latest batch, using native inference time only.
                     let inference_seconds = duration.as_secs_f64();
@@ -431,12 +483,20 @@ impl Execution {
                             / 1000.,
                         inference_ms = (inference_seconds * 100_000.).round() / 100.,
                         tokens_per_second = (tokens as f64 / inference_seconds).round(),
+                        prefix_cache_mb = prefix_cache.map(|s| bytes_to_mb(s.bytes)),
+                        prefix_cache_hit_rate = prefix_cache.map(prefix_cache_hit_rate),
+                        prefix_cache_hits = prefix_cache.map(|s| s.hits),
+                        prefix_cache_misses = prefix_cache.map(|s| s.misses),
+                        prefix_cache_reused_tokens = prefix_cache.map(|s| s.reused_tokens),
+                        prefix_cache_admissions = prefix_cache.map(|s| s.admissions),
+                        prefix_cache_evictions = prefix_cache.map(|s| s.evictions),
+                        prefix_cache_bypasses = prefix_cache.map(|s| s.bypasses),
                         "Replica inference throughput (latest batch)"
                     );
                 }
-                metrics::histogram!("infinity_replica_inference_duration", "model" => self.pool.inner.model_name.clone(), "replica" => self.id.to_string())
+                metrics::histogram!("infinity_replica_inference_duration", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label.clone())
                     .record(duration.as_secs_f64());
-                metrics::counter!("infinity_replica_batches", "model" => self.pool.inner.model_name.clone(), "replica" => self.id.to_string())
+                metrics::counter!("infinity_replica_batches", "model" => self.pool.inner.model_name.clone(), "replica" => replica_label)
                     .increment(1);
             }
             if !self.released && !state.closed {
@@ -493,6 +553,7 @@ mod completion_tests {
                         busy: true,
                         healthy: true,
                         batches: 0,
+                        prefix_cache_stats: None,
                     }],
                     idle: VecDeque::new(),
                     closed: false,
@@ -607,5 +668,136 @@ mod completion_tests {
         let state = pool.inner.state.lock().unwrap();
         assert!(!state.replicas[0].busy);
         assert_eq!(state.idle, VecDeque::from([0]));
+    }
+
+    #[test]
+    fn throughput_log_records_prefix_cache_stats_only_when_enabled() {
+        use std::collections::BTreeMap;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct FieldRecorder(BTreeMap<String, String>);
+        impl Visit for FieldRecorder {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_owned(), value.to_string());
+            }
+            fn record_f64(&mut self, field: &Field, value: f64) {
+                self.0.insert(field.name().to_owned(), value.to_string());
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureSubscriber {
+            events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        }
+        impl Subscriber for CaptureSubscriber {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = FieldRecorder::default();
+                event.record(&mut fields);
+                self.events.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        assert_eq!(prefix_cache_hit_rate(PrefixCacheStats::default()), 0.0);
+        assert_eq!(bytes_to_mb(1_500_000_000), 1500.0);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            events: events.clone(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let disabled = execution();
+            disabled.pool.inner.state.lock().unwrap().replicas[0].batches = 99;
+            disabled.finish_with_prefix_cache_stats(
+                1000,
+                4,
+                &Ok(((), Duration::from_millis(10))),
+                None,
+            );
+
+            let stats = PrefixCacheStats {
+                hits: 75,
+                misses: 25,
+                reused_tokens: 12_000,
+                admissions: 10,
+                evictions: 2,
+                bypasses: 1,
+                bytes: 1_500_000_000,
+            };
+            let enabled = execution();
+            let pool = enabled.pool.clone();
+            pool.inner.state.lock().unwrap().replicas[0].batches = 99;
+            enabled.finish_with_prefix_cache_stats(
+                1000,
+                4,
+                &Ok(((), Duration::from_millis(10))),
+                Some(stats),
+            );
+            assert_eq!(
+                pool.inner.state.lock().unwrap().replicas[0].prefix_cache_stats,
+                Some(stats)
+            );
+        });
+
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains_key("tokens_per_second"));
+        assert!(!captured[0].contains_key("prefix_cache_mb"));
+        assert!(!captured[0].contains_key("prefix_cache_hits"));
+
+        assert!(captured[1].contains_key("tokens_per_second"));
+        assert_eq!(
+            captured[1].get("prefix_cache_mb").map(String::as_str),
+            Some("1500")
+        );
+        assert_eq!(
+            captured[1].get("prefix_cache_hit_rate").map(String::as_str),
+            Some("0.75")
+        );
+        assert_eq!(
+            captured[1].get("prefix_cache_hits").map(String::as_str),
+            Some("75")
+        );
+        assert_eq!(
+            captured[1].get("prefix_cache_misses").map(String::as_str),
+            Some("25")
+        );
+        assert_eq!(
+            captured[1]
+                .get("prefix_cache_reused_tokens")
+                .map(String::as_str),
+            Some("12000")
+        );
+        assert_eq!(
+            captured[1]
+                .get("prefix_cache_admissions")
+                .map(String::as_str),
+            Some("10")
+        );
+        assert_eq!(
+            captured[1]
+                .get("prefix_cache_evictions")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            captured[1].get("prefix_cache_bypasses").map(String::as_str),
+            Some("1")
+        );
     }
 }

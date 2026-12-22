@@ -22,7 +22,7 @@ use std::{
 };
 use text_embeddings_backend_core::{
     Backend, BackendError, Batch, DecisionInput, DecisionOutput, Embedding, Embeddings, Inference,
-    ModelType, Pool, Predictions, TokenPredictions,
+    ModelType, Pool, Predictions, PrefixCacheStats, TokenPredictions,
 };
 
 // Matches Candle's Gemma4 cache: source host pixels and every vision layout input.
@@ -218,6 +218,11 @@ extern "C" {
     fn infinity_torch_classification_width(handle: *mut c_void) -> i64;
     fn infinity_torch_supports_radix(handle: *mut c_void) -> i32;
     fn infinity_torch_prefix_cache_supported(handle: *mut c_void, operation: i32) -> i32;
+    fn infinity_torch_prefix_cache_stats(
+        handle: *mut c_void,
+        counters: *mut u64,
+        count: usize,
+    ) -> i32;
     fn infinity_torch_prefix_cache_set_probe(handle: *mut c_void, enabled: i32) -> i32;
     fn infinity_torch_graph_count(handle: *mut c_void) -> i64;
     fn infinity_torch_ready(handle: *mut c_void) -> i32;
@@ -2085,6 +2090,33 @@ impl Backend for LibtorchBackend {
         // Native models advertise folding only when their complete forward path supports it.
         self.supports_radix
     }
+    fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        if !self.prefix_cache {
+            return None;
+        }
+        let mut counters = [0u64; 7];
+        // SAFETY: the uniquely owned handle stays live throughout the synchronous query,
+        // and counters has exactly seven slots.
+        if unsafe {
+            infinity_torch_prefix_cache_stats(
+                self.handle.as_ptr(),
+                counters.as_mut_ptr(),
+                counters.len(),
+            )
+        } != 0
+        {
+            return None;
+        }
+        Some(PrefixCacheStats {
+            hits: counters[0],
+            misses: counters[1],
+            reused_tokens: counters[2],
+            admissions: counters[3],
+            evictions: counters[4],
+            bypasses: counters[5],
+            bytes: counters[6],
+        })
+    }
     fn decide(
         &self,
         mut batch: Batch,
@@ -2155,6 +2187,25 @@ mod tests {
         };
         assert_eq!(status, 0, "{}", native_error());
         assert_eq!(received, [10_003, 2_301, 37]);
+    }
+
+    #[test]
+    fn prefix_cache_stats_bridge_tracks_enabled_flag() {
+        let fixture = fixture("", false);
+        let mut model = LibtorchBackend::new(
+            &fixture.0,
+            "float32",
+            ModelType::Embedding(Pool::Mean),
+            "cpu",
+            limits(),
+        )
+        .unwrap();
+        assert_eq!(model.prefix_cache_stats(), None);
+        model.prefix_cache = true;
+        assert_eq!(
+            model.prefix_cache_stats(),
+            Some(PrefixCacheStats::default())
+        );
     }
 
     #[test]

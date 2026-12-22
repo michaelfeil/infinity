@@ -18,8 +18,8 @@ pub use crate::dtype::DType;
 pub use infinity_v3_backend_core::{block_attention_config, result_memory};
 pub use infinity_v3_backend_core::{
     AudioFeatures, BackendError, Batch, ClefField, DecisionInput, DecisionOutput, Embedding,
-    Embeddings, ImagePatches, ModelType, MultimodalEncoding, Pool, Predictions, ServingLimits,
-    SharedF32, TokenPredictions,
+    Embeddings, ImagePatches, ModelType, MultimodalEncoding, Pool, Predictions, PrefixCacheStats,
+    ServingLimits, SharedF32, TokenPredictions,
 };
 
 #[cfg(feature = "python-backend")]
@@ -324,6 +324,8 @@ pub struct Backend {
     backend_sender: mpsc::Sender<BackendCommand>,
     /// Health status
     health_receiver: watch::Receiver<bool>,
+    /// Latest prefix-cache snapshot published by the backend worker thread
+    prefix_cache_stats_receiver: watch::Receiver<Option<PrefixCacheStats>>,
     _backend_thread: Arc<BackendThread>,
     pub radix_mlp_supported: bool,
     pub max_batch_size: Option<usize>,
@@ -499,19 +501,31 @@ impl Backend {
         let (backend_sender, backend_receiver) = mpsc::channel(8);
         let radix_mlp_supported = backend.supports_radix_mlp();
         let max_batch_size = backend.max_batch_size();
+        let initial_prefix_cache_stats = backend.prefix_cache_stats();
 
         let (health_sender, health_receiver) = watch::channel(false);
-        let _backend_thread =
-            Arc::new(BackendThread::new(backend, backend_receiver, health_sender));
+        let (prefix_cache_stats_sender, prefix_cache_stats_receiver) =
+            watch::channel(initial_prefix_cache_stats);
+        let _backend_thread = Arc::new(BackendThread::new(
+            backend,
+            backend_receiver,
+            health_sender,
+            prefix_cache_stats_sender,
+        ));
 
         Self {
             backend_sender,
             health_receiver,
+            prefix_cache_stats_receiver,
             _backend_thread,
             radix_mlp_supported,
             max_batch_size,
             model_type,
         }
+    }
+
+    pub fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        *self.prefix_cache_stats_receiver.borrow()
     }
 
     #[instrument(skip(self))]
@@ -972,10 +986,16 @@ impl BackendThread {
         backend: Box<dyn CoreBackend + Send>,
         mut backend_receiver: mpsc::Receiver<BackendCommand>,
         health_sender: watch::Sender<bool>,
+        prefix_cache_stats_sender: watch::Sender<Option<PrefixCacheStats>>,
     ) -> Self {
         let shutdown_handle = backend.shutdown_handle();
         let handle = std::thread::spawn(move || {
             let mut completion = None;
+            let publish_prefix_cache_stats = |backend: &dyn CoreBackend| {
+                if let Some(stats) = backend.prefix_cache_stats() {
+                    prefix_cache_stats_sender.send_replace(Some(stats));
+                }
+            };
             while let Some(cmd) = backend_receiver.blocking_recv() {
                 let start = Instant::now();
                 match cmd {
@@ -994,6 +1014,7 @@ impl BackendThread {
                     BackendCommand::Decide(batch, inputs, span, sender) => {
                         let _span = span.entered();
                         let result = backend.decide(batch, inputs);
+                        publish_prefix_cache_stats(backend.as_ref());
                         let _ = health_sender.send(
                             result.is_ok() || matches!(&result, Err(BackendError::Overloaded(_))),
                         );
@@ -1010,6 +1031,7 @@ impl BackendThread {
                             let _span = span.enter();
                             backend.submit_embed(batch)
                         };
+                        publish_prefix_cache_stats(backend.as_ref());
                         deliver(result, sender, start, span, &health_sender, &mut completion);
                     }
                     BackendCommand::Predict(batch, span, sender) => {
@@ -1017,6 +1039,7 @@ impl BackendThread {
                             let _span = span.enter();
                             backend.submit_predict(batch)
                         };
+                        publish_prefix_cache_stats(backend.as_ref());
                         deliver(result, sender, start, span, &health_sender, &mut completion);
                     }
                     BackendCommand::PredictTokens(batch, span, sender) => {
@@ -1024,6 +1047,7 @@ impl BackendThread {
                             let _span = span.enter();
                             backend.submit_predict_tokens(batch)
                         };
+                        publish_prefix_cache_stats(backend.as_ref());
                         deliver(result, sender, start, span, &health_sender, &mut completion);
                     }
                 };
@@ -1472,10 +1496,17 @@ mod completion_tests {
         let held = pool.reserve(64).unwrap();
         let (sender, receiver) = mpsc::channel(8);
         let (health, health_receiver) = watch::channel(true);
-        let worker = BackendThread::new(Box::new(AdmittedBackend(pool.clone())), receiver, health);
+        let (prefix_cache_stats, prefix_cache_stats_receiver) = watch::channel(None);
+        let worker = BackendThread::new(
+            Box::new(AdmittedBackend(pool.clone())),
+            receiver,
+            health,
+            prefix_cache_stats,
+        );
         let backend = Backend {
             backend_sender: sender,
             health_receiver,
+            prefix_cache_stats_receiver,
             _backend_thread: Arc::new(worker),
             radix_mlp_supported: false,
             max_batch_size: Some(1),
@@ -1517,11 +1548,17 @@ mod completion_tests {
             let held = pool.reserve(64).unwrap();
             let (sender, receiver) = mpsc::channel(8);
             let (health, health_receiver) = watch::channel(true);
-            let worker =
-                BackendThread::new(Box::new(AdmittedBackend(pool.clone())), receiver, health);
+            let (prefix_cache_stats, prefix_cache_stats_receiver) = watch::channel(None);
+            let worker = BackendThread::new(
+                Box::new(AdmittedBackend(pool.clone())),
+                receiver,
+                health,
+                prefix_cache_stats,
+            );
             let backend = Backend {
                 backend_sender: sender,
                 health_receiver,
+                prefix_cache_stats_receiver,
                 _backend_thread: Arc::new(worker),
                 radix_mlp_supported: false,
                 max_batch_size: Some(1),
@@ -1559,7 +1596,8 @@ mod completion_tests {
         });
         let (commands, receiver) = mpsc::channel(8);
         let (health, _) = watch::channel(false);
-        let worker = BackendThread::new(backend, receiver, health);
+        let (prefix_cache_stats, _) = watch::channel(None);
+        let worker = BackendThread::new(backend, receiver, health, prefix_cache_stats);
         let (response, canceled) = oneshot::channel();
         commands
             .blocking_send(BackendCommand::Embed(batch(), Span::none(), response))
@@ -1618,6 +1656,115 @@ mod completion_tests {
         assert!(commands.is_closed());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert_eq!(completed.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn prefix_cache_stats_publish_after_inference_calls() {
+        struct StatsBackend {
+            stats: Arc<Mutex<PrefixCacheStats>>,
+        }
+        impl CoreBackend for StatsBackend {
+            fn health(&self) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+                Some(*self.stats.lock().unwrap())
+            }
+            fn embed(&self, _: Batch) -> Result<Embeddings, BackendError> {
+                unreachable!()
+            }
+            fn submit_embed(&self, _: Batch) -> Result<Inference<Embeddings>, BackendError> {
+                let mut stats = self.stats.lock().unwrap();
+                stats.misses += 1;
+                stats.admissions += 1;
+                stats.bytes = 1_500_000;
+                Ok(Inference::Deferred(Box::new(|| Ok(Embeddings::default()))))
+            }
+            fn predict(&self, _: Batch) -> Result<Predictions, BackendError> {
+                let mut stats = self.stats.lock().unwrap();
+                stats.hits += 1;
+                stats.reused_tokens += 64;
+                Ok(Predictions::default())
+            }
+            fn predict_tokens(&self, _: Batch) -> Result<TokenPredictions, BackendError> {
+                let mut stats = self.stats.lock().unwrap();
+                stats.bypasses += 1;
+                Ok(TokenPredictions::default())
+            }
+            fn decide(
+                &self,
+                _: Batch,
+                _: Vec<DecisionInput>,
+            ) -> Result<Vec<DecisionOutput>, BackendError> {
+                let mut stats = self.stats.lock().unwrap();
+                stats.evictions += 1;
+                stats.bytes = 500_000;
+                Ok(vec![])
+            }
+        }
+
+        let default_backend = Backend::from_backend(
+            Box::new(AdmittedBackend(
+                result_memory::ResultPool::new(1024).unwrap(),
+            )),
+            ModelType::Embedding(Pool::Mean),
+        );
+        assert_eq!(default_backend.prefix_cache_stats(), None);
+
+        let backend = Backend::from_backend(
+            Box::new(StatsBackend {
+                stats: Arc::new(Mutex::new(PrefixCacheStats::default())),
+            }),
+            ModelType::Embedding(Pool::Mean),
+        );
+        assert_eq!(
+            backend.prefix_cache_stats(),
+            Some(PrefixCacheStats::default())
+        );
+
+        let submission = backend.submit_embed(batch()).await.unwrap();
+        // Stats are published on submission before deferred completion runs.
+        assert_eq!(
+            backend.prefix_cache_stats(),
+            Some(PrefixCacheStats {
+                misses: 1,
+                admissions: 1,
+                bytes: 1_500_000,
+                ..PrefixCacheStats::default()
+            })
+        );
+        submission.complete().await.unwrap();
+
+        backend.predict(batch()).await.unwrap();
+        assert_eq!(
+            backend.prefix_cache_stats(),
+            Some(PrefixCacheStats {
+                hits: 1,
+                misses: 1,
+                reused_tokens: 64,
+                admissions: 1,
+                bytes: 1_500_000,
+                ..PrefixCacheStats::default()
+            })
+        );
+
+        backend.predict_tokens(batch()).await.unwrap();
+        backend
+            .decide(batch(), vec![DecisionInput::Warmup])
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.prefix_cache_stats(),
+            Some(PrefixCacheStats {
+                hits: 1,
+                misses: 1,
+                reused_tokens: 64,
+                admissions: 1,
+                evictions: 1,
+                bypasses: 1,
+                bytes: 500_000,
+            })
+        );
     }
 }
 
