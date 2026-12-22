@@ -138,6 +138,14 @@ impl BackendPool {
         for backend in &self.inner.backends {
             backend.shutdown().await;
         }
+        let mut state = self.inner.state.lock().unwrap();
+        for (id, replica) in state.replicas.iter_mut().enumerate() {
+            if let Some(stats) = replica.prefix_cache_stats.as_mut() {
+                stats.bytes = 0;
+                metrics::gauge!("infinity_replica_prefix_cache_bytes", "model" => self.inner.model_name.clone(), "replica" => id.to_string())
+                    .set(0.0);
+            }
+        }
     }
 
     pub fn interrupt(&self) {
@@ -840,6 +848,36 @@ mod completion_tests {
                 .get("prefix_cache_bypasses")
                 .map(String::as_str),
             Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_resets_resident_prefix_cache_bytes() {
+        let execution = execution();
+        let pool = execution.pool.clone();
+        let stats = PrefixCacheStats {
+            hits: 5,
+            bytes: 1_000_000,
+            ..PrefixCacheStats::default()
+        };
+        execution.finish_with_prefix_cache_reader(
+            16,
+            1,
+            &Ok(((), Duration::from_millis(1))),
+            |_, _| Some(stats),
+        );
+        assert_eq!(
+            pool.inner.state.lock().unwrap().replicas[0]
+                .prefix_cache_stats
+                .map(|s| s.bytes),
+            Some(1_000_000)
+        );
+        pool.shutdown().await;
+        assert_eq!(
+            pool.inner.state.lock().unwrap().replicas[0]
+                .prefix_cache_stats
+                .map(|s| s.bytes),
+            Some(0)
         );
     }
 }

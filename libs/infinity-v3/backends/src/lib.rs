@@ -992,8 +992,9 @@ impl BackendThread {
         let handle = std::thread::spawn(move || {
             let mut completion = None;
             let publish_prefix_cache_stats = |backend: &dyn CoreBackend| {
-                if let Some(stats) = backend.prefix_cache_stats() {
-                    prefix_cache_stats_sender.send_replace(Some(stats));
+                let stats = backend.prefix_cache_stats();
+                if *prefix_cache_stats_sender.borrow() != stats {
+                    prefix_cache_stats_sender.send_replace(stats);
                 }
             };
             while let Some(cmd) = backend_receiver.blocking_recv() {
@@ -1054,6 +1055,9 @@ impl BackendThread {
             }
             // Join/drain completion before destroying the model and its graph cache.
             drop(completion);
+            if prefix_cache_stats_sender.borrow().is_some() {
+                prefix_cache_stats_sender.send_replace(None);
+            }
         });
         Self {
             shutdown_handle,
@@ -1661,34 +1665,37 @@ mod completion_tests {
     #[tokio::test]
     async fn prefix_cache_stats_publish_after_inference_calls() {
         struct StatsBackend {
-            stats: Arc<Mutex<PrefixCacheStats>>,
+            stats: Arc<Mutex<Option<PrefixCacheStats>>>,
         }
         impl CoreBackend for StatsBackend {
             fn health(&self) -> Result<(), BackendError> {
                 Ok(())
             }
             fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
-                Some(*self.stats.lock().unwrap())
+                *self.stats.lock().unwrap()
             }
             fn embed(&self, _: Batch) -> Result<Embeddings, BackendError> {
                 unreachable!()
             }
             fn submit_embed(&self, _: Batch) -> Result<Inference<Embeddings>, BackendError> {
-                let mut stats = self.stats.lock().unwrap();
-                stats.misses += 1;
-                stats.admissions += 1;
-                stats.bytes = 1_500_000;
+                if let Some(stats) = self.stats.lock().unwrap().as_mut() {
+                    stats.misses += 1;
+                    stats.admissions += 1;
+                    stats.bytes = 1_500_000;
+                }
                 Ok(Inference::Deferred(Box::new(|| Ok(Embeddings::default()))))
             }
             fn predict(&self, _: Batch) -> Result<Predictions, BackendError> {
-                let mut stats = self.stats.lock().unwrap();
-                stats.hits += 1;
-                stats.reused_tokens += 64;
+                if let Some(stats) = self.stats.lock().unwrap().as_mut() {
+                    stats.hits += 1;
+                    stats.reused_tokens += 64;
+                }
                 Ok(Predictions::default())
             }
             fn predict_tokens(&self, _: Batch) -> Result<TokenPredictions, BackendError> {
-                let mut stats = self.stats.lock().unwrap();
-                stats.bypasses += 1;
+                if let Some(stats) = self.stats.lock().unwrap().as_mut() {
+                    stats.bypasses += 1;
+                }
                 Ok(TokenPredictions::default())
             }
             fn decide(
@@ -1696,9 +1703,10 @@ mod completion_tests {
                 _: Batch,
                 _: Vec<DecisionInput>,
             ) -> Result<Vec<DecisionOutput>, BackendError> {
-                let mut stats = self.stats.lock().unwrap();
-                stats.evictions += 1;
-                stats.bytes = 500_000;
+                if let Some(stats) = self.stats.lock().unwrap().as_mut() {
+                    stats.evictions += 1;
+                    stats.bytes = 500_000;
+                }
                 Ok(vec![])
             }
         }
@@ -1711,9 +1719,10 @@ mod completion_tests {
         );
         assert_eq!(default_backend.prefix_cache_stats(), None);
 
+        let shared_stats = Arc::new(Mutex::new(Some(PrefixCacheStats::default())));
         let backend = Backend::from_backend(
             Box::new(StatsBackend {
-                stats: Arc::new(Mutex::new(PrefixCacheStats::default())),
+                stats: shared_stats.clone(),
             }),
             ModelType::Embedding(Pool::Mean),
         );
@@ -1765,6 +1774,21 @@ mod completion_tests {
                 bytes: 500_000,
             })
         );
+
+        // Failed stats queries invalidate the previously published snapshot.
+        *shared_stats.lock().unwrap() = None;
+        backend.predict(batch()).await.unwrap();
+        assert_eq!(backend.prefix_cache_stats(), None);
+
+        // Shutdown clears any populated snapshot.
+        *shared_stats.lock().unwrap() = Some(PrefixCacheStats {
+            bytes: 250_000,
+            ..PrefixCacheStats::default()
+        });
+        backend.predict(batch()).await.unwrap();
+        assert_eq!(backend.prefix_cache_stats().map(|s| s.bytes), Some(250_000));
+        backend.shutdown().await;
+        assert_eq!(backend.prefix_cache_stats(), None);
     }
 }
 
