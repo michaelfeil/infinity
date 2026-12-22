@@ -2190,22 +2190,167 @@ mod tests {
     }
 
     #[test]
-    fn prefix_cache_stats_bridge_tracks_enabled_flag() {
-        let fixture = fixture("", false);
-        let mut model = LibtorchBackend::new(
+    fn prefix_cache_stats_report_native_hits_misses_admissions_and_bytes() {
+        const CHILD: &str = "INFINITY_TEST_PREFIX_CACHE_STATS_CHILD";
+        let env_name = infinity_v3_config::infinity_env!("TORCH_PREFIX_CACHE_SIZE");
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::prefix_cache_stats_report_native_hits_misses_admissions_and_bytes",
+                ])
+                .env(CHILD, "1")
+                .env(env_name, "0.01GB")
+                .status()
+                .unwrap();
+            assert!(status.success());
+
+            let disabled = fixture("", false);
+            let model = LibtorchBackend::new(
+                &disabled.0,
+                "float32",
+                ModelType::Embedding(Pool::Mean),
+                "cpu",
+                limits(),
+            )
+            .unwrap();
+            assert_eq!(model.prefix_cache_stats(), None);
+            return;
+        }
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "infinity-libtorch-prefix-cache-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let config = serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": 16,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 4,
+            "intermediate_size": 24,
+            "num_hidden_layers": 1,
+            "vocab_size": 32,
+            "max_position_embeddings": 32,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+        });
+        fs::write(
+            fixture.0.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let mut weights = Vec::new();
+        let mut add = |name: &str, shape: Vec<usize>, norm: bool| {
+            let salt = weights.len();
+            let values = (0..shape.iter().product())
+                .map(|i| {
+                    let v = (((i * 13 + salt * 7) % 97) as f32 - 48.) / 200.;
+                    if norm {
+                        1.0 + v
+                    } else {
+                        v
+                    }
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>();
+            weights.push((name.to_owned(), shape, values));
+        };
+        add("model.embed_tokens.weight", vec![32, 16], false);
+        add("model.norm.weight", vec![16], true);
+        add("model.layers.0.input_layernorm.weight", vec![16], true);
+        add(
+            "model.layers.0.post_attention_layernorm.weight",
+            vec![16],
+            true,
+        );
+        add(
+            "model.layers.0.self_attn.q_proj.weight",
+            vec![16, 16],
+            false,
+        );
+        add("model.layers.0.self_attn.k_proj.weight", vec![8, 16], false);
+        add("model.layers.0.self_attn.v_proj.weight", vec![8, 16], false);
+        add(
+            "model.layers.0.self_attn.o_proj.weight",
+            vec![16, 16],
+            false,
+        );
+        add("model.layers.0.self_attn.q_norm.weight", vec![4], true);
+        add("model.layers.0.self_attn.k_norm.weight", vec![4], true);
+        add("model.layers.0.mlp.gate_proj.weight", vec![24, 16], false);
+        add("model.layers.0.mlp.up_proj.weight", vec![24, 16], false);
+        add("model.layers.0.mlp.down_proj.weight", vec![16, 24], false);
+        let views = weights
+            .iter()
+            .map(|(name, shape, data)| {
+                (
+                    name.clone(),
+                    TensorView::new(Dtype::F32, shape.clone(), data).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            fixture.0.join("model.safetensors"),
+            serialize(views, None).unwrap(),
+        )
+        .unwrap();
+
+        let model = LibtorchBackend::new(
             &fixture.0,
             "float32",
-            ModelType::Embedding(Pool::Mean),
+            ModelType::Embedding(Pool::LastToken),
             "cpu",
             limits(),
         )
         .unwrap();
-        assert_eq!(model.prefix_cache_stats(), None);
-        model.prefix_cache = true;
         assert_eq!(
             model.prefix_cache_stats(),
             Some(PrefixCacheStats::default())
         );
+
+        let input = Batch {
+            input_ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            token_type_ids: vec![0; 8],
+            position_ids: (0..8).collect(),
+            cumulative_seq_lengths: vec![0, 8],
+            max_length: 8,
+            pooled_indices: vec![0],
+            raw_indices: vec![],
+            multimodal: vec![],
+            compact_input_ids: None,
+            compact_position_ids: None,
+            scatter_unfold: None,
+            fold_gather: None,
+            tokens: vec![],
+            offsets: vec![],
+        };
+        // First observation misses without admitting; second misses and admits; third hits.
+        model.embed(input.clone()).unwrap();
+        let after_first = model.prefix_cache_stats().unwrap();
+        assert_eq!(after_first.hits, 0);
+        assert_eq!(after_first.misses, 1);
+        assert_eq!(after_first.admissions, 0);
+
+        model.embed(input.clone()).unwrap();
+        let after_second = model.prefix_cache_stats().unwrap();
+        assert_eq!(after_second.hits, 0);
+        assert_eq!(after_second.misses, 2);
+        assert_eq!(after_second.admissions, 1);
+        assert!(after_second.bytes > 0);
+
+        model.embed(input).unwrap();
+        let after_third = model.prefix_cache_stats().unwrap();
+        assert_eq!(after_third.hits, 1);
+        assert_eq!(after_third.misses, 2);
+        assert_eq!(after_third.reused_tokens, 8);
+        assert_eq!(after_third.admissions, 1);
+        assert_eq!(after_third.evictions, 0);
+        assert_eq!(after_third.bytes, after_second.bytes);
     }
 
     #[test]
