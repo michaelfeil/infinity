@@ -48,7 +48,7 @@ requests in flight, and answers 429 past that. `--payload-limit 1000000` (strand
 On the Neuron DLAMI (SDK 2.34) torch-neuronx virtual environment:
 
 ```bash
-pip install "strands-decider @ git+https://github.com/jimburtoft/strands-decider@9c15882" "threadpoolctl>=3.6"
+pip install "strands-decider @ git+https://github.com/jimburtoft/strands-decider@3197e67" "threadpoolctl>=3.6"
 pip install --target ~/infinity-plugins --no-deps ./python ./python-neuron
 export INFINITY_PYTHONPATH=~/infinity-plugins:$(python -c 'import site; print(site.getsitepackages()[0])')
 ```
