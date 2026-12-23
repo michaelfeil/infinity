@@ -296,8 +296,8 @@ struct Bert : infinity::Model {
     TORCH_CHECK(options.dynamic_quantization_scope() == infinity::QuantizationScope::Mlp,
                 "BERT quantization supports MLP scope only");
     TORCH_CHECK(
-        device.is_cpu() || device.is_cuda(),
-        "LibTorch 2.14.1 varlen Flash Attention requires CUDA. CPU supports an unpadded reference path; MPS/XPU are not implemented.");
+        device.is_cpu() || device.is_cuda() || device.is_mps(),
+        "LibTorch 2.14.1 varlen Flash Attention requires CUDA. CPU and MPS use an unpadded reference path; XPU is not implemented.");
     if (device.is_cuda()) {
       TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16,
                   "CUDA varlen attention requires float16 or bfloat16");

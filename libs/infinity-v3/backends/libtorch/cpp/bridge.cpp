@@ -900,6 +900,13 @@ int32_t infinity_torch_device_preflight(const char* name) {
     const auto dev = device(name);
     if (dev.is_cpu())
       return;
+    if (dev.is_mps()) {
+      TORCH_CHECK(at::globalContext().hasMPS(), "MPS preflight: no usable MPS device");
+      const auto one = at::ones({1}, at::TensorOptions().dtype(at::kFloat).device(dev));
+      const auto result = (one + one).to(at::kCPU);
+      TORCH_CHECK(result.item<float>() == 2.0f, "MPS preflight produced an incorrect result");
+      return;
+    }
     TORCH_CHECK(dev.is_cuda(), "Unsupported preflight device: ", dev);
 #ifdef INFINITY_TORCH_CUDA_KERNELS
     c10::cuda::CUDAGuard guard(dev);

@@ -156,7 +156,8 @@ struct Args {
     )]
     backend: Vec<infinity_v3_backend::BackendKind>,
 
-    /// Accelerator family for LibTorch. Auto selects CUDA when available, otherwise CPU.
+    /// Accelerator family for LibTorch. Auto selects CUDA when available, otherwise CPU;
+    /// `mps` (Apple GPU) must be requested explicitly.
     #[clap(
         long,
         env = infinity_v3_config::infinity_env!("TORCH_DEVICE"),
@@ -936,6 +937,33 @@ mod tests {
             }
             None => std::env::remove_var(infinity_v3_config::infinity_env!("DEFAULT_PROMPT")),
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn torch_device_flag_accepts_every_accelerator_family() {
+        use infinity_v3_backend::TorchDevice;
+        for (value, expected) in [
+            ("auto", TorchDevice::Auto),
+            ("cpu", TorchDevice::Cpu),
+            ("cuda", TorchDevice::Cuda),
+            ("mps", TorchDevice::Mps),
+        ] {
+            let models =
+                Args::try_parse_from(["infinity_v3", "--model-id", "a", "--torch-device", value])
+                    .unwrap()
+                    .models()
+                    .unwrap();
+            assert_eq!(models[0].torch_device, expected);
+        }
+        assert!(Args::try_parse_from([
+            "infinity_v3",
+            "--model-id",
+            "a",
+            "--torch-device",
+            "metal"
+        ])
+        .is_err());
     }
 
     #[test]

@@ -290,6 +290,8 @@ at::Tensor PrefixLinearPlans::forward(const at::Tensor& x,
     }
   }
 #endif
-  return at::linear(x, matrix, bias);
+  // An undefined bias must be absent: LibTorch's linear kernels treat any present optional as a
+  // bias tensor.
+  return at::linear(x, matrix, bias.defined() ? std::optional<at::Tensor>(bias) : std::nullopt);
 }
 }

@@ -909,8 +909,8 @@ public:
     TORCH_CHECK(hidden > 0 && heads > 0 && kvheads > 0 && head_dim > 0 && head_dim % 2 == 0 &&
                     heads % kvheads == 0 && layer_count > 0,
                 "Invalid decoder dimensions");
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(),
-                "Packed decoder attention currently requires CPU or CUDA");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "Packed decoder attention currently requires CPU, CUDA or MPS");
     if (device.is_cuda())
       TORCH_CHECK(
           (dtype == at::kHalf || dtype == at::kBFloat16) && head_dim % 8 == 0 && head_dim <= 256,

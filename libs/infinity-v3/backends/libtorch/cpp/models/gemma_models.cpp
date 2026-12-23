@@ -1189,8 +1189,9 @@ class Gemma final : public Model {
         for (const auto& image : input.images) {
           auto it =
               std::upper_bound(input.offsets, input.offsets + input.batch + 1, image.token_start);
-          auto row = it - input.offsets - 1,
-               relative = image.token_start - input.offsets[row] + input.prefix->hits[row];
+          // Two declarations: on macOS ptrdiff_t (long) and int64_t (long long) differ.
+          auto row = it - input.offsets - 1;
+          int64_t relative = image.token_start - input.offsets[row] + input.prefix->hits[row];
           auto start = std::max<int64_t>(0, relative - (layer.window - 1));
           auto count = relative + image.token_count - start;
           auto iq = q.narrow(0, image.token_start, image.token_count);
@@ -1968,8 +1969,8 @@ public:
                 "Block-bidirectional attention requires a causal Gemma4 option-token model");
     if (boolean("enable_moe_block", false))
       TORCH_CHECK(!legacy && !embedding2, "Gemma4 expert routing requires Gemma4 architecture");
-    TORCH_CHECK(device.is_cpu() || device.is_cuda(),
-                "Gemma packed attention supports CPU/CUDA only");
+    TORCH_CHECK(device.is_cpu() || device.is_cuda() || device.is_mps(),
+                "Gemma packed attention supports CPU, CUDA and MPS only");
     if (device.is_cuda())
       TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16,
                   "Packed CUDA Gemma requires half/bfloat16");
