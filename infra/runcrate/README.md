@@ -83,9 +83,10 @@ Query the OpenAI-compatible embeddings endpoint:
 ```python
 from openai import OpenAI
 
+# Use the full managed HTTPS link unchanged, or http://<instance-ip>:7997 for direct access.
 client = OpenAI(
     api_key="my_secret_key",
-    base_url="http://<instance-ip-or-https-link>:7997",
+    base_url="https://<your-runcrate-https-link>",
 )
 
 response = client.embeddings.create(
