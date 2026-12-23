@@ -211,8 +211,9 @@ struct OptionHead final : DecisionHead {
              const Options& cfg,
              const Weights& head,
              const Weights& backbone)
-      : weights((kind == "pplx" || kind == "d3") ? weight(head, "weight") : lexical(cfg, backbone)),
-        external(kind == "pplx" || kind == "d3"),
+      : weights((kind == "pplx" || kind == "d3" || kind == "strands") ? weight(head, "weight")
+                                                                        : lexical(cfg, backbone)),
+        external(kind == "pplx" || kind == "d3" || kind == "strands"),
         qwen(cfg.string("model_type").rfind("qwen", 0) == 0), d3(kind == "d3"),
         cap(cfg.real("final_logit_softcapping",
                      cfg.real("text_config.final_logit_softcapping", 0))) {
@@ -905,6 +906,16 @@ std::unique_ptr<DecisionHead> create_decision_head(const std::string& kind,
     auto mode = head.string("attention_mode", "causal");
     TORCH_CHECK(mode == "causal" || mode == "noncausal_full_attention",
                 "Unknown Pplx attention mode");
+    return std::make_unique<OptionHead>(kind, backbone, weights, backbone_weights);
+  }
+  if (kind == "strands") {
+    // strands-decider: z = bf16(W bf16(h_last)) over the question's first k codes; the router
+    // applies the soft-cap, temperature and softmax.
+    TORCH_CHECK(head.string("interface") == "strands-decider" && head.string("pooling") == "last" &&
+                    head.string("attention_mode") == "prefix_bidir",
+                "Unknown strands-decider readout format");
+    TORCH_CHECK(backbone.string("model_type").rfind("gemma4", 0) == 0,
+                "Strands requires a Gemma4 backbone");
     return std::make_unique<OptionHead>(kind, backbone, weights, backbone_weights);
   }
   if (kind == "option_tokens")

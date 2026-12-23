@@ -26,6 +26,8 @@ class FakeExecutor:
                 result = self._embed(payload)
             elif route == "predict":
                 result = self._predict(payload)
+            elif route == "decide":
+                result = self._decide(payload)
             else:
                 raise ValueError(f"unsupported route {route!r}")
         except BaseException as error:  # noqa: BLE001 - delivered to the Rust side
@@ -67,6 +69,16 @@ class FakeExecutor:
         for index in range(batch):
             logits[index, index % self.num_labels] = 1.0
         return np.ascontiguousarray(logits, dtype=np.float32)
+
+    def _decide(self, payload: dict[str, Any]) -> np.ndarray:
+        # Option j of each row scores j; the action probability is 1.
+        counts = np.asarray(payload["output_counts"], dtype=np.int64).reshape(-1)
+        width = int(counts.max(initial=0)) + 1
+        result = np.zeros((counts.size, width), dtype=np.float32)
+        for row, count in enumerate(counts.tolist()):
+            result[row, :count] = np.arange(count, dtype=np.float32)
+        result[:, width - 1] = 1.0
+        return np.ascontiguousarray(result, dtype=np.float32)
 
 
 def create_executor(**_config: Any) -> FakeExecutor:

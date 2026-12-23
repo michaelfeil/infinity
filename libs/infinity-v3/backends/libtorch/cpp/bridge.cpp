@@ -375,7 +375,7 @@ at::ScalarType weight_dtype(const Engine& model, const char* name) {
                           : model.dtype;
   if (key.starts_with("__infinity_decision.")) {
     auto kind = model.options.string("_decision.kind");
-    if (kind == "pplx")
+    if (kind == "pplx" || kind == "strands")
       target_dtype = at::kBFloat16;
     if (kind == "d3" || kind == "vela3_vision")
       target_dtype = at::kFloat;

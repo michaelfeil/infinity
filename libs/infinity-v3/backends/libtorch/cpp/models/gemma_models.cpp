@@ -93,6 +93,8 @@ class Gemma final : public Model {
   int64_t hidden, heads, layers, ple_width, pad_token;
   double epsilon;
   bool legacy, embedding2, causal, block_bidirectional;
+  /// strands-decider: the block mask on every layer, sliding layers included, with no window.
+  bool block_all_layers = false;
   bool publisher_sequence = false;
   bool embedding2_reference_cuda = false;
   bool fused_legacy_residual = false;
@@ -1171,8 +1173,9 @@ class Gemma final : public Model {
     if (block_bidirectional) {
       TORCH_CHECK(!input.prefix && !input.capture_prefix,
                   "Block-bidirectional Gemma cannot reuse prefix state");
-      // Only full-attention layers take the block mask; sliding layers stay causal.
-      if (!layer.sliding)
+      // OneJev: only full-attention layers take the block mask; sliding layers stay causal.
+      // strands-decider: every layer takes it, unwindowed.
+      if (!layer.sliding || block_all_layers)
         return block_full_attention(q, k, v, input, layer, scale);
     }
     if (input.capture_prefix && !layer.shared)
@@ -1556,7 +1559,8 @@ class Gemma final : public Model {
     // All sliding layers use the model's configured window.
     const auto sliding =
         std::find_if(stack.begin(), stack.end(), [](const Layer& layer) { return layer.sliding; });
-    const bool prepare_sliding = device.is_cuda() && sliding != stack.end();
+    // strands-decider's sliding layers use the unwindowed block mask, like full layers.
+    const bool prepare_sliding = device.is_cuda() && sliding != stack.end() && !block_all_layers;
     std::vector<int64_t> compact_starts;
     if (prepare_sliding)
       compact_starts.reserve(input.batch + 1);
@@ -1594,8 +1598,8 @@ class Gemma final : public Model {
     input.compact_types = input.types.index_select(0, gather);
     input.scatter_unfold = at::tensor(scatter, index_options);
     input.fold_gather = std::move(gather);
-    if (device.is_cuda() && std::any_of(stack.begin(), stack.end(), [](const Layer& layer) {
-          return !layer.sliding;
+    if (device.is_cuda() && std::any_of(stack.begin(), stack.end(), [&](const Layer& layer) {
+          return !layer.sliding || block_all_layers;
         })) {
       // Keep the mask's original logical boundaries. Only the row locations
       // change, so each prefix group still has its own noncausal attention.
@@ -1727,7 +1731,7 @@ class Gemma final : public Model {
     const bool all_full_layers_paged =
         layout->wide_pages.gather.defined() &&
         std::all_of(stack.begin(), stack.end(), [&](const Layer& layer) {
-          return layer.sliding || supports_paged_global(layer);
+          return (layer.sliding && !block_all_layers) || supports_paged_global(layer);
         });
     if (!all_full_layers_paged) {
       std::vector<int64_t> rows;
@@ -1861,9 +1865,12 @@ public:
     vision_clipped = cfg.boolean("vision_config.use_clipped_linears", false);
     // The fork's Gemma4 option-token decision path always requests causal
     // hidden states; embedding requests retain their bidirectional contract.
+    // strands-decider also runs the causal decoder path; its block mask replaces causality.
     causal = legacy ? !boolean("use_bidirectional_attention", false)
-                    : !embedding2 && cfg.string("_decision.kind") == "option_tokens";
+                    : !embedding2 && (cfg.string("_decision.kind") == "option_tokens" ||
+                                      cfg.string("_decision.kind") == "strands");
     block_bidirectional = cfg.string("_decision_attention_mode") == "block_bidirectional";
+    block_all_layers = block_bidirectional && cfg.boolean("_decision_block_all_layers", false);
     for (const auto& p : {"model.language_model.", "language_model.", "model.", ""}) {
       if (weights.count(std::string(p) + "embed_tokens.weight")) {
         prefix = p;
@@ -2483,9 +2490,9 @@ public:
     const PackedInput pooled_input{};
     for (int64_t i = 0; i < layers; ++i) {
       const auto& layer = stack[i];
-      const bool compact_sliding =
-          internal_compaction && layer.sliding && input.block_layout->sliding.kv_rows.defined();
-      const bool compact_full = internal_compaction && !layer.sliding &&
+      const bool compact_sliding = internal_compaction && layer.sliding && !block_all_layers &&
+                                   input.block_layout->sliding.kv_rows.defined();
+      const bool compact_full = internal_compaction && (!layer.sliding || block_all_layers) &&
                                 input.block_layout->compact_prefix_rows.defined();
       const bool compact_attention = compact_sliding || compact_full;
       auto p = layer.p;

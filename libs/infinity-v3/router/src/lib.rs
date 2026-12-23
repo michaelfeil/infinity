@@ -50,6 +50,8 @@ pub enum DecisionProtocol {
     PplxIsolated,
     D3,
     Vela3,
+    /// Strands Decider (decision_config.json interface strands-decider, prompt strands-chat).
+    Strands,
 }
 
 /// Settings for one resident model. Server settings are shared across models.
@@ -102,6 +104,48 @@ impl ModelRuntime {
     pub async fn shutdown(&self) {
         self.infer.shutdown().await;
     }
+}
+
+/// A strands-decider checkpoint also passes pplx's readout checks, and would be served with
+/// pplx's prompt and no error; it is only ever served by `--decision-protocol strands`.
+fn check_strands_protocol(root: &Path, protocol: Option<&DecisionProtocol>) -> anyhow::Result<()> {
+    let checkpoint = fs::read(root.join("decision_config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|config| config["interface"] == "strands-decider");
+    let strands = matches!(protocol, Some(DecisionProtocol::Strands));
+    anyhow::ensure!(
+        checkpoint || !strands,
+        "--decision-protocol strands requires a strands-decider checkpoint (decision_config.json interface strands-decider)"
+    );
+    anyhow::ensure!(
+        !checkpoint || strands,
+        "This is a strands-decider checkpoint (decision_config.json interface strands-decider): serve it with --decision-protocol strands"
+    );
+    Ok(())
+}
+
+/// Whether the decision backend runs a vision tower: LibTorch's Gemma4 does; a Python backend
+/// plugin says so with `"vision": true` in --python-config.
+fn backend_has_vision(kind: infinity_v3_backend::BackendKind, python_config: Option<&str>) -> bool {
+    match kind {
+        infinity_v3_backend::BackendKind::Libtorch => true,
+        infinity_v3_backend::BackendKind::PythonBackend => python_config
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+            .is_some_and(|c| c["vision"] == true),
+    }
+}
+
+fn config_is_gemma4(root: &Path) -> bool {
+    fs::read(root.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|c| {
+            matches!(
+                c["model_type"].as_str(),
+                Some("gemma4" | "gemma4_text" | "gemma4_unified")
+            )
+        })
 }
 
 /// Create entrypoint
@@ -372,17 +416,23 @@ async fn initialize_model(
         !vela_encoder || backend_kind == infinity_v3_backend::BackendKind::Libtorch,
         "Vela3 requires --backend libtorch"
     );
-    let decoder_decision = rune || onejev || clef || pplx || d3 || vela_encoder;
+    let strands = matches!(decision_protocol, Some(DecisionProtocol::Strands));
+    let decoder_decision = rune || onejev || clef || pplx || d3 || vela_encoder || strands;
     let readout = model_root.join("decision_config.json").exists();
+    check_strands_protocol(&model_root, decision_protocol.as_ref())?;
     anyhow::ensure!(
-        !(pplx || d3) || (readout && model_root.join("readout.safetensors").exists()),
-        "Pplx and D3 require decision_config.json and readout.safetensors"
+        !(pplx || d3 || strands) || (readout && model_root.join("readout.safetensors").exists()),
+        "Pplx, D3 and Strands require decision_config.json and readout.safetensors"
     );
     anyhow::ensure!(
-        !readout || pplx || d3,
-        "This checkpoint requires --decision-protocol pplx or d3"
+        !readout || pplx || d3 || strands,
+        "This checkpoint requires --decision-protocol pplx, d3 or strands"
     );
-    if readout {
+    anyhow::ensure!(
+        !strands || config_is_gemma4(&model_root),
+        "Strands requires a Gemma4 checkpoint"
+    );
+    if readout && !strands {
         let metadata: serde_json::Value =
             serde_json::from_slice(&fs::read(model_root.join("decision_config.json"))?)?;
         anyhow::ensure!(
@@ -674,6 +724,7 @@ async fn initialize_model(
                 max_input_length,
                 multimodal_config.clone(),
                 decision_protocol,
+                backend_has_vision(backend_kind, python_config.as_deref()),
             )?
             .with_vela_policy(vela_policy),
         ))
@@ -2014,6 +2065,38 @@ mod auto_dtype_tests {
             resolve_libtorch_dtype(None, config.dtype.as_deref(), "mistral3", false),
             DType::Bfloat16
         );
+    }
+
+    #[test]
+    fn strands_checkpoints_require_the_strands_protocol() {
+        let dir = std::env::temp_dir().join(format!("strands-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("decision_config.json"),
+            r#"{"interface":"strands-decider","format_version":1}"#,
+        )
+        .unwrap();
+        for protocol in [
+            DecisionProtocol::Pplx,
+            DecisionProtocol::PplxIsolated,
+            DecisionProtocol::D3,
+            DecisionProtocol::Rune,
+        ] {
+            let error = check_strands_protocol(&dir, Some(&protocol))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--decision-protocol strands"), "{error}");
+        }
+        assert!(check_strands_protocol(&dir, None).is_err());
+        assert!(check_strands_protocol(&dir, Some(&DecisionProtocol::Strands)).is_ok());
+        std::fs::write(
+            dir.join("decision_config.json"),
+            r#"{"format_version":1,"codes":[]}"#,
+        )
+        .unwrap();
+        assert!(check_strands_protocol(&dir, Some(&DecisionProtocol::Strands)).is_err());
+        assert!(check_strands_protocol(&dir, Some(&DecisionProtocol::Pplx)).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
