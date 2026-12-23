@@ -185,5 +185,25 @@ class DecideTest(unittest.TestCase):
         self.assertFalse(self.ex.healthy())
 
 
+class BackendApiTest(unittest.TestCase):
+    """The pinned strands-decider backend has the methods and signatures the executor calls."""
+
+    def test_the_backend_takes_the_executors_calls(self):
+        import inspect
+
+        try:
+            from strands_decider.backends.neuron import NeuronBackend
+        except ImportError as e:  # torch-free installs: the core only
+            self.skipTest("strands_decider.backends.neuron needs torch: %s" % e)
+        many = inspect.signature(NeuronBackend.forward_many)
+        patches = inspect.signature(NeuronBackend.forward_patches)
+        forward = inspect.signature(NeuronBackend.forward)
+        many.bind(None, [([1], [[2]])])
+        patches.bind(None, [1], [[2]], [(0, 3, 3, np.zeros((9, 768), np.float32))])
+        forward.bind(None, [1], [[2]])
+        for attr in ("max_requests_per_pass", "takes_images", "applies_readout", "warm_s", "_procs"):
+            self.assertIn(attr, inspect.getsource(NeuronBackend), attr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,8 +15,8 @@ license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"
 [project.optional-dependencies]
 # Strands Decider executor: the strands-decider Neuron backend (pinned) and threadpoolctl.
 strands = [
-    "strands-decider @ git+https://github.com/jimburtoft/strands-decider@e37485a",
-    "threadpoolctl",
+    "strands-decider @ git+https://github.com/jimburtoft/strands-decider@9c15882",
+    "threadpoolctl>=3.6",
 ]
 
 [project.entry-points."infinity_v3.backends"]
