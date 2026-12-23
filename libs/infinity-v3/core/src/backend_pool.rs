@@ -417,6 +417,12 @@ impl Execution {
                 if r.batches.is_multiple_of(100) {
                     // Sample the latest batch, using native inference time only.
                     let inference_seconds = duration.as_secs_f64();
+                    let cache = self
+                        .pool
+                        .inner
+                        .backends
+                        .get(self.id)
+                        .and_then(Backend::prefix_cache_stats);
                     tracing::info!(
                         replica = self.id,
                         batches = r.batches,
@@ -431,6 +437,21 @@ impl Execution {
                             / 1000.,
                         inference_ms = (inference_seconds * 100_000.).round() / 100.,
                         tokens_per_second = (tokens as f64 / inference_seconds).round(),
+                        prefix_cache_mb = cache.map(|s| (s.bytes as f64 / 1e4).round() / 100.),
+                        prefix_cache_hit_rate = cache.map(|s| {
+                            let n = s.hits.saturating_add(s.misses);
+                            if n == 0 {
+                                0.0
+                            } else {
+                                (s.hits as f64 * 1000. / n as f64).round() / 1000.
+                            }
+                        }),
+                        prefix_cache_hits = cache.map(|s| s.hits),
+                        prefix_cache_misses = cache.map(|s| s.misses),
+                        prefix_cache_reused_tokens = cache.map(|s| s.reused_tokens),
+                        prefix_cache_admissions = cache.map(|s| s.admissions),
+                        prefix_cache_evictions = cache.map(|s| s.evictions),
+                        prefix_cache_bypasses = cache.map(|s| s.bypasses),
                         "Replica inference throughput (latest batch)"
                     );
                 }

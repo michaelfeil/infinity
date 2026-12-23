@@ -253,6 +253,18 @@ impl<T: Send + 'static> Inference<T> {
     }
 }
 
+/// Cumulative counters and current resident byte usage reported by a backend prefix cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub reused_tokens: u64,
+    pub admissions: u64,
+    pub evictions: u64,
+    pub bypasses: u64,
+    pub bytes: u64,
+}
+
 /// Wakes a backend worker that is blocked waiting on a remote process.
 pub trait ShutdownHandle: std::fmt::Debug + Send + Sync {
     fn interrupt(&self);
@@ -292,6 +304,10 @@ pub trait Backend {
 
     fn supports_radix_mlp(&self) -> bool {
         false
+    }
+
+    fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        None
     }
 
     fn embed(&self, batch: Batch) -> Result<Embeddings, BackendError>;

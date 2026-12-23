@@ -22,7 +22,7 @@ use std::{
 };
 use text_embeddings_backend_core::{
     Backend, BackendError, Batch, DecisionInput, DecisionOutput, Embedding, Embeddings, Inference,
-    ModelType, Pool, Predictions, TokenPredictions,
+    ModelType, Pool, Predictions, PrefixCacheStats, TokenPredictions,
 };
 
 // Matches Candle's Gemma4 cache: source host pixels and every vision layout input.
@@ -218,6 +218,11 @@ extern "C" {
     fn infinity_torch_classification_width(handle: *mut c_void) -> i64;
     fn infinity_torch_supports_radix(handle: *mut c_void) -> i32;
     fn infinity_torch_prefix_cache_supported(handle: *mut c_void, operation: i32) -> i32;
+    fn infinity_torch_prefix_cache_stats(
+        handle: *mut c_void,
+        counters: *mut u64,
+        count: usize,
+    ) -> i32;
     fn infinity_torch_prefix_cache_set_probe(handle: *mut c_void, enabled: i32) -> i32;
     fn infinity_torch_graph_count(handle: *mut c_void) -> i64;
     fn infinity_torch_ready(handle: *mut c_void) -> i32;
@@ -2085,6 +2090,24 @@ impl Backend for LibtorchBackend {
         // Native models advertise folding only when their complete forward path supports it.
         self.supports_radix
     }
+    fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        if !self.prefix_cache {
+            return None;
+        }
+        let mut c = [0u64; 7];
+        // SAFETY: uniquely owned live handle; c has seven slots.
+        let rc =
+            unsafe { infinity_torch_prefix_cache_stats(self.handle.as_ptr(), c.as_mut_ptr(), 7) };
+        (rc == 0).then_some(PrefixCacheStats {
+            hits: c[0],
+            misses: c[1],
+            reused_tokens: c[2],
+            admissions: c[3],
+            evictions: c[4],
+            bypasses: c[5],
+            bytes: c[6],
+        })
+    }
     fn decide(
         &self,
         mut batch: Batch,
@@ -2155,6 +2178,71 @@ mod tests {
         };
         assert_eq!(status, 0, "{}", native_error());
         assert_eq!(received, [10_003, 2_301, 37]);
+    }
+
+    #[test]
+    fn prefix_cache_stats_report_native_counters() {
+        use infinity_v3_config::infinity_env as env_key;
+        const CHILD: &str = "INFINITY_TEST_PREFIX_CACHE_STATS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let envs = [
+                (CHILD, "1"),
+                (env_key!("TORCH_PREFIX_CACHE_SIZE"), "0.01GB"),
+                (env_key!("TORCH_PREFIX_CACHE_MAX_TOKENS"), "8192"),
+                (env_key!("TORCH_PREFIX_CACHE_ENTRIES"), "64"),
+            ];
+            let exe = std::env::current_exe().unwrap();
+            let args = [
+                "--exact",
+                "tests::prefix_cache_stats_report_native_counters",
+            ];
+            let status = std::process::Command::new(exe)
+                .args(args)
+                .envs(envs)
+                .status();
+            assert!(status.unwrap().success());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("infinity-pc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let f = Fixture(dir);
+        fs::write(f.0.join("config.json"), r#"{"model_type":"llama","hidden_size":8,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":8,"num_hidden_layers":1,"vocab_size":16,"max_position_embeddings":16,"hidden_act":"silu","rms_norm_eps":1e-6}"#).unwrap();
+        let (w1, w8, wv) = (
+            vec![1.0f32.to_le_bytes(); 8].concat(),
+            vec![0.05f32.to_le_bytes(); 64].concat(),
+            vec![0.05f32.to_le_bytes(); 128].concat(),
+        );
+        let mut specs: Vec<(String, Vec<usize>, &[u8])> = vec![
+            ("model.embed_tokens.weight".into(), vec![16, 8], &wv),
+            ("model.norm.weight".into(), vec![8], &w1),
+        ];
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            specs.push((format!("model.layers.0.{n}.weight"), vec![8], &w1));
+        }
+        for n in "self_attn.q_proj self_attn.k_proj self_attn.v_proj self_attn.o_proj mlp.gate_proj mlp.up_proj mlp.down_proj".split_whitespace() {
+            specs.push((format!("model.layers.0.{n}.weight"), vec![8, 8], &w8));
+        }
+        let tv = specs.iter().map(|(n, s, b)| {
+            (
+                n.as_str(),
+                TensorView::new(Dtype::F32, s.clone(), b).unwrap(),
+            )
+        });
+        fs::write(f.0.join("model.safetensors"), serialize(tv, None).unwrap()).unwrap();
+        let kind = ModelType::Embedding(Pool::LastToken);
+        let model = LibtorchBackend::new(&f.0, "float32", kind, "cpu", limits()).unwrap();
+        let mut inp = batch();
+        inp.token_type_ids.fill(0);
+        for _ in 0..3 {
+            model.embed(inp.clone()).unwrap();
+        }
+        let s = model.prefix_cache_stats().unwrap();
+        assert_eq!(
+            (s.hits, s.misses, s.reused_tokens, s.admissions),
+            (2, 4, 5, 2)
+        );
+        assert!(s.bytes > 0);
     }
 
     #[test]

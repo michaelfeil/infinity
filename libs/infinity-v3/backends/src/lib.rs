@@ -18,8 +18,8 @@ pub use crate::dtype::DType;
 pub use infinity_v3_backend_core::{block_attention_config, result_memory};
 pub use infinity_v3_backend_core::{
     AudioFeatures, BackendError, Batch, ClefField, DecisionInput, DecisionOutput, Embedding,
-    Embeddings, ImagePatches, ModelType, MultimodalEncoding, Pool, Predictions, ServingLimits,
-    SharedF32, TokenPredictions,
+    Embeddings, ImagePatches, ModelType, MultimodalEncoding, Pool, Predictions, PrefixCacheStats,
+    ServingLimits, SharedF32, TokenPredictions,
 };
 
 #[cfg(feature = "python-backend")]
@@ -514,6 +514,10 @@ impl Backend {
         }
     }
 
+    pub fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        *self._backend_thread.prefix_cache_stats.borrow()
+    }
+
     #[instrument(skip(self))]
     pub async fn warmup(&self, limits: ServingLimits) -> Result<(), BackendError> {
         let ServingLimits {
@@ -963,6 +967,7 @@ fn deliver<T: Send + 'static>(
 #[derive(Debug)]
 struct BackendThread {
     shutdown_handle: Option<Arc<dyn ShutdownHandle>>,
+    prefix_cache_stats: watch::Receiver<Option<PrefixCacheStats>>,
     handle: std::sync::Mutex<Option<JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<()>,
 }
@@ -974,8 +979,16 @@ impl BackendThread {
         health_sender: watch::Sender<bool>,
     ) -> Self {
         let shutdown_handle = backend.shutdown_handle();
+        let (prefix_cache_stats_sender, prefix_cache_stats) =
+            watch::channel(backend.prefix_cache_stats());
         let handle = std::thread::spawn(move || {
             let mut completion = None;
+            let publish_prefix_cache_stats = |backend: &dyn CoreBackend| {
+                let stats = backend.prefix_cache_stats();
+                if *prefix_cache_stats_sender.borrow() != stats {
+                    prefix_cache_stats_sender.send_replace(stats);
+                }
+            };
             while let Some(cmd) = backend_receiver.blocking_recv() {
                 let start = Instant::now();
                 match cmd {
@@ -994,6 +1007,7 @@ impl BackendThread {
                     BackendCommand::Decide(batch, inputs, span, sender) => {
                         let _span = span.entered();
                         let result = backend.decide(batch, inputs);
+                        publish_prefix_cache_stats(backend.as_ref());
                         let _ = health_sender.send(
                             result.is_ok() || matches!(&result, Err(BackendError::Overloaded(_))),
                         );
@@ -1010,6 +1024,7 @@ impl BackendThread {
                             let _span = span.enter();
                             backend.submit_embed(batch)
                         };
+                        publish_prefix_cache_stats(backend.as_ref());
                         deliver(result, sender, start, span, &health_sender, &mut completion);
                     }
                     BackendCommand::Predict(batch, span, sender) => {
@@ -1017,6 +1032,7 @@ impl BackendThread {
                             let _span = span.enter();
                             backend.submit_predict(batch)
                         };
+                        publish_prefix_cache_stats(backend.as_ref());
                         deliver(result, sender, start, span, &health_sender, &mut completion);
                     }
                     BackendCommand::PredictTokens(batch, span, sender) => {
@@ -1024,15 +1040,20 @@ impl BackendThread {
                             let _span = span.enter();
                             backend.submit_predict_tokens(batch)
                         };
+                        publish_prefix_cache_stats(backend.as_ref());
                         deliver(result, sender, start, span, &health_sender, &mut completion);
                     }
                 };
             }
             // Join/drain completion before destroying the model and its graph cache.
             drop(completion);
+            if prefix_cache_stats_sender.borrow().is_some() {
+                prefix_cache_stats_sender.send_replace(None);
+            }
         });
         Self {
             shutdown_handle,
+            prefix_cache_stats,
             handle: std::sync::Mutex::new(Some(handle)),
             shutdown: tokio::sync::Mutex::new(()),
         }
@@ -1618,6 +1639,47 @@ mod completion_tests {
         assert!(commands.is_closed());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         assert_eq!(completed.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn prefix_cache_stats_publish_and_clear() {
+        struct StatsBackend(Arc<Mutex<Option<PrefixCacheStats>>>);
+        impl CoreBackend for StatsBackend {
+            fn health(&self) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+                *self.0.lock().unwrap()
+            }
+            fn embed(&self, _: Batch) -> Result<Embeddings, BackendError> {
+                if let Some(s) = self.0.lock().unwrap().as_mut() {
+                    s.hits += 1;
+                    s.bytes = 1_500_000;
+                }
+                Ok(Embeddings::default())
+            }
+            fn predict(&self, _: Batch) -> Result<Predictions, BackendError> {
+                unreachable!()
+            }
+            fn predict_tokens(&self, _: Batch) -> Result<TokenPredictions, BackendError> {
+                unreachable!()
+            }
+        }
+        let shared = Arc::new(Mutex::new(Some(PrefixCacheStats::default())));
+        let b = Backend::from_backend(
+            Box::new(StatsBackend(shared.clone())),
+            ModelType::Embedding(Pool::Mean),
+        );
+        b.embed(batch()).await.unwrap();
+        let got = b.prefix_cache_stats().unwrap();
+        assert_eq!((got.hits, got.bytes), (1, 1_500_000));
+        *shared.lock().unwrap() = None;
+        b.embed(batch()).await.unwrap();
+        assert_eq!(b.prefix_cache_stats(), None);
+        *shared.lock().unwrap() = Some(got);
+        b.embed(batch()).await.unwrap();
+        b.shutdown().await;
+        assert_eq!(b.prefix_cache_stats(), None);
     }
 }
 
