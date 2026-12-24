@@ -96,6 +96,7 @@ pub struct ModelRuntime {
     pub(crate) named: bool,
     pub backend_kind: infinity_v3_backend::BackendKind,
     pub(crate) systemone: Option<std::sync::Arc<http::systemone::SystemOne>>,
+    pub(crate) contextual: Option<std::sync::Arc<http::contextual::Contextual>>,
 }
 
 impl ModelRuntime {
@@ -427,6 +428,7 @@ async fn initialize_model(
     ) {
         config.model_type = "qwen3_vl".into();
     }
+    let contextual = config.model_type == "pplx_contextual_qwen3_5";
     config.resolve_text_config()?;
     config.resolve_decoder_classifier_labels()?;
     anyhow::ensure!(
@@ -475,6 +477,16 @@ async fn initialize_model(
             "Typed decisions do not use embedding pooling"
         );
         infinity_v3_backend::ModelType::Decision
+    } else if contextual {
+        anyhow::ensure!(
+            pooling.is_none(),
+            "Contextual models pool each chunk and do not support --pooling"
+        );
+        anyhow::ensure!(
+            backend_kind == infinity_v3_backend::BackendKind::Libtorch,
+            "Contextual models require the LibTorch backend"
+        );
+        infinity_v3_backend::ModelType::Embedding(infinity_v3_backend::Pool::Mean)
     } else if multi_vector {
         anyhow::ensure!(
             pooling.is_none(),
@@ -512,7 +524,9 @@ async fn initialize_model(
             }
         }
         infinity_v3_backend::ModelType::Embedding(pool) => ModelType::Embedding(EmbeddingModel {
-            pooling: if multi_vector {
+            pooling: if contextual {
+                "contextual".into()
+            } else if multi_vector {
                 anyhow::ensure!(
                     backend_kind == infinity_v3_backend::BackendKind::Libtorch,
                     "ColBERT requires the LibTorch backend"
@@ -606,6 +620,10 @@ async fn initialize_model(
         // The checkpoint advertises a larger RoPE range but was trained with
         // an 8192-token shared text/media context.
         config.max_position_embeddings.min(8192)
+    } else if contextual {
+        config
+            .max_position_embeddings
+            .min(http::contextual::MAX_INPUT_LENGTH)
     } else if decoder_decision {
         // Decision prompts cannot be truncated: reject over-budget requests in
         // the formatter, with the queue capacity as the configured input limit.
@@ -680,6 +698,11 @@ async fn initialize_model(
     } else {
         None
     };
+    #[cfg(feature = "http")]
+    let contextual = contextual
+        .then(|| http::contextual::Contextual::load(&model_root, tokenizer.clone()))
+        .transpose()?
+        .map(std::sync::Arc::new);
 
     // Tokenization logic
     let chat = if matches!(
@@ -986,6 +1009,7 @@ async fn initialize_model(
         named,
         backend_kind,
         systemone,
+        contextual,
     })
 }
 
@@ -1292,6 +1316,7 @@ impl ModelConfig {
                 | "qwen3_5_moe_text"
                 | "qwen3_5"
                 | "qwen3_5_text"
+                | "pplx_contextual_qwen3_5"
                 | "qwen3_vl"
                 | "mistral3"
                 | "ultravbert"

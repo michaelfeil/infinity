@@ -1,3 +1,4 @@
+pub(crate) mod contextual;
 pub(crate) mod memory;
 pub mod ner;
 mod response_compression;

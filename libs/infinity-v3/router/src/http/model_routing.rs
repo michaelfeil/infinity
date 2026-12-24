@@ -111,9 +111,11 @@ impl<T: DeserializeOwned + RequestedModel + Send, S: Send + Sync> FromRequest<S>
         use crate::ModelType;
         let dense_embedding = matches!(&runtime.info.model_type, ModelType::Embedding(model) if model.pooling != "splade");
         let supported = match path.as_str() {
-            "/embed" | "/embed_all" | "/similarity" | "/embeddings" | "/v1/embeddings" => {
-                dense_embedding
+            // Contextual models pool chunk spans, which only the OpenAI-compatible route expresses.
+            "/embed" | "/embed_all" | "/similarity" => {
+                dense_embedding && runtime.contextual.is_none()
             }
+            "/embeddings" | "/v1/embeddings" => dense_embedding,
             "/embed_sparse" => {
                 matches!(&runtime.info.model_type, ModelType::Embedding(model) if model.pooling == "splade")
             }
