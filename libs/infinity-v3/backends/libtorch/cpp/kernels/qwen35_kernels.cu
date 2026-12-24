@@ -305,10 +305,85 @@ infinity_gemma_rms_norm_reference_impl(const __nv_bfloat16* x,
   }
 }
 
-// VIRTUAL_LANES folds the original logical lanes (up to 1024) into the smaller
-// block before the shared and warp reductions. Using it with a 256-thread
-// block keeps the exact FP32 add order, sqrt/divide and BF16 rounding while
-// admitting more resident rows than a block-sized launch.
+// SPDX-License-Identifier: MIT
+// Adapted from the Candle-derived Gemma reference norm above.
+// Vectorize the row loads and stores while retaining the reference's 1024
+// logical accumulators and FP32 reduction order for wide contiguous rows.
+struct alignas(16) GemmaNormVector {
+  __nv_bfloat16 values[8];
+};
+
+constexpr unsigned int gemma_norm_vector_threads = 128;
+
+static __device__ __forceinline__ void gemma_rms_norm_reference_wide(const __nv_bfloat16* x,
+                                                                     const float* scale,
+                                                                     __nv_bfloat16* output,
+                                                                     unsigned int width,
+                                                                     float eps) {
+  constexpr unsigned int lanes = 1024;
+  const bool vectorized = width % 8 == 0 &&
+                          reinterpret_cast<uintptr_t>(x) % alignof(GemmaNormVector) == 0 &&
+                          reinterpret_cast<uintptr_t>(output) % alignof(GemmaNormVector) == 0;
+  __shared__ float sums[lanes];
+  float partial[8]{};
+  for (unsigned int col = threadIdx.x * 8; col < width; col += lanes) {
+    if (vectorized) {
+      const auto vec = reinterpret_cast<const GemmaNormVector*>(x)[col / 8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float v = __bfloat162float(vec.values[i]);
+        partial[i] += v * v;
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (col + i < width) {
+          const float v = __bfloat162float(x[col + i]);
+          partial[i] += v * v;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    sums[threadIdx.x * 8 + i] = partial[i];
+  for (unsigned int stride = lanes / 2; stride >= 32; stride >>= 1) {
+    __syncthreads();
+    for (unsigned int col = threadIdx.x; col < stride; col += blockDim.x)
+      sums[col] += sums[col + stride];
+  }
+  if (threadIdx.x < 32) {
+    float sum = sums[threadIdx.x];
+    for (int offset = 16; offset; offset >>= 1)
+      sum += __shfl_down_sync(0xffffffff, sum, offset);
+    if (threadIdx.x == 0) {
+      const float mean = __fmul_rn(sum, static_cast<float>(1.0 / static_cast<double>(width)));
+      sums[0] = sqrtf(__fadd_rn(mean, eps));
+    }
+  }
+  __syncthreads();
+  const float denom = sums[0];
+  for (unsigned int col = threadIdx.x * 8; col < width; col += lanes) {
+    if (vectorized) {
+      auto vec = reinterpret_cast<const GemmaNormVector*>(x)[col / 8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        vec.values[i] =
+            __float2bfloat16_rn((__bfloat162float(vec.values[i]) / denom) * scale[col + i]);
+      reinterpret_cast<GemmaNormVector*>(output)[col / 8] = vec;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (col + i < width)
+          output[col + i] =
+              __float2bfloat16_rn((__bfloat162float(x[col + i]) / denom) * scale[col + i]);
+      }
+    }
+  }
+}
+
+// Wide rows use eight consecutive logical lanes per thread. Narrow rows fold
+// virtual lanes into at most 256 physical threads before the shared reduction.
 static __global__ void infinity_gemma_rms_norm_reference_bf16(const __nv_bfloat16* x,
                                                               const float* scale,
                                                               __nv_bfloat16* out,
@@ -316,7 +391,13 @@ static __global__ void infinity_gemma_rms_norm_reference_bf16(const __nv_bfloat1
                                                               unsigned int heads,
                                                               unsigned long long token_stride,
                                                               float eps) {
-  infinity_gemma_rms_norm_reference_impl<true>(x, scale, out, width, heads, token_stride, eps);
+  if (width >= 1024) {
+    const size_t base = static_cast<size_t>(blockIdx.x / heads) * token_stride +
+                        static_cast<size_t>(blockIdx.x % heads) * width;
+    const size_t out_base = static_cast<size_t>(blockIdx.x) * width;
+    gemma_rms_norm_reference_wide(x + base, scale, out + out_base, width, eps);
+  } else
+    infinity_gemma_rms_norm_reference_impl<true>(x, scale, out, width, heads, token_stride, eps);
 }
 
 // SPDX-License-Identifier: MIT
@@ -765,8 +846,8 @@ static at::Tensor gemma_norm_impl(const at::Tensor& x,
               "Invalid Gemma CUDA norm width");
   auto output = at::empty(x.sizes(), x.options());
   int threads = 1;
-  // Both reference and legacy reductions now use compact 256-thread blocks.
-  // The reference template's virtual lanes reproduce the wider logical tree.
+  // Limit the scalar launches to 256 threads. The reference kernels preserve
+  // the original logical reduction tree when using fewer threads.
   while (threads < width && threads < 256)
     threads *= 2;
   // The optimized legacy reduction uses a full-warp shuffle mask.
@@ -811,7 +892,10 @@ static at::Tensor gemma_norm_impl(const at::Tensor& x,
   auto source = reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr());
   auto destination = reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr());
   if (reference)
-    infinity_gemma_rms_norm_reference_bf16<<<rows, threads, 0, stream>>>(
+    infinity_gemma_rms_norm_reference_bf16<<<rows,
+                                             width >= 1024 ? gemma_norm_vector_threads : threads,
+                                             0,
+                                             stream>>>(
         source, scale.const_data_ptr<float>(), destination, width, heads, x.stride(0), epsilon);
   else
     gemma_rms_norm_bf16<<<rows, threads, 0, stream>>>(
