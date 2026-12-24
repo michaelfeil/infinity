@@ -13,6 +13,7 @@ from infinity_emb.transformer.quantization.interface import quant_embedding_deco
 from infinity_emb.transformer.utils_optimum import (
     cls_token_pooling,
     device_to_onnx,
+    get_max_input_length,
     get_onnx_files,
     mean_pooling,
     normalize,
@@ -70,12 +71,13 @@ class OptimumEmbedder(BaseEmbedder):
             trust_remote_code=engine_args.trust_remote_code,
         )
         self._infinity_tokenizer = copy.deepcopy(self.tokenizer)
+        self._max_length = get_max_input_length(self.tokenizer, self.config)
         self.engine_args = engine_args
 
     def encode_pre(self, sentences: list[str]) -> dict[str, np.ndarray]:
         encoded = self.tokenizer(
             sentences,
-            max_length=self.config.max_position_embeddings,
+            max_length=self._max_length,
             padding=True,
             truncation="longest_first",
             return_tensors="np",
