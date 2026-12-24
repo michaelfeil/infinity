@@ -10,7 +10,7 @@ import numpy as np
 from infinity_emb._optional_imports import CHECK_TORCH, CHECK_TRANSFORMERS
 from infinity_emb.args import EngineArgs
 from infinity_emb.primitives import AudioInputType
-from infinity_emb.transformer.abstract import BaseAudioEmbedModel
+from infinity_emb.transformer.abstract import BaseAudioEmbedModel, resolve_text_max_length
 from infinity_emb.transformer.quantization.interface import quant_embedding_decorator
 
 if TYPE_CHECKING:
@@ -53,15 +53,9 @@ class TorchAudioModel(BaseAudioEmbedModel):
         assert hasattr(
             self.model, "get_audio_features"
         ), f"AutoModel of {engine_args.model_name_or_path} does not have get_audio_features method"
-        self.max_length = None
-        if hasattr(self.model.config, "max_length"):
-            self.max_length = self.model.config.max_length
-        elif hasattr(self.model.config, "max_position_embeddings"):
-            self.max_length = self.model.config.max_position_embeddings
-        elif hasattr(self.model.config, "text_config") and hasattr(
-            self.model.config.text_config, "max_length"
-        ):
-            self.max_length = self.model.config.text_config.max_length
+        self.max_length = resolve_text_max_length(
+            self.model.config, getattr(self.processor, "tokenizer", None)
+        )
         self._sampling_rate = self.processor.feature_extractor.sampling_rate
 
     @property
@@ -142,6 +136,6 @@ class TorchAudioModel(BaseAudioEmbedModel):
             text=text_list,
             truncation=True,
             max_length=self.max_length,
-            padding="max_length",
+            padding=False,
         )
         return [len(t) for t in preprocessed["input_ids"]]

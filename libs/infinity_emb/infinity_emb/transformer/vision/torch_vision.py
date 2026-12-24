@@ -15,7 +15,7 @@ from infinity_emb._optional_imports import (
 )
 from infinity_emb.args import EngineArgs
 from infinity_emb.primitives import Device, Dtype
-from infinity_emb.transformer.abstract import BaseTIMM
+from infinity_emb.transformer.abstract import BaseTIMM, resolve_text_max_length
 from infinity_emb.transformer.quantization.interface import (
     quant_embedding_decorator,
     quant_interface,
@@ -124,15 +124,9 @@ class TIMM(BaseTIMM):
                 self.model.vision_model = torch.compile(self.model.vision_model, dynamic=True)
                 self.model.text_model = torch.compile(self.model.text_model, dynamic=True)
 
-        self.max_length = None
-        if hasattr(self.model.config, "max_length"):
-            self.max_length = self.model.config.max_length
-        elif hasattr(self.model.config, "max_position_embeddings"):
-            self.max_length = self.model.config.max_position_embeddings
-        elif hasattr(self.model.config, "text_config") and hasattr(
-            self.model.config.text_config, "max_length"
-        ):
-            self.max_length = self.model.config.text_config.max_length
+        self.max_length = resolve_text_max_length(
+            self.model.config, getattr(self.processor, "tokenizer", None)
+        )
 
     def encode_pre(self, sentences_or_images: list[Union[str, "ImageClass"]]):
         # return input_tuples

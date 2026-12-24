@@ -4,7 +4,7 @@
 import random
 from abc import ABC, abstractmethod
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 from infinity_emb._optional_imports import CHECK_PIL  # , CHECK_SOUNDFILE
 from infinity_emb.primitives import (
@@ -39,6 +39,23 @@ if CHECK_PIL.is_available:
 
 # if CHECK_SOUNDFILE:
 #     import soundfile as sf
+
+
+def resolve_text_max_length(config: Any, tokenizer: Any = None) -> Optional[int]:
+    """Maximum number of tokens the text tower of a multimodal model accepts.
+
+    `config.max_length` is not used: every `PretrainedConfig` carries it as a
+    generation default of 20, which is unrelated to the text encoder.
+    """
+    model_max_length = getattr(tokenizer, "model_max_length", None)
+    # tokenizers without a configured limit report a huge sentinel (int(1e30))
+    if isinstance(model_max_length, int) and 0 < model_max_length < 1_000_000:
+        return model_max_length
+    text_config = getattr(config, "text_config", None) or config
+    max_position_embeddings = getattr(text_config, "max_position_embeddings", None)
+    if isinstance(max_position_embeddings, int) and max_position_embeddings > 0:
+        return max_position_embeddings
+    return None
 
 
 class BaseTransformer(ABC):  # Inherit from ABC(Abstract base class)

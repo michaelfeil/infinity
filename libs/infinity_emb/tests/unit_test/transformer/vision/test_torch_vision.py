@@ -121,3 +121,28 @@ if __name__ == "__main__":
         [requests.get(pytest.IMAGE_SAMPLE_URL, stream=True)], "google/siglip-so400m-patch14-384"
     )  # type: ignore
     test_colpali("auto", [requests.get(pytest.IMAGE_SAMPLE_URL, stream=True)])  # type: ignore
+
+
+def test_clip_text_longer_than_20_tokens():
+    """CLIP text towers take 77 tokens. Captions that only differ after the
+    20th token must not collapse to the same embedding."""
+    model_name = pytest.DEFAULT_IMAGE_MODEL
+    model = TIMM(engine_args=EngineArgs(model_name_or_path=model_name, device="cpu"))
+    prefix = (
+        "a photo of a small brown dog sitting on a red couch in a living room next to a window, "
+    )
+    texts = [prefix + "in the morning sun", prefix + "at night under a lamp"]
+
+    embeddings = model.encode_post(model.encode_core(model.encode_pre(texts)))
+
+    reference = AutoModel.from_pretrained(model_name).eval()
+    processor = AutoProcessor.from_pretrained(model_name)
+    with torch.no_grad():
+        expected = reference.get_text_features(
+            **processor(text=texts, return_tensors="pt", padding=True, truncation=True)
+        )
+    expected = torch.nn.functional.normalize(expected, dim=-1)
+
+    torch.testing.assert_close(torch.tensor(np.stack(embeddings)), expected, rtol=0, atol=1e-4)
+    assert not np.allclose(embeddings[0], embeddings[1])
+    assert model.max_length == 77
