@@ -7,16 +7,15 @@ import numpy as np
 
 from infinity_emb._optional_imports import CHECK_ONNXRUNTIME, CHECK_TRANSFORMERS
 from infinity_emb.args import EngineArgs
-from infinity_emb.primitives import EmbeddingReturnType, PoolingMethod
+from infinity_emb.primitives import EmbeddingReturnType
 from infinity_emb.transformer.abstract import BaseEmbedder
 from infinity_emb.transformer.quantization.interface import quant_embedding_decorator
 from infinity_emb.transformer.utils_optimum import (
-    cls_token_pooling,
     device_to_onnx,
     get_onnx_files,
-    mean_pooling,
     normalize,
     optimize_model,
+    select_pooling,
 )
 
 if CHECK_ONNXRUNTIME.is_available:
@@ -44,8 +43,10 @@ class OptimumEmbedder(BaseEmbedder):
             prefer_quantized=("cpu" in provider.lower() or "openvino" in provider.lower()) and not engine_args.onnx_do_not_prefer_quantized,
         )
 
-        self.pooling = (
-            mean_pooling if engine_args.pooling_method == PoolingMethod.mean else cls_token_pooling
+        self.pooling = select_pooling(
+            engine_args.model_name_or_path,
+            engine_args.pooling_method,
+            revision=engine_args.revision,
         )
 
         self.model = optimize_model(
