@@ -3696,7 +3696,7 @@ mod decompression_tests {
     }
 
     #[tokio::test]
-    async fn limits_compressed_and_decompressed_bodies() {
+    async fn enforces_limits_and_rejects_unsupported_encodings() {
         let small = br#"{"a":1}"#;
         let compressed = zstd::stream::encode_all(small.as_slice(), 0).unwrap();
         let compressed_limit = small.len() + 1;
@@ -3714,10 +3714,7 @@ mod decompression_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
 
-    #[tokio::test]
-    async fn rejects_unsupported_encodings() {
         let unsupported = app(1024)
             .oneshot(request("gzip", b"ignored".to_vec()))
             .await
