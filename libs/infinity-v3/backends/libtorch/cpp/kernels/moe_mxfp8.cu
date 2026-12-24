@@ -3,6 +3,7 @@
 /// Persistent SM100 MXFP8 routed-expert execution for Gemma4 MoE.
 
 #include "kernels/moe_mxfp8.h"
+#include "kernels/gemma_score.h"
 
 #include "kernels/gemma_moe_mxfp8_grouped_sm100.h"
 #include "kernels/moe_symbols.h"
@@ -236,7 +237,8 @@ size_t GemmaMoeMxfp8::workspace_bytes(int64_t tokens) const {
 
 at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
                                   const at::Tensor& logits,
-                                  const at::Tensor& expert_scales) const {
+                                  const at::Tensor& expert_scales,
+                                  const GemmaMoeEpilogue* epilogue) const {
   TORCH_CHECK(defined() && input.is_cuda() && input.dim() == 2 && input.is_contiguous() &&
                   input.scalar_type() == at::kBFloat16 && input.size(1) == hidden_,
               "Gemma MoE MXFP8 input must be contiguous CUDA BF16 [tokens,hidden]");
@@ -254,14 +256,15 @@ at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
   TORCH_CHECK(tokens <= INT_MAX / kTopK, "Gemma MoE MXFP8 token count exceeds the routing limit");
   const auto bytes = workspace_bytes(tokens);
   auto scratch = at::empty({static_cast<int64_t>(bytes)}, input.options().dtype(at::kByte));
-  return forward(input, logits, expert_scales, scratch.data_ptr(), bytes);
+  return forward(input, logits, expert_scales, scratch.data_ptr(), bytes, epilogue);
 }
 
 at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
                                   const at::Tensor& logits,
                                   const at::Tensor& expert_scales,
                                   void* scratch,
-                                  size_t scratch_bytes) const {
+                                  size_t scratch_bytes,
+                                  const GemmaMoeEpilogue* epilogue) const {
   TORCH_CHECK(defined() && input.is_cuda() && input.dim() == 2 && input.is_contiguous() &&
                   input.scalar_type() == at::kBFloat16 && input.size(1) == hidden_,
               "Gemma MoE MXFP8 input must be contiguous CUDA BF16 [tokens,hidden]");
@@ -277,6 +280,8 @@ at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
   if (tokens == 0)
     return at::empty_like(input);
   TORCH_CHECK(tokens <= INT_MAX / kTopK, "Gemma MoE MXFP8 token count exceeds the routing limit");
+  TORCH_CHECK(!epilogue || gemma4_moe_epilogue_supported(input, *epilogue),
+              "Invalid Gemma MoE MXFP8 fused epilogue operands");
   const auto capacity = capacity_rows(tokens, experts_);
   const auto required = required_bytes(tokens, capacity, hidden_, intermediate_, experts_);
   TORCH_CHECK(scratch && scratch_bytes >= required,
@@ -375,6 +380,10 @@ at::Tensor GemmaMoeMxfp8::forward(const at::Tensor& input,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   auto output = at::empty_like(input);
+  if (epilogue) {
+    gemma4_moe_expert_epilogue_cuda(output, b.expert_output, b.mapping, b.weights, *epilogue);
+    return output;
+  }
   if (hidden_ % 8 == 0 && (reinterpret_cast<uintptr_t>(output.const_data_ptr()) & 15) == 0) {
     gemma4_moe_combine_vec8<<<static_cast<unsigned>((tokens * (hidden_ / 8) + 255) / 256),
                               256,

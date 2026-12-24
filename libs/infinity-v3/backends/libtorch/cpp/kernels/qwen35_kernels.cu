@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The included Candle kernels retain their MIT notices. This wrapper dispatches
 // those native packed kernels on LibTorch's current stream, without Python.
+#include "kernels/gemma_rms_reference.cuh"
 #include "kernels/flashinfer_gdn.h"
 #include "kernels/fp8_quant_pair.cuh"
 #include "kernels/qwen35_kernels.h"
@@ -237,22 +238,22 @@ infinity_gemma_rms_norm_reference_impl(const __nv_bfloat16* x,
     float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
     for (unsigned int col = threadIdx.x; col < width; col += logical_threads) {
       float v = __bfloat162float(x[base + col]);
-      p0 += v * v;
+      p0 = __fmaf_rn(v, v, p0);
     }
     if (lanes > 1) {
       for (unsigned int col = threadIdx.x + blockDim.x; col < width; col += logical_threads) {
         float v = __bfloat162float(x[base + col]);
-        p1 += v * v;
+        p1 = __fmaf_rn(v, v, p1);
       }
     }
     if (lanes > 2) {
       for (unsigned int col = threadIdx.x + 2 * blockDim.x; col < width; col += logical_threads) {
         float v = __bfloat162float(x[base + col]);
-        p2 += v * v;
+        p2 = __fmaf_rn(v, v, p2);
       }
       for (unsigned int col = threadIdx.x + 3 * blockDim.x; col < width; col += logical_threads) {
         float v = __bfloat162float(x[base + col]);
-        p3 += v * v;
+        p3 = __fmaf_rn(v, v, p3);
       }
     }
     if (lanes == 4) {
@@ -266,30 +267,11 @@ infinity_gemma_rms_norm_reference_impl(const __nv_bfloat16* x,
   } else {
     for (unsigned int col = threadIdx.x; col < width; col += blockDim.x) {
       float v = __bfloat162float(x[base + col]);
-      sum += v * v;
+      sum = __fmaf_rn(v, v, sum);
     }
   }
   sums[threadIdx.x] = sum;
-  for (unsigned int stride = blockDim.x / 2; stride >= 32; stride >>= 1) {
-    __syncthreads();
-    if (threadIdx.x < stride)
-      sums[threadIdx.x] += sums[threadIdx.x + stride];
-  }
-  // Finish the same reduction tree within the first warp.
-  if (threadIdx.x < 32) {
-    sum = sums[threadIdx.x];
-    const unsigned int mask = __activemask();
-    for (unsigned int stride = blockDim.x < 32 ? blockDim.x / 2 : 16; stride; stride >>= 1) {
-      float other = __shfl_down_sync(mask, sum, stride);
-      if (threadIdx.x < stride)
-        sum += other;
-    }
-    if (threadIdx.x == 0) {
-      float mean = __fmul_rn(sum, static_cast<float>(1.0 / static_cast<double>(width)));
-      sums[0] = sqrtf(__fadd_rn(mean, eps));
-    }
-  }
-  __syncthreads();
+  gemma_rms_reference_reduce(sums, blockDim.x, width, eps);
   for (unsigned int col = threadIdx.x; col < width; col += blockDim.x) {
     float normalized = __bfloat162float(x[base + col]) / sums[0];
     if constexpr (RESIDUAL) {

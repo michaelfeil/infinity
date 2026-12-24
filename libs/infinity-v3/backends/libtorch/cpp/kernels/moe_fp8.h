@@ -8,6 +8,8 @@
 #include <cstdint>
 
 namespace infinity {
+struct GemmaMoeEpilogue;
+
 /// Owns the one-time E4M3 expert-weight preparation for a routed Gemma MoE
 /// layer. Forward calls reuse the cached matrices/scales and keep every routing
 /// count, offset, row map and packed row on the device.
@@ -45,8 +47,10 @@ public:
   /// exact BF16 GeGLU, grouped FP8 down with FP32 output, and the existing
   /// weighted combine. Allocates the device-only scratch for the call.
   /// Requires a prepared provider and valid operands; unsupported calls throw.
-  at::Tensor
-  forward(const at::Tensor& input, const at::Tensor& logits, const at::Tensor& expert_scales) const;
+  at::Tensor forward(const at::Tensor& input,
+                     const at::Tensor& logits,
+                     const at::Tensor& expert_scales,
+                     const GemmaMoeEpilogue* epilogue = nullptr) const;
 
   /// Same execution with caller-owned scratch; useful for graph capture and
   /// reuse of an existing MoE workspace.
@@ -54,7 +58,8 @@ public:
                      const at::Tensor& logits,
                      const at::Tensor& expert_scales,
                      void* scratch,
-                     size_t scratch_bytes) const;
+                     size_t scratch_bytes,
+                     const GemmaMoeEpilogue* epilogue = nullptr) const;
 
 private:
   at::Tensor gate_up_;
