@@ -29,9 +29,43 @@ if TYPE_CHECKING:
 if CHECK_TORCH.is_available:
     import torch
 if CHECK_TRANSFORMERS.is_available:
-    from transformers import AutoConfig, AutoModel, AutoProcessor  # type: ignore
+    from transformers import (  # type: ignore
+        AutoConfig,
+        AutoImageProcessor,
+        AutoModel,
+        AutoProcessor,
+        AutoTokenizer,
+    )
 if CHECK_PIL.is_available:
     from PIL import Image
+
+
+class _TensorList(list):
+    """Per-image tensors of different shapes (variable-resolution processors), movable as one."""
+
+    def to(self, *args, **kwargs) -> "_TensorList":
+        return _TensorList(t.to(*args, **kwargs) for t in self)
+
+
+class _TextImageProcessor:
+    """Tokenizer plus image processor, for checkpoints that ship the two without a processor."""
+
+    def __init__(self, tokenizer: Any, image_processor: Any):
+        self.tokenizer = tokenizer
+        self.image_processor = image_processor
+
+    def __call__(self, text=None, images=None, return_tensors=None, **text_kwargs) -> dict:
+        out: dict[str, Any] = {}
+        if text is not None:
+            out.update(self.tokenizer(text, return_tensors=return_tensors, **text_kwargs))
+        if images is not None:
+            pixel_values = self.image_processor(images, return_tensors=return_tensors)[
+                "pixel_values"
+            ]
+            if isinstance(pixel_values, (list, tuple)):
+                pixel_values = _TensorList(pixel_values)
+            out["pixel_values"] = pixel_values
+        return out
 
 
 class TIMM(BaseTIMM):
@@ -46,7 +80,8 @@ class TIMM(BaseTIMM):
             trust_remote_code=engine_args.trust_remote_code,
         )
         config = AutoConfig.from_pretrained(**base_config)
-        self.is_colipali = config.architectures[0] in IMAGE_COL_MODELS
+        architectures = getattr(config, "architectures", None) or []
+        self.is_colipali = bool(architectures) and architectures[0] in IMAGE_COL_MODELS
         self.mock_image = Image.new("RGB", (128, 128), color="black")
 
         extra_model_args = dict(**base_config)
@@ -102,6 +137,11 @@ class TIMM(BaseTIMM):
             self.processor = AutoProcessor.from_pretrained(
                 **extra_processor_args,
             )
+            if not hasattr(self.processor, "image_processor"):
+                self.processor = _TextImageProcessor(
+                    AutoTokenizer.from_pretrained(**extra_processor_args),
+                    AutoImageProcessor.from_pretrained(**extra_processor_args),
+                )
             assert hasattr(
                 self.model, "get_text_features"
             ), f"AutoModel of {engine_args.model_name_or_path} does not have get_text_features method"
@@ -116,6 +156,14 @@ class TIMM(BaseTIMM):
         if engine_args.dtype in (Dtype.int8, Dtype.fp8):
             self.model = quant_interface(self.model, engine_args.dtype, device=device)
         self.engine_args = engine_args
+
+        # model.dtype reports the first parameter, which can be an fp32 scalar
+        # (a contrastive logit_scale) beside bf16/fp16 towers; cast pixels to
+        # the vision tower's own dtype instead.
+        vision = getattr(self.model, "vision_model", self.model)
+        self._pixel_dtype = next(
+            (p.dtype for p in vision.parameters() if p.is_floating_point()), self.model.dtype
+        )
 
         if engine_args.compile:
             if self.is_colipali:
@@ -212,7 +260,7 @@ class TIMM(BaseTIMM):
                     )
                 if "pixel_values" in features:
                     image_embeds: "Tensor" = self.model.get_image_features(  # type: ignore
-                        pixel_values=features.get("pixel_values").to(self.model.dtype),  # type: ignore
+                        pixel_values=features.get("pixel_values").to(self._pixel_dtype),  # type: ignore
                         # requires float32 or float16 or bfloat16
                     )
         return text_embeds, image_embeds, type_is_img  # type: ignore
