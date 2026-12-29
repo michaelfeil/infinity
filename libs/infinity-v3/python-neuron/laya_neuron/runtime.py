@@ -106,7 +106,7 @@ class BucketedRunner:
         return {"answers": answers}
 
 
-def pack_sequences(seqs, L, R=None, S=None, K=16, pad_id=0):
+def pack_sequences(seqs, L, R=None, S=None, K=16, pad_id=0, max_q_per_row=None):
     """Pack question sequences into rows of length L (first-fit decreasing; no sequence is split).
 
     seqs: list of dicts {"ids": [int], "markers": [int] (relative to the sequence start), "qtype": int}.
@@ -114,6 +114,7 @@ def pack_sequences(seqs, L, R=None, S=None, K=16, pad_id=0):
     slot_pos [R,S], q_cls_slot [Q], q_mk_slot [Q,K], marker_mask [Q,K]) with Q = len(seqs) (+ padding questions
     if R/S/K buckets require none -- Q is exact); order[i] = index of seqs[i] in the outputs (identity).
     R / S default to what is needed; pass bucket sizes to get static shapes (extra rows are pure padding).
+    max_q_per_row caps the sequences per row (static question / slot capacities assume it); None: no cap.
     """
     idx = sorted(range(len(seqs)), key=lambda i: -len(seqs[i]["ids"]))
     rows, fill = [], []
@@ -121,7 +122,7 @@ def pack_sequences(seqs, L, R=None, S=None, K=16, pad_id=0):
         n = len(seqs[i]["ids"])
         assert n <= L, (n, L)
         for r in range(len(rows)):
-            if fill[r] + n <= L:
+            if fill[r] + n <= L and (max_q_per_row is None or len(rows[r]) < max_q_per_row):
                 rows[r].append(i); fill[r] += n
                 break
         else:

@@ -65,6 +65,7 @@ class NeuronLayaExecutor:
         from laya_neuron.model import LayerwiseForward, NeuronDecisionForward
 
         self.torch = torch
+        self.device = "neuron"
         for k, v in (("cache_size_limit", 256), ("recompile_limit", 256), ("accumulated_cache_size_limit", 4096)):
             if hasattr(dyn.config, k):
                 setattr(dyn.config, k, max(getattr(dyn.config, k), v))
@@ -136,12 +137,18 @@ class NeuronLayaExecutor:
         from laya_neuron.runtime import pack_sequences
         kneed = max((len(s["markers"]) for s in seqs), default=1)
         K = self.kmax_bucket if kneed <= self.kmax_bucket else 128
-        t, rows = pack_sequences(seqs, L, R=R, K=K, pad_id=self.pad_id)
+        t, rows = pack_sequences(seqs, L, R=R, K=K, pad_id=self.pad_id, max_q_per_row=self._q_per_row(L))
         return t, rows, K
+
+    @staticmethod
+    def _q_per_row(L):
+        """Questions per packed row that the static shapes hold. Packing enforces it, so short questions (an empty
+        state gives ~20 tokens) take more rows instead of overflowing the question / slot capacity."""
+        return max(1, L // _MIN_TOKENS_PER_Q)
 
     def _caps(self, L, Rp, K):
         """Static slot / question capacity for (L, R, K)."""
-        q_per_row = max(1, L // _MIN_TOKENS_PER_Q)
+        q_per_row = self._q_per_row(L)
         Qp = Rp * q_per_row
         Sp = min(q_per_row * (1 + K), L)  # every slot is a distinct token of the row
         return Sp, Qp
@@ -173,8 +180,8 @@ class NeuronLayaExecutor:
         if _TIMING:
             _TIMES["host_pack_s"] += t1 - _tp0
         with torch.no_grad():
-            lo, act = self.forward.forward_packed(*[x.to("neuron") for x in (ids2, seg2, pos2, qt2, slot2, qc2,
-                                                                                  qm2, mm2)])
+            lo, act = self.forward.forward_packed(*[x.to(self.device) for x in (ids2, seg2, pos2, qt2, slot2, qc2,
+                                                                                   qm2, mm2)])
             lo_c, act_c = lo[:Q].float().cpu().numpy(), torch.softmax(act[:Q].float(), -1).cpu().numpy()
         t2 = _time.perf_counter()
         if _TIMING:
@@ -239,11 +246,12 @@ class NeuronLayaExecutor:
         """First-fit-decreasing rows of L, cut into forwards of at most rows[L] rows (and the question cap).
         Returns ([(L, chunk)], estimated cost)."""
         qcap = self._caps(L, self.rows[L], 16)[1]
+        qrow = self._q_per_row(L)
         rows, fill = [], []
         for it in sorted(items, key=lambda x: -len(x[1]["ids"])):
             n = len(it[1]["ids"])
             for r in range(len(rows)):
-                if fill[r] + n <= L:
+                if fill[r] + n <= L and len(rows[r]) < qrow:
                     rows[r].append(it); fill[r] += n
                     break
             else:
@@ -298,7 +306,7 @@ class NeuronLayaExecutor:
 
     def _emit(self, chunk, L, out, counts, width):
         from laya_neuron.runtime import pack_sequences
-        _, rows = pack_sequences([s for _, s in chunk], L, K=128)
+        _, rows = pack_sequences([s for _, s in chunk], L, K=128, max_q_per_row=self._q_per_row(L))
         if len(rows) > self.rows[L] and len(chunk) > 1:  # did not fit the largest compiled R: split
             half = len(chunk) // 2
             self._emit(chunk[:half], L, out, counts, width)
