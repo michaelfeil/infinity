@@ -33,7 +33,9 @@ build the head-pair layout of the row-tiled QK^T. The gte lane permutation (attn
 its feature-major RoPE is cheap, but it needs 4 per-head copies per head into a K = 65 per-head layout (48 copies per
 pass at 12 heads) and gives up the head-pair row tiling and kb_accum; it also needs one table for all rows.
 
-Per launch-grid program (B / programs sequences), per sequence (nt = L / 128 token tiles):
+Per launch-grid program (B / programs sequences), per sequence (nt = L / 128 token tiles). The sequences are
+software-pipelined: the front half (load, LN, projection, RoPE) of sequence i + 1 is issued before the back half
+(attention, o_proj, residual) of sequence i, so TensorE has projection work while RoPE / softmax run:
   x rows [128, nt, H] (kept for the residual); LN: bn_stats / bn_aggr per tile, one rsqrt per sequence,
   u = (x - mean) * g (fp32, Vector) * rstd -> bf16 (ScalarE); u^T [128, H/128, L] by DMA transpose.
   qkv [128, nt, 3H] bf16 = per token tile, per 512-column chunk, sum over H/128 tiles (PSUM eviction alternates
@@ -84,6 +86,12 @@ ROPE_HALF = D // 2
 QSCALE = 0.125
 KB_NEG = -32768.0
 _FP32_MIN = float(np.finfo(np.float32).min)
+# Software-pipeline lookahead in sequences (INFINITY_NEURON_MB_PIPE, trace-time): the front half of the next N
+# sequences is issued before sequence i's back half. 1 (default) is 7 % faster at 128 tokens and 3 % at 256 / 512;
+# 2 gains 1.4 % more at 128 but loses at 512 (more live SBUF); 0 restores the sequential order. The NKI trace cache
+# (NKI_ENABLE_TRACE_CACHE, on by default under torch-neuronx) does not key on this setting: set
+# NKI_ENABLE_TRACE_CACHE=0 or clear /var/tmp/nki-trace-cache-uid* when changing it.
+_PIPE = int(__import__("os").environ.get("INFINITY_NEURON_MB_PIPE", "1"))
 
 
 def kernel_assert(condition, error_text):
@@ -198,11 +206,18 @@ def _body(x_hbm, g_hbm, wqkv_hbm, wo_hbm, cos_hbm, sin_hbm, msk_hbm, eps, ln, sl
         ones = nl.ndarray((P, P), dtype=dt, buffer=nl.sbuf)
         nisa.memset(dst=ones, value=1.0)
 
-    ck = swk = cq = swq = None
-    for bi in range(Bp):
+    tabs = {}
+
+    def front(bi):
+        """Per-sequence load, pre-LN, u^T, fused projection and RoPE; returns what the back half reads."""
         r = pid * Bp + bi
         row0 = r * L
-
+        ck = tabs.get('ck')
+        swk = tabs.get('swk')
+        cq = tabs.get('cq')
+        swq = tabs.get('swq')
+        bt = None
+        kbt = None
         # ---------------- RoPE tables: ck = cos, swk = half-swapped sin, cq / swq = * 1/8 ----------------
         if bi == 0 or n_tab == B:
             t0 = r * L * D if n_tab == B else 0
@@ -275,7 +290,17 @@ def _body(x_hbm, g_hbm, wqkv_hbm, wo_hbm, cos_hbm, sin_hbm, msk_hbm, eps, ln, sl
         for t in range(nt):
             _rope_qkv(qkv, t, 0, cq, swq, qr, NH, nisa.engine.gpsimd)
             _rope_qkv(qkv, t, H, ck, swk, kr, NH, nisa.engine.vector)
+        tabs['ck'] = ck
+        tabs['swk'] = swk
+        tabs['cq'] = cq
+        tabs['swq'] = swq
+        return (xr, qkv, qr, kr, bt, kbt)
 
+    def back(bi, st):
+        """Per-sequence attention, o_proj and residual for the tensors front(bi) produced."""
+        r = pid * Bp + bi
+        row0 = r * L
+        xr, qkv, qr, kr, bt, kbt = st
         # ---------------- attention per head group -> o [128, nt*H] bf16 ----------------
         o_sb = nl.ndarray((P, nt * H), dtype=dt, buffer=nl.sbuf)
         for gi in range(NG):
@@ -397,6 +422,21 @@ def _body(x_hbm, g_hbm, wqkv_hbm, wo_hbm, cos_hbm, sin_hbm, msk_hbm, eps, ln, sl
                                    accumulate=(kt > 0))
                 nisa.tensor_tensor(dst=y_sb[:, k0:k0 + nk], data1=po[:, 0:nk], data2=xr[:, t, k0:k0 + nk], op=nl.add)
             nisa.dma_copy(dst=y_hbm[nl.ds(row0 + t * P, P), 0:H], src=y_sb)
+
+    if _PIPE and Bp > 1:
+        # software pipeline over this program's sequences: the front half (load / LN / projection / RoPE) of the next
+        # _PIPE sequences is traced before sequence i's back half (attention / o_proj / residual), so the engines
+        # have independent work while RoPE or the softmax runs (same instructions and numerics, different order)
+        depth = min(_PIPE, Bp - 1)
+        ready = [front(j) for j in range(depth)]
+        for bi in range(Bp):
+            if bi + depth < Bp:
+                ready.append(front(bi + depth))
+            back(bi, ready[0])
+            ready = ready[1:]
+    else:
+        for bi in range(Bp):
+            back(bi, front(bi))
 
     return y_hbm
 

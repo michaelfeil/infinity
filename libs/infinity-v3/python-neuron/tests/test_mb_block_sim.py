@@ -7,7 +7,7 @@ mb_block_global_kernel / mb_block_sliding_kernel (ModernBERT pre-LN attention ha
 rotate-half RoPE -> masked softmax attention -> Wo -> + x) vs a numpy fp32 reference with the kernel's bf16 roundings
 (u, qkv, rotated q / k, P, o, y). Small shapes: H = 256 (4 heads of 64), L in {128, 256, 384, 512}, right padding (incl.
 a 1-token row), global (key bias) and sliding (window radius 64 and 16, padding), layer-0 no-LN flag, per-row and
-shared cos / sin tables, launch grid 2, negative controls (mask / window dropped). MB_FULL=1 adds H = 768 (12 heads)
+shared cos / sin tables, launch grid 2, the sequence software pipeline (depth 1 / 2), negative controls (mask / window dropped). MB_FULL=1 adds H = 768 (12 heads)
 at L = 512 for both layer types.
 Errors are measured on real (non-padding) query rows.
 
@@ -182,6 +182,24 @@ class MbBlockSimTest(unittest.TestCase):
             ref = reference(x, wqkv, wo, g, cos, sin, lengths, L, 1, radius)
             out = run(x, wqkv, wo, g, cos, sin, lengths, L, 1, radius, grid=2)
             self.check("grid=2 radius=%s" % radius, out, ref, lengths, L)
+
+    def test_pipelined_sequences(self):
+        """The default software pipeline (front of sequence i + 1 before back of i) on several sequences per program,
+        including a ragged last sequence and a 2-program grid with 2 sequences each; depth 2 too."""
+        H, L = 256, 128
+        cases = ((None, [128, 90, 128, 33], 1), (64, [128, 90, 128, 33], 2), (None, [128, 7, 64], 1))
+        for radius, lengths, grid in cases:
+            x, wqkv, wo, g = make(H, len(lengths), L, seed=51 + len(lengths) + (radius or 0))
+            cos, sin = rope_tables(L, 10000.0 if radius else 160000.0)
+            ref = reference(x, wqkv, wo, g, cos, sin, lengths, L, 1, radius)
+            for depth in (1, 2):
+                old = A._PIPE
+                A._PIPE = depth
+                try:
+                    out = run(x, wqkv, wo, g, cos, sin, lengths, L, 1, radius, grid=grid if grid > 1 else None)
+                finally:
+                    A._PIPE = old
+                self.check("pipe=%d grid=%d radius=%s len=%s" % (depth, grid, radius, lengths), out, ref, lengths, L)
 
     def test_masks_are_applied(self):
         """Negative controls: the global result must differ from an unmasked one on a padded row, and the sliding
