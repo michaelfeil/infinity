@@ -1,12 +1,13 @@
 //! Local protocol for two fresh copies of the same Rust executable.
 use super::transport_error;
-use crate::batch::PackedInputs;
+use crate::batch::{DecisionArrays, PackedInputs, DECISION_COLUMNS};
 use bytemuck::{cast_slice, Pod};
 use infinity_v3_backend_core::{
     result_memory::{global_pool, ResultLease},
-    BackendError, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
+    BackendError, DecisionOutput, Embedding, Embeddings, ModelType, Predictions, ServingLimits,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::borrow::Cow;
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ const ERROR: u32 = 1;
 const PROBE: u32 = 2;
 const EMBED: u32 = 3;
 const PREDICT: u32 = 4;
+const DECIDE: u32 = 5;
 const POOLED: u32 = 0;
 const ALL_TOKENS: u32 = 1;
 
@@ -41,6 +43,9 @@ pub(super) enum Request<'a> {
     Embed(PackedInputs<'a>),
     #[serde(skip)]
     Predict(PackedInputs<'a>),
+    /// Packed batch followed by the decision columns as i64 arrays.
+    #[serde(skip)]
+    Decide(PackedInputs<'a>, Box<Cow<'a, DecisionArrays>>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +56,8 @@ pub(super) enum Response {
     Embeddings(Embeddings),
     #[serde(skip)]
     Predictions(Predictions),
+    #[serde(skip)]
+    Decisions(Vec<DecisionOutput>),
 }
 
 enum Part<'a> {
@@ -206,6 +213,23 @@ impl<'a> Reader<'a> {
         Ok((id, rows))
     }
 
+    /// i64 arrays are only 4-byte aligned in the frame, so they are copied out.
+    fn i64_array(&mut self) -> Result<Vec<i64>, BackendError> {
+        let count = self.count()?;
+        let bytes = count
+            .checked_mul(size_of::<i64>())
+            .ok_or_else(|| transport_error("invalid IPC array count"))
+            .and_then(|size| self.take(size))?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).map_err(transport_error)?;
+        for chunk in bytes.chunks_exact(size_of::<i64>()) {
+            values.push(i64::from_ne_bytes(
+                chunk.try_into().map_err(transport_error)?,
+            ));
+        }
+        Ok(values)
+    }
+
     fn float_row(&mut self) -> Result<Vec<f32>, BackendError> {
         let row = self.array()?;
         let mut values = Vec::new();
@@ -232,10 +256,11 @@ impl<'a> Reader<'a> {
 
 impl<'a> Request<'a> {
     pub(super) fn encode(&self) -> Result<Frame<'_>, BackendError> {
-        let (tag, batch) = match self {
-            Self::Probe(batch) => (PROBE, batch),
-            Self::Embed(batch) => (EMBED, batch),
-            Self::Predict(batch) => (PREDICT, batch),
+        let (tag, batch, decision) = match self {
+            Self::Probe(batch) => (PROBE, batch, None),
+            Self::Embed(batch) => (EMBED, batch, None),
+            Self::Predict(batch) => (PREDICT, batch, None),
+            Self::Decide(batch, arrays) => (DECIDE, batch, Some(&***arrays)),
             _ => return Frame::control(CONTROL, MAX_REQUEST_BYTES, self),
         };
         let mut frame = Frame::new(tag, MAX_REQUEST_BYTES);
@@ -248,6 +273,11 @@ impl<'a> Request<'a> {
             batch.raw_indices,
         ] {
             frame.array(array)?;
+        }
+        if let Some(arrays) = decision {
+            for (_, column) in arrays.columns() {
+                frame.array(column)?;
+            }
         }
         Ok(frame)
     }
@@ -266,6 +296,15 @@ impl<'a> Request<'a> {
             pooled_indices: reader.array()?,
             raw_indices: reader.array()?,
         };
+        if tag == DECIDE {
+            let mut columns: [Vec<i64>; DECISION_COLUMNS] = Default::default();
+            for column in &mut columns {
+                *column = reader.i64_array()?;
+            }
+            reader.finish()?;
+            let arrays = DecisionArrays::from_columns(columns);
+            return Ok(Self::Decide(batch, Box::new(Cow::Owned(arrays))));
+        }
         reader.finish()?;
         match tag {
             PROBE => Ok(Self::Probe(batch)),
@@ -304,6 +343,16 @@ pub(super) fn encode_result(
             }
             Ok(frame)
         }
+        Ok(Response::Decisions(values)) => {
+            // Per sequence: the logits array, then a one-element action probability array.
+            let mut frame = Frame::new(DECIDE, MAX_RESPONSE_BYTES);
+            frame.count(values.len())?;
+            for value in values {
+                frame.array(value.logits.as_slice())?;
+                frame.array(std::slice::from_ref(&value.action_probability))?;
+            }
+            Ok(frame)
+        }
         Ok(control) => Frame::control(CONTROL, MAX_RESPONSE_BYTES, control),
     }
 }
@@ -323,6 +372,7 @@ impl Response {
             CONTROL => return wire.control(),
             ERROR => return Err(wire.control()?),
             EMBED | PREDICT => {}
+            DECIDE => return Self::decode_decisions(wire, reserve),
             _ => return Err(transport_error("unknown IPC response")),
         }
         let count = wire.count()?;
@@ -365,6 +415,42 @@ impl Response {
             result.memory = memory;
             Ok(Self::Predictions(result))
         }
+    }
+
+    fn decode_decisions(
+        mut wire: Reader<'_>,
+        reserve: impl FnOnce(usize) -> Result<ResultLease, BackendError>,
+    ) -> Result<Self, BackendError> {
+        let count = wire.count()?;
+        // Validate the frame and admit the logits before allocating any rows.
+        let mut scan = Reader(wire.0);
+        let mut size = 0usize;
+        for _ in 0..count {
+            size = size
+                .checked_add(std::mem::size_of_val(scan.array::<f32>()?))
+                .ok_or_else(|| transport_error("decision response size overflow"))?;
+            if scan.array::<f32>()?.len() != 1 {
+                return Err(transport_error("invalid decision action probability"));
+            }
+        }
+        scan.finish()?;
+        let memory = reserve(size)?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(count).map_err(transport_error)?;
+        for _ in 0..count {
+            let logits = wire.float_row()?;
+            let action_probability = *wire
+                .array::<f32>()?
+                .first()
+                .ok_or_else(|| transport_error("missing decision action probability"))?;
+            result.push(DecisionOutput {
+                logits,
+                action_probability,
+                memory: Some(memory.clone()),
+            });
+        }
+        wire.finish()?;
+        Ok(Self::Decisions(result))
     }
 }
 
@@ -450,5 +536,71 @@ mod tests {
         let header = [EMBED, 3, 7];
         // Three input IDs declared, but the frame has only one.
         assert!(Request::decode(cast_slice(&header)).is_err());
+    }
+
+    /// Copy an encoded frame into u32-aligned storage, as the IPC loan is.
+    fn aligned(frame: &Frame<'_>) -> Vec<u32> {
+        let bytes: Vec<u8> = frame
+            .parts
+            .iter()
+            .flat_map(|part| part.bytes().iter().copied())
+            .collect();
+        let mut storage = vec![0u32; bytes.len() / 4];
+        bytemuck::cast_slice_mut::<u32, u8>(&mut storage).copy_from_slice(&bytes);
+        storage
+    }
+
+    #[test]
+    fn decision_frames_round_trip() {
+        use infinity_v3_backend_core::{result_memory::ResultPool, DecisionInput};
+
+        let arrays = DecisionArrays::new(&[
+            DecisionInput::BlockOptionTokens {
+                token_ids: vec![0, 1],
+                prefix_length: 1,
+                group: Some(-5),
+            },
+            DecisionInput::Warmup,
+        ])
+        .unwrap();
+        assert_eq!(arrays.groups, [0, -1]);
+        let (ids, zeros, offsets) = ([17u32, 23, 31], [0u32; 3], [0u32, 2, 3]);
+        let batch = PackedInputs {
+            input_ids: &ids,
+            token_type_ids: &zeros,
+            position_ids: &zeros,
+            cumulative_seq_lengths: &offsets,
+            pooled_indices: &[],
+            raw_indices: &[],
+        };
+        let request = Request::Decide(batch, Box::new(Cow::Borrowed(&arrays)));
+        let storage = aligned(&request.encode().unwrap());
+        let Request::Decide(decoded, decoded_arrays) =
+            Request::decode(cast_slice(storage.as_slice())).unwrap()
+        else {
+            panic!("expected a decision batch");
+        };
+        assert_eq!(decoded.input_ids, &ids[..]);
+        assert_eq!(**decoded_arrays, arrays);
+
+        let result = Ok(Response::Decisions(vec![DecisionOutput {
+            logits: vec![1.0, 2.0],
+            action_probability: 0.5,
+            memory: None,
+        }]));
+        let storage = aligned(&encode_result(&result).unwrap());
+        let pool = ResultPool::new(64).unwrap();
+        let Response::Decisions(values) =
+            Response::decode_with_reservation(cast_slice(storage.as_slice()), |size| {
+                pool.reserve(size)
+            })
+            .unwrap()
+        else {
+            panic!("expected decisions");
+        };
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].logits, [1.0, 2.0]);
+        assert_eq!(values[0].action_probability, 0.5);
+        assert_eq!(pool.used(), 8);
     }
 }

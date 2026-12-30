@@ -1,4 +1,4 @@
-use infinity_v3_backend_core::{Backend, Batch, Embedding, ModelType, Pool};
+use infinity_v3_backend_core::{Backend, Batch, DecisionInput, Embedding, ModelType, Pool};
 use infinity_v3_backend_python::{PythonBackend, PythonBackendConfig};
 use serial_test::serial;
 use std::path::Path;
@@ -79,5 +79,42 @@ fn configured_backend_returns_classifier_rows() {
     let predictions = backend.predict(batch()).unwrap();
     assert_eq!(predictions.len(), 2);
     assert!(predictions.values().all(|row| row.len() >= 2));
+    backend.shutdown();
+}
+
+#[test]
+#[serial]
+fn configured_backend_returns_decision_rows() {
+    let Ok(model) = std::env::var("INFINITY_PYTHON_DECISION_MODEL") else {
+        return;
+    };
+    let backend = PythonBackend::new(
+        Path::new(&model),
+        "bfloat16",
+        ModelType::Decision,
+        0,
+        config(),
+        serving_limits(),
+    )
+    .unwrap();
+    let mut batch = batch();
+    batch.pooled_indices.clear();
+    let outputs = backend
+        .decide(
+            batch,
+            vec![
+                DecisionInput::OptionTokens {
+                    token_ids: vec![7, 8, 9],
+                },
+                DecisionInput::Warmup,
+            ],
+        )
+        .unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].logits.len(), 3);
+    assert_eq!(outputs[1].logits.len(), 1);
+    assert!(outputs
+        .iter()
+        .all(|o| o.logits.iter().all(|v| v.is_finite()) && o.action_probability.is_finite()));
     backend.shutdown();
 }
