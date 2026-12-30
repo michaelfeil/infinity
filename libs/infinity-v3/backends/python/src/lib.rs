@@ -11,12 +11,15 @@ mod executor;
 #[cfg(target_os = "linux")]
 pub mod process;
 
-use batch::{pack_embeddings, pack_predictions, pad_batch, PaddedInputs};
+use batch::{
+    pack_decisions, pack_embeddings, pack_predictions, pad_batch, DecisionArrays, PackedInputs,
+    PaddedInputs,
+};
 use envelope::{OutputSnapshot, ResponseEnvelope};
 use executor::{Executor, ExecutorConfig};
 use infinity_v3_backend_core::{
-    Backend, BackendError, Batch, Embeddings, Inference, ModelType, Pool, Predictions,
-    TokenPredictions,
+    Backend, BackendError, Batch, DecisionInput, DecisionOutput, Embeddings, Inference, ModelType,
+    Pool, Predictions, TokenPredictions,
 };
 use pyo3::prelude::*;
 use std::path::Path;
@@ -63,6 +66,7 @@ fn parse_config(config: &PythonBackendConfig) -> Result<ParsedConfig, BackendErr
 pub struct PythonBackend {
     executor: Executor,
     classifier: bool,
+    decision: bool,
     admission: Arc<Semaphore>,
 }
 
@@ -107,14 +111,12 @@ impl PythonBackend {
         serving_limits: ServingLimits,
         process_group: Option<ProcessGroupPosition>,
     ) -> Result<Self, BackendError> {
-        let (pool, classifier, model_type) = match model_type {
-            ModelType::Embedding(pool) => (pool, false, "embedding"),
-            ModelType::Classifier => (Pool::Cls, true, "classifier"),
-            ModelType::Decision => {
-                return Err(BackendError::Start(
-                    "Python backend does not support decision models".into(),
-                ))
-            }
+        let (pool, classifier, decision, model_type) = match model_type {
+            ModelType::Embedding(pool) => (pool, false, false, "embedding"),
+            ModelType::Classifier => (Pool::Cls, true, false, "classifier"),
+            // The router prepares typed decision inputs; the plugin runs the model
+            // and its decision head and returns per-option values.
+            ModelType::Decision => (Pool::Cls, false, true, "decision"),
         };
         let parsed = parse_config(&config)?;
         let executor = Executor::new(
@@ -134,6 +136,7 @@ impl PythonBackend {
         Ok(Self {
             executor,
             classifier,
+            decision,
             admission: Arc::new(Semaphore::new(1)),
         })
     }
@@ -200,9 +203,9 @@ impl PythonBackend {
         &self,
         inputs: PaddedInputs,
     ) -> Result<Inference<Embeddings>, BackendError> {
-        if self.classifier {
+        if self.classifier || self.decision {
             return Err(BackendError::Inference(
-                "Python checkpoint is a classifier".into(),
+                "Python checkpoint is not an embedding model".into(),
             ));
         }
         if inputs.pooled_indices.is_empty() && inputs.raw_indices.is_empty() {
@@ -227,9 +230,67 @@ impl PythonBackend {
             pack_predictions(output, inputs, &pool)
         })
     }
+
+    pub(crate) fn submit_padded_decide(
+        &self,
+        inputs: PaddedInputs,
+    ) -> Result<Inference<Vec<DecisionOutput>>, BackendError> {
+        if !self.decision {
+            return Err(BackendError::Inference(
+                "Python checkpoint is not a decision model".into(),
+            ));
+        }
+        if inputs.decision.is_none() {
+            return Err(BackendError::Inference(
+                "Python decision batch has no decision metadata".into(),
+            ));
+        }
+        self.submit("decide", Arc::new(inputs), |output, inputs| {
+            let pool = infinity_v3_backend_core::result_memory::global_pool()?;
+            pack_decisions(output, inputs, &pool)
+        })
+    }
+
+    /// Run a startup or health probe through the route of this model type.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn probe_packed(&self, batch: PackedInputs<'_>) -> Result<(), BackendError> {
+        if self.decision {
+            let rows = batch.cumulative_seq_lengths.len().saturating_sub(1);
+            let arrays = DecisionArrays::warmup(rows)?;
+            self.submit_padded_decide(without_output_rows(batch).pad_decision(arrays)?)?
+                .complete()
+                .map(|_| ())
+        } else if self.classifier {
+            self.submit_padded_predict(batch.pad()?)?
+                .complete()
+                .map(|_| ())
+        } else {
+            self.submit_padded_embed(batch.pad()?)?
+                .complete()
+                .map(|_| ())
+        }
+    }
+}
+
+/// Decisions return one row per sequence and read no pooled or raw rows.
+pub(crate) fn without_output_rows(mut batch: PackedInputs<'_>) -> PackedInputs<'_> {
+    batch.pooled_indices = &[];
+    batch.raw_indices = &[];
+    batch
 }
 
 impl Backend for PythonBackend {
+    fn decide(
+        &self,
+        batch: Batch,
+        inputs: Vec<DecisionInput>,
+    ) -> Result<Vec<DecisionOutput>, BackendError> {
+        let arrays = DecisionArrays::new(&inputs)?;
+        let packed = without_output_rows(PackedInputs::try_from(&batch)?);
+        self.submit_padded_decide(packed.pad_decision(arrays)?)?
+            .complete()
+    }
+
     fn submit_embed(&self, batch: Batch) -> Result<Inference<Embeddings>, BackendError> {
         self.submit_padded_embed(pad_batch(&batch)?)
     }
@@ -382,6 +443,34 @@ mod tests {
     }
 
     #[test]
+    fn fake_backend_returns_decision_rows() {
+        let backend = PythonBackend::new(
+            Path::new("."),
+            "float32",
+            ModelType::Decision,
+            0,
+            config(),
+            serving_limits(),
+        )
+        .unwrap();
+        let outputs = backend
+            .decide(
+                batch(),
+                vec![
+                    DecisionInput::Warmup,
+                    DecisionInput::OptionTokens {
+                        token_ids: vec![5, 6, 7],
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(outputs[0].logits, vec![0.0]);
+        assert_eq!(outputs[1].logits, vec![0.0, 1.0, 2.0]);
+        assert_eq!(outputs[1].action_probability, 1.0);
+        backend.shutdown();
+    }
+
+    #[test]
     fn plugin_submit_error_completes_and_releases_admission() {
         install_module(
             "_infinity_submit_error_test",
@@ -435,6 +524,238 @@ def create_executor(**kwargs):
                 }
                 backend.shutdown();
             }
+        }
+    }
+
+    const DECIDE_PLUGIN: &str = r#"
+PROTOCOL_VERSION = 1
+import json
+import numpy as np
+
+def ragged(offsets, values, i):
+    return values[int(offsets[i]):int(offsets[i + 1])]
+
+def row_values(p, i):
+    kind = int(p["kinds"][i])
+    if kind == 0:
+        qtype = float(p["question_types"][i])
+        return [float(m) + 10.0 * qtype for m in ragged(p["marker_offsets"], p["markers"], i)]
+    if kind == 1:
+        return [float(t) for t in ragged(p["token_offsets"], p["token_ids"], i)]
+    if kind == 4:
+        base = 100.0 * float(p["prefix_lengths"][i]) + 1000.0 * float(p["groups"][i] + 1)
+        return [base + float(t) for t in ragged(p["token_offsets"], p["token_ids"], i)]
+    if kind == 5:
+        markers = ragged(p["marker_offsets"], p["markers"], i)
+        counts = ragged(p["token_offsets"], p["token_ids"], i)
+        return [10.0 * float(m) + j for m, c in zip(markers, counts) for j in range(int(c))]
+    if kind == 2:
+        out = []
+        for f in range(int(p["field_offsets"][i]), int(p["field_offsets"][i + 1])):
+            q0, q1 = (int(v) for v in p["field_question_spans"][2 * f:2 * f + 2])
+            for o in range(int(p["option_offsets"][f]), int(p["option_offsets"][f + 1])):
+                s, e = (int(v) for v in p["option_spans"][2 * o:2 * o + 2])
+                out.append(float(10000 * int(p["field_kinds"][f]) + 1000 * q0 + 100 * q1 + 10 * s + e))
+        return out
+    if kind == 3:
+        return [0.0]
+    raise ValueError(f"unknown kind {kind}")
+
+class Executor:
+    def __init__(self, mode):
+        self.mode = mode
+    def submit(self, route, response, p):
+        assert route == "decide", route
+        n, length = int(p["batch_size"]), int(p["seq_len"])
+        assert len(p["pooled_indices"]) == 0 and len(p["raw_indices"]) == 0
+        cumulative, padded = p["cumulative_seq_lengths"], p["input_ids"].reshape(n, length)
+        assert len(cumulative) == n + 1
+        for i in range(n):
+            a, b = int(cumulative[i]), int(cumulative[i + 1])
+            assert (p["packed_input_ids"][a:b] == padded[i, :b - a]).all()
+            assert len(p["packed_position_ids"]) == len(p["packed_token_type_ids"]) == int(cumulative[n])
+        rows = [row_values(p, i) for i in range(n)]
+        assert [len(r) for r in rows] == p["output_counts"].tolist()
+        width = max(len(r) for r in rows) + (0 if self.mode == "narrow" else 1)
+        count = n - 1 if self.mode == "rows" else n
+        out = np.zeros((count, width), dtype=np.float32)
+        for i in range(count):
+            out[i, :len(rows[i])] = rows[i]
+            out[i, width - 1] = 0.5 + i
+        response.set_result(out)
+    def healthy(self):
+        return True
+    def close(self):
+        pass
+
+def create_executor(**kwargs):
+    assert kwargs["model_type"] == "decision"
+    return Executor(json.loads(kwargs["config_json"]).get("mode", "ok"))
+"#;
+
+    fn decision_backend(mode: &str) -> PythonBackend {
+        install_module("_infinity_decide_test", DECIDE_PLUGIN);
+        let config = serde_json::json!({
+            "backend": "_infinity_decide_test:create_executor",
+            "mode": mode,
+        });
+        PythonBackend::new_with_dispatch(
+            Path::new("."),
+            "float32",
+            ModelType::Decision,
+            0,
+            PythonBackendConfig {
+                config: Some(config.to_string()),
+            },
+            serving_limits(),
+            Some(ProcessGroupPosition::SINGLE),
+        )
+        .unwrap()
+    }
+
+    /// Decide the two-sequence test batch and return `(logits, action_probability)` rows.
+    fn decide(inputs: Vec<DecisionInput>) -> Vec<(Vec<f32>, f32)> {
+        let backend = decision_backend("ok");
+        let outputs = backend.decide(batch(), inputs).unwrap();
+        backend.shutdown();
+        outputs
+            .into_iter()
+            .map(|output| (output.logits, output.action_probability))
+            .collect()
+    }
+
+    #[test]
+    fn decide_route_passes_laya_markers_and_question_types() {
+        let rows = decide(vec![
+            DecisionInput::Laya {
+                question_type: 1,
+                markers: vec![1],
+            },
+            DecisionInput::Laya {
+                question_type: 2,
+                markers: vec![0, 1],
+            },
+        ]);
+        assert_eq!(rows, vec![(vec![11.0], 0.5), (vec![20.0, 21.0], 1.5)]);
+    }
+
+    #[test]
+    fn decide_route_passes_option_tokens() {
+        let rows = decide(vec![
+            DecisionInput::OptionTokens { token_ids: vec![7] },
+            DecisionInput::OptionTokens {
+                token_ids: vec![3, 4, 5],
+            },
+        ]);
+        assert_eq!(rows, vec![(vec![7.0], 0.5), (vec![3.0, 4.0, 5.0], 1.5)]);
+    }
+
+    #[test]
+    fn decide_route_passes_block_prefix_lengths_and_groups() {
+        let rows = decide(vec![
+            DecisionInput::BlockOptionTokens {
+                token_ids: vec![0, 1],
+                prefix_length: 1,
+                group: Some(42),
+            },
+            DecisionInput::BlockOptionTokens {
+                token_ids: vec![0, 1, 2],
+                prefix_length: 2,
+                group: None,
+            },
+        ]);
+        // 100 * prefix_length + 1000 * (group + 1) + token; group 42 is renumbered to 0.
+        assert_eq!(
+            rows,
+            vec![
+                (vec![1100.0, 1101.0], 0.5),
+                (vec![200.0, 201.0, 202.0], 1.5)
+            ]
+        );
+    }
+
+    #[test]
+    fn decide_route_passes_clef_fields_in_field_and_option_order() {
+        let field = |kind, question, options| infinity_v3_backend_core::ClefField {
+            kind,
+            question,
+            options,
+        };
+        let rows = decide(vec![
+            DecisionInput::Clef {
+                fields: vec![field(1, (0, 1), vec![(1, 2)])],
+            },
+            DecisionInput::Clef {
+                fields: vec![
+                    field(0, (0, 1), vec![(1, 2), (2, 3)]),
+                    field(2, (1, 2), vec![(0, 1)]),
+                ],
+            },
+        ]);
+        assert_eq!(
+            rows,
+            vec![(vec![10112.0], 0.5), (vec![112.0, 123.0, 21201.0], 1.5)]
+        );
+    }
+
+    #[test]
+    fn decide_route_passes_inline_markers_and_option_counts() {
+        let rows = decide(vec![
+            DecisionInput::InlineOptions {
+                markers: vec![1],
+                option_counts: vec![2],
+            },
+            DecisionInput::InlineOptions {
+                markers: vec![0, 2],
+                option_counts: vec![1, 3],
+            },
+        ]);
+        assert_eq!(
+            rows,
+            vec![(vec![10.0, 11.0], 0.5), (vec![0.0, 20.0, 21.0, 22.0], 1.5)]
+        );
+    }
+
+    #[test]
+    fn decide_route_accepts_mixed_kinds_and_warmup_probes() {
+        let rows = decide(vec![
+            DecisionInput::Warmup,
+            DecisionInput::OptionTokens {
+                token_ids: vec![4, 5],
+            },
+        ]);
+        assert_eq!(rows, vec![(vec![0.0], 0.5), (vec![4.0, 5.0], 1.5)]);
+        let backend = decision_backend("ok");
+        backend.probe(batch(), &ModelType::Decision).unwrap();
+        assert!(backend.embed(batch()).is_err());
+        backend.shutdown();
+    }
+
+    #[test]
+    fn decide_route_rejects_malformed_rows_without_panicking() {
+        let inputs = || {
+            vec![
+                DecisionInput::Laya {
+                    question_type: 0,
+                    markers: vec![1],
+                },
+                DecisionInput::OptionTokens {
+                    token_ids: vec![1, 2],
+                },
+            ]
+        };
+        for mode in ["narrow", "rows"] {
+            let backend = decision_backend(mode);
+            let result = backend.decide(batch(), inputs());
+            assert!(
+                matches!(result, Err(BackendError::Inference(_))),
+                "{mode}: {result:?}"
+            );
+            // Metadata that does not match the batch is a request error.
+            let result = backend.decide(batch(), inputs().into_iter().take(1).collect());
+            assert!(matches!(result, Err(BackendError::Inference(_))));
+            assert_eq!(backend.admission.available_permits(), 1);
+            backend.shutdown();
         }
     }
 
