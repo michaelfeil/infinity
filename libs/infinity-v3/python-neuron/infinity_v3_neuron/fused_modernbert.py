@@ -7,7 +7,8 @@ ModernBERT is pre-LN without biases (gte-modernbert-base: ``norm_bias`` / ``atte
 
 :func:`patch_modernbert` replaces ``ModernBertEncoderLayer.forward`` with a token-major version running
 
-* ``block`` (attention half) as one NKI kernel (``kernels/mb_block.py``): pre-LN + fused Wqkv + RoPE + masked softmax
+* ``block`` (attention half) as one NKI kernel (``kernels/mb_block.py``; 128 / 256-token rows with one position table
+  for all rows: ``kernels/mb_block_ms.py``, several sequences per step): pre-LN + fused Wqkv + RoPE + masked softmax
   attention + Wo + residual. Global layers use the additive key bias (fused_attention.key_bias, rank-1 matmul in the
   kernel); sliding layers the per-query bounds ``|i - j| <= config.sliding_window`` clipped to the real tokens
   (fused_attention.query_bounds, range_select in the kernel). cos / sin come from the layer's ``position_embeddings``
@@ -42,7 +43,20 @@ P = 128
 D = 64
 PATCHED_ATTR = "_infinity_fused_modernbert"
 _OPS: dict = {}
-_BUF = ("wqkv", "wo", "ga", "wi", "wm", "gm")
+_BUF = ("wqkv", "wo", "ga", "wi", "wm", "gm", "rot")
+# multi-sequence block kernel for 128 / 256-token rows (kernels/mb_block_ms.py): 22 % / 16 % faster per forward than
+# mb_block on gte-modernbert-base; INFINITY_NEURON_MB_MULTISEQ=0 keeps mb_block for every length
+_MULTISEQ = os.environ.get("INFINITY_NEURON_MB_MULTISEQ", "1") == "1"
+
+
+def _ms_lens() -> tuple:
+    from .kernels.mb_block_ms import SEQ_LENS
+    return SEQ_LENS
+
+
+def torch_mod():
+    import torch
+    return torch
 
 
 def _lnc() -> int:
@@ -79,6 +93,21 @@ def register_ops() -> dict:
     for key, kernel in (("global", mb_block_global_kernel), ("sliding", mb_block_sliding_kernel)):
         _OPS[key] = make_block(kernel, "mb_block_" + key, 1)
         _OPS[key + "_noln"] = make_block(kernel, "mb_block_" + key + "_noln", 0)
+
+    from .kernels.mb_block_ms import mb_block_ms_global_kernel, mb_block_ms_sliding_kernel
+
+    def make_block_ms(kernel, name, ln):
+        @nki_op("infinity_neuron::" + name, mutates_args={})
+        def mb_block_ms(x: torch.Tensor, g: torch.Tensor, wqkv: torch.Tensor, wo: torch.Tensor, cs: torch.Tensor,
+                        rot: torch.Tensor, mask: torch.Tensor, eps: float) -> torch.Tensor:
+            """Multi-sequence variant of mb_block for L = 128 / 256 (kernels/mb_block_ms.py). cs [2, 128, L] fp32,
+            rot [128, 128] bf16 (mb_block_ms.rope_cs / rot_matrix). -> [B*L, H]."""
+            return grid(kernel)(x, g, wqkv, wo, cs, rot, mask, eps, ln)
+        return mb_block_ms
+
+    for key, kernel in (("global", mb_block_ms_global_kernel), ("sliding", mb_block_ms_sliding_kernel)):
+        _OPS["ms_" + key] = make_block_ms(kernel, "mb_block_ms_" + key, 1)
+        _OPS["ms_" + key + "_noln"] = make_block_ms(kernel, "mb_block_ms_" + key + "_noln", 0)
 
     @nki_op("infinity_neuron::mb_mlp", mutates_args={})
     def mb_mlp(x: torch.Tensor, g: torch.Tensor, wi: torch.Tensor, wo: torch.Tensor, eps: float) -> torch.Tensor:
@@ -222,16 +251,29 @@ def _block(self, x, attention_mask, position_embeddings):
     g, wqkv, wo = self._mb_ga, self._mb_wqkv, self._mb_wo
     n_heads = self.config.num_attention_heads
     suffix = "" if ln else "_noln"
+    # multi-sequence kernel: short rows with one position table for every row (the model's usual case)
+    ms = (mode == "kernel" and _MULTISEQ and L in _ms_lens() and cos.shape[0] == 1 and "ms_global" in _OPS)
+    if ms:
+        from .kernels import mb_block_ms
+        cs = mb_block_ms.rope_cs(cos, sin)
+        rot = self._mb_rot
     if radius is None:
         kb = fa.key_bias(valid, x.dtype)
         if mode == "reference":
             return block_ref(x, g, wqkv, wo, cos, sin, eps, ln, n_heads, kb=kb)
+        if ms:
+            y = _OPS["ms_global" + suffix](x.reshape(B * L, H), g, wqkv, wo, cs, rot, kb.contiguous(), eps)
+            return y.view(B, L, H)
         y = _OPS["global" + suffix](x.reshape(B * L, H), g, wqkv, wo, cos.float().contiguous(),
                                     sin.float().contiguous(), kb.contiguous(), eps)
         return y.view(B, L, H)
     lo, hi = fa.query_bounds(valid, radius)
     if mode == "reference":
         return block_ref(x, g, wqkv, wo, cos, sin, eps, ln, n_heads, lo=lo, hi=hi)
+    if ms:
+        y = _OPS["ms_sliding" + suffix](x.reshape(B * L, H), g, wqkv, wo, cs, rot, mb_block.pack_seq_bounds(lo, hi),
+                                        eps)
+        return y.view(B, L, H)
     y = _OPS["sliding" + suffix](x.reshape(B * L, H), g, wqkv, wo, cos.float().contiguous(), sin.float().contiguous(),
                                  mb_block.pack_seq_bounds(lo, hi), eps)
     return y.view(B, L, H)
@@ -302,6 +344,9 @@ def patch_modernbert(model: Any, reference: bool = False, block: bool = True, ml
         dev = layer.attn.Wqkv.weight.device
         for key, value in pack_layer(layer).items():
             layer.register_buffer("_mb_" + key, value.to(dev), persistent=False)
+        from .kernels.mb_block_ms import rot_matrix
+        layer.register_buffer("_mb_rot", torch_mod().from_numpy(rot_matrix()).to(layer.attn.Wqkv.weight.dtype).to(dev),
+                              persistent=False)
         import torch
         layer._infinity_mb_ln = 0 if isinstance(layer.attn_norm, torch.nn.Identity) else 1
         layer._infinity_mb_eps_attn = float(getattr(layer.attn_norm, "eps", 1e-5))
