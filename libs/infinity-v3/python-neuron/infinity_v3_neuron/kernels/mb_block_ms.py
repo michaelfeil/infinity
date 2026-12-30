@@ -1,12 +1,12 @@
 # source: infinity_v3_neuron/kernels/mb_block.py (this package; LN, kb_accum / range_select masking, softmax, P^T, PV,
 #   o_proj and residual code); modified: several sequences per step (T = 512 tokens), weights-stationary feature-major
 #   q / k projection, rotate-half as a +/-1 permutation matmul, contiguous [128, T] RoPE ops, no q / k PE transposes.
-"""Multi-sequence ModernBERT attention half (``x + attn(attn_norm(x))``) for short rows (L = 128 / 256).
+"""Multi-sequence ModernBERT attention half (``x + attn(attn_norm(x))``), L = 128 / 256 / 384 / 512.
 
 Same math and roundings as ``mb_block`` (u bf16, qkv bf16, rotary in fp32 with one bf16 rounding of q' / k', q' scaled
 by 1/8 exactly, P bf16, o bf16, fp32 residual add), different schedule:
 
-  step     SP = 512 // L sequences (fewer when B is not a multiple), T = SP * L tokens
+  step     SP = 512 // L sequences (fewer when B is not a multiple; 1 at 384 / 512), T = SP * L tokens
   LN       per token tile (bn_stats / bn_aggr, one rsqrt per step), u^T [128, H/128, T] by DMA transpose
   q / k    feature-major: per 128-feature tile c (heads 2c / 2c + 1 on partitions 0-63 / 64-127), PSUM [128, T] =
            sum_kt stationary Wqkv^T[kt, c] (128 x 128) * moving u^T[kt] (128 x T). That is the head-pair layout the
@@ -24,7 +24,7 @@ Kernels:
   cs  [2, 128, L] fp32: cs[0, p, j] = cos[j, p % 64], cs[1] = sin (rope_cs); one table for all rows
   rot [128, 128] bf16: rot_matrix() (stationary operand of the rotate-half matmul)
   kb  [B, L] bf16 key bias (global) / bnd [128, B*nt*2] fp32 (sliding, mb_block.pack_seq_bounds)
-Output y [B*L, H] bf16. Limits: as mb_block, plus L in (128, 256) and shared position tables.
+Output y [B*L, H] bf16. Limits: as mb_block, plus shared position tables.
 """
 
 import numpy as np
@@ -43,7 +43,7 @@ except ImportError:  # torch-only environment: only the host helpers are usable
 from .mb_block import (D, FMAX, KB_NEG, P, QSCALE, _FP32_MIN, _s_width, div_ceil, head_group,  # noqa: F401
                        kernel_assert, pack_seq_bounds)
 
-SEQ_LENS = (128, 256)
+SEQ_LENS = (128, 256, 384, 512)
 STEP_TOKENS = 512
 # software-pipeline lookahead in steps (INFINITY_NEURON_MBMS_PIPE, trace-time; 0 = sequential)
 _PIPE = int(__import__("os").environ.get("INFINITY_NEURON_MBMS_PIPE", "1"))
@@ -67,7 +67,7 @@ def _body(x_hbm, g_hbm, wqkv_hbm, wo_hbm, cs_hbm, rot_hbm, msk_hbm, eps, ln, sli
     kernel_assert(tuple(rot_hbm.shape) == (P, P), "rot must be [128, 128]")
     two, pc, L = cs_hbm.shape
     kernel_assert(two == 2 and pc == P, "cs must be [2, 128, L]")
-    kernel_assert(L in SEQ_LENS, "mb_block_ms needs L in (128, 256)")
+    kernel_assert(L in SEQ_LENS, "mb_block_ms needs L in (128, 256, 384, 512)")
     kernel_assert(R % L == 0, "x must be [B*L, H]")
     B = R // L
     nt = L // P

@@ -7,8 +7,8 @@ ModernBERT is pre-LN without biases (gte-modernbert-base: ``norm_bias`` / ``atte
 
 :func:`patch_modernbert` replaces ``ModernBertEncoderLayer.forward`` with a token-major version running
 
-* ``block`` (attention half) as one NKI kernel (``kernels/mb_block.py``; 128 / 256-token rows with one position table
-  for all rows: ``kernels/mb_block_ms.py``, several sequences per step): pre-LN + fused Wqkv + RoPE + masked softmax
+* ``block`` (attention half) as one NKI kernel (``kernels/mb_block_ms.py``: 512-token steps of one or more sequences,
+  when all rows share one position table; otherwise ``kernels/mb_block.py``): pre-LN + fused Wqkv + RoPE + masked softmax
   attention + Wo + residual. Global layers use the additive key bias (fused_attention.key_bias, rank-1 matmul in the
   kernel); sliding layers the per-query bounds ``|i - j| <= config.sliding_window`` clipped to the real tokens
   (fused_attention.query_bounds, range_select in the kernel). cos / sin come from the layer's ``position_embeddings``
@@ -44,8 +44,9 @@ D = 64
 PATCHED_ATTR = "_infinity_fused_modernbert"
 _OPS: dict = {}
 _BUF = ("wqkv", "wo", "ga", "wi", "wm", "gm", "rot")
-# multi-sequence block kernel for 128 / 256-token rows (kernels/mb_block_ms.py): 22 % / 16 % faster per forward than
-# mb_block on gte-modernbert-base; INFINITY_NEURON_MB_MULTISEQ=0 keeps mb_block for every length
+# multi-sequence block kernel (kernels/mb_block_ms.py) for every supported length when all rows share one position
+# table: per forward on gte-modernbert-base 22 % / 16 % / 15 % / 12 % faster than mb_block at 128 / 256 / 384 / 512
+# tokens; INFINITY_NEURON_MB_MULTISEQ=0 keeps mb_block
 _MULTISEQ = os.environ.get("INFINITY_NEURON_MB_MULTISEQ", "1") == "1"
 
 

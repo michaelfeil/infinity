@@ -1,7 +1,7 @@
 """NKI CPU-simulator correctness of infinity_v3_neuron.kernels.mb_block_ms (multi-sequence ModernBERT attention half).
 
 Same numpy fp32 reference (with the kernel's bf16 roundings) as test_mb_block_sim. Small shapes: H = 256 (4 heads),
-L = 128 / 256, several sequences per step (and a batch that is not a multiple of the step), ragged right padding incl.
+L = 128 / 256 / 384 / 512, several sequences per step (one at 384 / 512) (and a batch that is not a multiple of the step), ragged right padding incl.
 1-token rows, global (key bias) and sliding (radius 64 / 16), layer-0 no-LN flag, launch grid 2, pipeline depth 0 / 1,
 negative controls. MB_FULL=1 adds H = 768 (12 heads). Skipped unless ``nki`` and ``ml_dtypes`` are importable.
 
@@ -50,6 +50,10 @@ CASES = [
     (256, 256, [256, 100], 64, 1, None),                          # one step of 2
     (256, 256, [256, 100, 17, 256], None, 1, None),               # two steps
     (256, 256, [256, 40, 256, 1], 16, 0, 2),                      # grid 2, narrow window, layer 0
+    (256, 384, [384, 200], 64, 1, None),                          # one sequence per step, padded S stride
+    (256, 384, [384, 1, 300], None, 0, None),                     # 3 steps, layer 0, 1-token row
+    (256, 512, [512, 300], None, 1, None),                        # one sequence per step at 512
+    (256, 512, [512, 77, 512, 260], 16, 1, 2),                    # grid 2, 2 steps per program, narrow window
 ]
 
 
@@ -78,6 +82,7 @@ class MbBlockMsSimTest(unittest.TestCase):
         np.testing.assert_array_equal(cs[0, 70, 5], cos[0, 5, 70 % 64])
         self.assertEqual([M.step_seqs(128, b) for b in (8, 6, 3, 1)], [4, 3, 3, 1])
         self.assertEqual([M.step_seqs(256, b) for b in (4, 3)], [2, 1])
+        self.assertEqual([M.step_seqs(L, 8) for L in (384, 512)], [1, 1])
 
     def test_block(self):
         for i, (H, L, lengths, radius, ln, grid) in enumerate(CASES):
@@ -112,7 +117,8 @@ class MbBlockMsSimTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("MB_FULL") == "1", "MB_FULL=1 runs H = 768")
     def test_full_size(self):
-        for L, lengths, ln in ((128, [128, 57, 128, 128, 3, 128, 99, 128], 1), (256, [256, 31, 256, 200], 0)):
+        for L, lengths, ln in ((128, [128, 57, 128, 128, 3, 128, 99, 128], 1), (256, [256, 31, 256, 200], 0),
+                               (384, [384, 150], 1), (512, [512, 230], 1)):
             H = 768
             x, wqkv, wo, g = make(H, len(lengths), L, seed=101 + L)
             for radius, theta in ((None, 160000.0), (64, 10000.0)):
